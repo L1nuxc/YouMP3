@@ -116,7 +116,6 @@ body {
     -apple-system,
     sans-serif;
   -webkit-font-smoothing: antialiased;
-  text-rendering: optimizeLegibility;
 }
 
 /* Tactile Springy Controls */
@@ -130,13 +129,11 @@ button,
   font-size: 12.5px;
   font-weight: 500;
   transition:
-    transform var(--dur-snappy) var(--spring-snappy),
-    background-color 200ms var(--ease-liquid),
-    border-color 200ms var(--ease-liquid),
-    color 200ms var(--ease-liquid),
-    box-shadow 260ms var(--ease-liquid),
-    opacity 200ms var(--ease-liquid);
-  will-change: transform;
+    transform 180ms var(--ease-liquid),
+    background-color 160ms var(--ease-liquid),
+    border-color 160ms var(--ease-liquid),
+    color 160ms var(--ease-liquid),
+    opacity 160ms var(--ease-liquid);
 }
 
 button:hover:not(:disabled),
@@ -255,13 +252,12 @@ body.wide-workspace .titlebar .panel-collapse {
   transform: scale(0.9);
 }
 
-/* App Shell — Viscous Panel Transitions */
+/* App Shell — Zero-reflow Panel Visibility */
 .app-shell {
   display: grid;
   grid-template-columns: var(--sidebar) minmax(0, 1fr) var(--panel);
   height: calc(100dvh - var(--titlebar) - var(--player));
   overflow: hidden;
-  transition: grid-template-columns var(--dur-viscous) var(--spring-viscous);
 }
 
 body.wide-workspace .app-shell,
@@ -287,6 +283,7 @@ body.panel-collapsed #context-panel {
   border-right: 1px solid var(--border-subtle);
   padding: 16px 12px 14px;
   gap: 8px;
+  contain: layout style;
 }
 
 .sidebar nav {
@@ -312,8 +309,8 @@ body.panel-collapsed #context-panel {
   pointer-events: none;
   z-index: 0;
   opacity: 0;
-  transform-origin: center;
-  will-change: transform, height, opacity;
+  transform-origin: 0 0;
+  will-change: transform;
 }
 
 .sidebar button {
@@ -421,9 +418,8 @@ body.panel-collapsed #context-panel {
   height: 7px;
   border-radius: 50%;
   background: var(--status-ok);
-  box-shadow: 0 0 8px rgba(74, 222, 128, 0.55);
+  box-shadow: 0 0 6px rgba(74, 222, 128, 0.45);
   flex-shrink: 0;
-  animation: pulseDot 2.8s ease-in-out infinite;
 }
 
 @keyframes pulseDot {
@@ -438,26 +434,27 @@ body.panel-collapsed #context-panel {
   }
 }
 
-/* Workspace & Liquid Page Transitions */
+/* Workspace & Crisp Page Transitions */
 #workspace {
   padding: 26px 32px 36px;
   background: var(--bg-ground);
   min-width: 0;
   overflow-y: auto;
+  contain: layout style;
 }
 
 #workspace > section {
-  animation: liquidPageEnter var(--dur-viscous) var(--spring-viscous) both;
+  animation: liquidPageEnter 160ms var(--ease-liquid) both;
 }
 
 @keyframes liquidPageEnter {
   0% {
     opacity: 0;
-    transform: translateY(12px) scale(0.992);
+    transform: translateY(4px);
   }
   100% {
     opacity: 1;
-    transform: translateY(0) scale(1);
+    transform: translateY(0);
   }
 }
 
@@ -575,7 +572,8 @@ body.panel-collapsed #context-panel {
   border-radius: 999px;
   background: var(--ink);
   pointer-events: none;
-  will-change: transform, width;
+  transform-origin: 0 0;
+  will-change: transform;
 }
 
 .has-liquid-bar button::after {
@@ -668,7 +666,8 @@ body.panel-collapsed #context-panel {
   pointer-events: none;
   z-index: 0;
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
-  will-change: transform, width;
+  transform-origin: 0 0;
+  will-change: transform;
 }
 
 .converter-bottom {
@@ -752,29 +751,25 @@ body.panel-collapsed #context-panel {
   text-wrap: balance;
 }
 
-/* Cards & Staggered Viscous Entry */
+/* Cards — Lightweight Hover, Zero Entry Animation Storms */
 .search-card,
 .track-tile,
 .recent-item {
   transition:
-    transform var(--dur-snappy) var(--spring-snappy),
-    background-color 220ms var(--ease-liquid),
-    border-color 220ms var(--ease-liquid),
-    box-shadow 260ms var(--ease-liquid);
+    background-color 160ms var(--ease-liquid),
+    border-color 160ms var(--ease-liquid);
 }
 
 .search-card {
   border: 1px solid transparent;
   border-radius: 13px;
   padding: 10px 12px;
-  animation: liquidTileIn var(--dur-viscous) var(--spring-viscous) both;
-  animation-delay: calc(min(var(--stagger-i, 0), 12) * 26ms);
+  contain: layout style;
 }
 
 .search-card:hover {
   background: var(--bg-card);
   border-color: var(--border-subtle);
-  transform: translateY(-1px);
 }
 
 .track-tile {
@@ -782,14 +777,13 @@ body.panel-collapsed #context-panel {
   padding: 10px;
   margin: -10px;
   border: 1px solid transparent;
-  animation: liquidTileIn var(--dur-viscous) var(--spring-viscous) both;
-  animation-delay: calc(min(var(--stagger-i, 0), 14) * 24ms);
+  animation: none;
+  contain: layout style;
 }
 
 .track-tile:hover {
   background: rgba(255, 255, 255, 0.04);
   border-color: var(--border-subtle);
-  transform: translateY(-2px);
 }
 
 .track-tile.selected {
@@ -896,10 +890,8 @@ body.panel-collapsed #context-panel {
   background: var(--bg-panel);
   border-left: 1px solid var(--border-subtle);
   padding: 20px 18px;
-  transition:
-    opacity var(--dur-viscous) var(--ease-liquid),
-    transform var(--dur-viscous) var(--spring-viscous),
-    padding var(--dur-viscous) var(--spring-viscous);
+  contain: layout style;
+  transition: opacity 160ms var(--ease-liquid);
 }
 
 .panel-heading {
@@ -988,11 +980,8 @@ body.panel-collapsed #context-panel {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  animation: liquidTileIn var(--dur-viscous) var(--spring-viscous) both;
-  animation-delay: calc(var(--stagger-i, 0) * 45ms);
-  transition:
-    border-color 220ms var(--ease-liquid),
-    transform var(--dur-snappy) var(--spring-snappy);
+  contain: layout style;
+  transition: border-color 180ms var(--ease-liquid);
 }
 
 .settings-card > section:hover {
@@ -1059,6 +1048,7 @@ input[type='checkbox'][role='switch']:active::after {
   align-items: center;
   gap: 20px;
   padding: 0 22px;
+  contain: layout style;
 }
 
 .player-track {

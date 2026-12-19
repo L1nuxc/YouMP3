@@ -1,4 +1,4 @@
-// Liquid, springy, and viscous FLIP motion engine for YouMP3 Studio.
+// Compositor-only FLIP motion engine for YouMP3 Studio (zero layout thrashing).
 const reducedMotion = () =>
   window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
@@ -8,74 +8,54 @@ const SPRING_VISCOUS =
 function animateLiquidBox(pill, from, to, axis = 'y') {
   if (!pill || !to || to.width === 0 || to.height === 0) return;
   pill.style.opacity = '1';
-  const applyEnd = () => {
-    pill.style.transform = `translate3d(${to.x}px, ${to.y}px, 0)`;
-    if (axis === 'x') pill.style.width = `${to.width}px`;
-    else pill.style.height = `${to.height}px`;
-  };
-  if (!from || reducedMotion() || !pill.animate) {
-    applyEnd();
-    return;
-  }
+  pill.style.transform = `translate3d(${to.x}px, ${to.y}px, 0)`;
+  if (axis === 'x') pill.style.width = `${to.width}px`;
+  else pill.style.height = `${to.height}px`;
+
+  if (!from || reducedMotion() || !pill.animate) return;
   const dx = to.x - from.x;
   const dy = to.y - from.y;
   const dist = Math.hypot(dx, dy);
-  if (dist < 1 && Math.abs(to.width - from.width) < 1 && Math.abs(to.height - from.height) < 1) {
-    applyEnd();
+  if (
+    dist < 0.5 &&
+    Math.abs(to.width - from.width) < 0.5 &&
+    Math.abs(to.height - from.height) < 0.5
+  ) {
     return;
   }
-  const stretch = Math.min(0.18, dist / 260);
+
+  // Pure transform FLIP (compositor-only, no width/height animation frames).
+  const startScaleX = axis === 'x' && to.width > 0 ? from.width / to.width : 1;
+  const startScaleY = axis === 'y' && to.height > 0 ? from.height / to.height : 1;
+  const stretch = Math.min(0.14, dist / 300);
   const midX = from.x + dx * 0.45;
   const midY = from.y + dy * 0.45;
-  const midScale =
-    axis === 'y'
-      ? `scaleY(${(1 + stretch).toFixed(3)}) scaleX(${(1 - stretch * 0.35).toFixed(3)})`
-      : `scaleX(${(1 + stretch).toFixed(3)}) scaleY(${(1 - stretch * 0.25).toFixed(3)})`;
+  const midScaleX = axis === 'x' ? ((startScaleX + 1) / 2) * (1 + stretch) : 1 - stretch * 0.25;
+  const midScaleY = axis === 'y' ? ((startScaleY + 1) / 2) * (1 + stretch) : 1 - stretch * 0.2;
 
-  const frames =
-    axis === 'y'
-      ? [
-          {
-            transform: `translate3d(${from.x}px, ${from.y}px, 0) scaleY(1) scaleX(1)`,
-            height: `${from.height}px`,
-          },
-          {
-            transform: `translate3d(${midX}px, ${midY}px, 0) ${midScale}`,
-            height: `${(from.height + to.height) / 2}px`,
-            offset: 0.35,
-          },
-          {
-            transform: `translate3d(${to.x}px, ${to.y}px, 0) scaleY(1) scaleX(1)`,
-            height: `${to.height}px`,
-          },
-        ]
-      : [
-          {
-            transform: `translate3d(${from.x}px, ${from.y}px, 0) scaleX(1) scaleY(1)`,
-            width: `${from.width}px`,
-          },
-          {
-            transform: `translate3d(${midX}px, ${midY}px, 0) ${midScale}`,
-            width: `${(from.width + to.width) / 2}px`,
-            offset: 0.35,
-          },
-          {
-            transform: `translate3d(${to.x}px, ${to.y}px, 0) scaleX(1) scaleY(1)`,
-            width: `${to.width}px`,
-          },
-        ];
+  const frames = [
+    {
+      transform: `translate3d(${from.x}px, ${from.y}px, 0) scale(${startScaleX.toFixed(4)}, ${startScaleY.toFixed(4)})`,
+    },
+    {
+      transform: `translate3d(${midX.toFixed(1)}px, ${midY.toFixed(1)}px, 0) scale(${midScaleX.toFixed(4)}, ${midScaleY.toFixed(4)})`,
+      offset: 0.35,
+    },
+    {
+      transform: `translate3d(${to.x}px, ${to.y}px, 0) scale(1, 1)`,
+    },
+  ];
 
-  applyEnd();
-  pill.getAnimations().forEach((a) => a.cancel());
+  for (const a of pill.getAnimations()) a.cancel();
   pill.animate(frames, {
-    duration: 420,
+    duration: 320,
     easing: SPRING_VISCOUS,
     fill: 'none',
   });
 }
 
 function measureRelative(container, el) {
-  if (!container || !el) return null;
+  if (!container || !el || container.offsetParent === null) return null;
   const cr = container.getBoundingClientRect();
   const er = el.getBoundingClientRect();
   if (!er.width || !er.height) return null;
@@ -88,7 +68,7 @@ function measureRelative(container, el) {
 }
 
 function createLiquidTracker(container, activeSelector, pillClass, axis, hostClass) {
-  if (!container) return () => {};
+  if (!container) return { measure: () => null, apply: () => {}, schedule: () => {} };
   const pill = document.createElement('span');
   pill.className = pillClass;
   pill.setAttribute('aria-hidden', 'true');
@@ -96,135 +76,154 @@ function createLiquidTracker(container, activeSelector, pillClass, axis, hostCla
   container.classList.add(hostClass);
 
   let lastRect = null;
-  const update = (instant = false) => {
+  let rafId = 0;
+  let pendingInstant = true;
+
+  const measure = () => {
+    if (container.offsetParent === null) return { hidden: true };
     const active = container.querySelector(activeSelector);
-    if (!active) {
-      pill.style.opacity = '0';
-      return;
-    }
+    if (!active) return { missing: true };
     const next = measureRelative(container, active);
-    if (!next) return;
+    if (!next) return { hidden: true };
     const target =
       axis === 'x'
         ? { x: next.x, y: 0, width: next.width, height: next.height }
         : { x: 0, y: next.y, width: next.width, height: next.height };
+    return { target };
+  };
+
+  const apply = (measured, instant = false) => {
+    if (!measured || measured.hidden) return;
+    if (measured.missing) {
+      if (pill.style.opacity !== '0') pill.style.opacity = '0';
+      return;
+    }
+    const { target } = measured;
+    if (
+      lastRect &&
+      Math.abs(target.x - lastRect.x) < 0.5 &&
+      Math.abs(target.y - lastRect.y) < 0.5 &&
+      Math.abs(target.width - lastRect.width) < 0.5 &&
+      Math.abs(target.height - lastRect.height) < 0.5 &&
+      pill.style.opacity === '1'
+    ) {
+      return;
+    }
     animateLiquidBox(pill, instant ? null : lastRect, target, axis);
     lastRect = target;
   };
 
-  container.addEventListener('click', () => requestAnimationFrame(() => update(false)));
-  new ResizeObserver(() => update(true)).observe(container);
-  new MutationObserver(() => requestAnimationFrame(() => update(false))).observe(container, {
+  const schedule = (instant = false) => {
+    if (!instant) pendingInstant = false;
+    if (rafId) return;
+    rafId = requestAnimationFrame(() => {
+      const useInstant = pendingInstant;
+      rafId = 0;
+      pendingInstant = true;
+      apply(measure(), useInstant);
+    });
+  };
+
+  new ResizeObserver(() => schedule(true)).observe(container);
+  new MutationObserver((records) => {
+    for (const r of records) {
+      if (r.target !== pill) {
+        schedule(false);
+        return;
+      }
+    }
+  }).observe(container, {
     subtree: true,
     attributes: true,
     attributeFilter: ['class'],
     childList: true,
   });
 
-  requestAnimationFrame(() => update(true));
-  return update;
-}
-
-function applyStagger(root) {
-  if (!root) return;
-  const groups = [
-    '#jobs .track-tile',
-    '#discover-results .search-card',
-    '#recent .recent-item',
-    '.settings-card > section',
-  ];
-  for (const sel of groups) {
-    const items = root.querySelectorAll(sel);
-    items.forEach((el, i) => {
-      el.style.setProperty('--stagger-i', String(Math.min(i, 14)));
-    });
-  }
+  schedule(true);
+  return { measure, apply, schedule };
 }
 
 export function installLiquidMotion() {
   const sidebar = document.querySelector('.sidebar');
-  const syncSidebar = createLiquidTracker(
-    sidebar,
-    'button[data-page].active',
-    'liquid-nav-pill',
-    'y',
-    'has-liquid-pill',
-  );
+  const trackers = [
+    {
+      tracker: createLiquidTracker(
+        sidebar,
+        'button[data-page].active',
+        'liquid-nav-pill',
+        'y',
+        'has-liquid-pill',
+      ),
+      animateOnPage: true,
+    },
+    {
+      tracker: createLiquidTracker(
+        document.querySelector('.source-tabs'),
+        'button.active',
+        'liquid-tab-bar',
+        'x',
+        'has-liquid-bar',
+      ),
+      animateOnPage: false,
+    },
+    {
+      tracker: createLiquidTracker(
+        document.querySelector('.discovery-tabs'),
+        'button.active',
+        'liquid-tab-bar',
+        'x',
+        'has-liquid-bar',
+      ),
+      animateOnPage: false,
+    },
+    {
+      tracker: createLiquidTracker(
+        document.querySelector('#formats'),
+        'button.active',
+        'liquid-chip-pill',
+        'x',
+        'has-liquid-chip',
+      ),
+      animateOnPage: false,
+    },
+    {
+      tracker: createLiquidTracker(
+        document.querySelector('#library-sources'),
+        ':scope > button.active',
+        'liquid-chip-pill',
+        'x',
+        'has-liquid-chip',
+      ),
+      animateOnPage: false,
+    },
+  ];
 
-  const syncSourceTabs = createLiquidTracker(
-    document.querySelector('.source-tabs'),
-    'button.active',
-    'liquid-tab-bar',
-    'x',
-    'has-liquid-bar',
-  );
-
-  const syncDiscoverTabs = createLiquidTracker(
-    document.querySelector('.discovery-tabs'),
-    'button.active',
-    'liquid-tab-bar',
-    'x',
-    'has-liquid-bar',
-  );
-
-  const syncFormats = createLiquidTracker(
-    document.querySelector('#formats'),
-    'button.active',
-    'liquid-chip-pill',
-    'x',
-    'has-liquid-chip',
-  );
-
-  const syncFilters = createLiquidTracker(
-    document.querySelector('#library-sources'),
-    ':scope > button.active',
-    'liquid-chip-pill',
-    'x',
-    'has-liquid-chip',
-  );
-
+  // Batched read-then-write sync on page/service switch (zero layout thrashing).
+  let syncRaf = 0;
   const syncAll = () => {
-    syncSidebar(false);
-    syncSourceTabs(true);
-    syncDiscoverTabs(true);
-    syncFormats(true);
-    syncFilters(true);
-    applyStagger(document);
+    if (syncRaf) return;
+    syncRaf = requestAnimationFrame(() => {
+      syncRaf = 0;
+      const measurements = trackers.map(({ tracker }) => tracker.measure());
+      trackers.forEach(({ tracker, animateOnPage }, i) =>
+        tracker.apply(measurements[i], !animateOnPage),
+      );
+    });
   };
 
-  // Re-sync liquid indicators when page switches
-  new MutationObserver(() => requestAnimationFrame(syncAll)).observe(document.body, {
+  new MutationObserver(syncAll).observe(document.body, {
     attributes: true,
     attributeFilter: ['data-page', 'data-service'],
   });
-
-  // Apply stagger whenever lists re-render
-  const workspace = document.querySelector('#workspace');
-  if (workspace) {
-    new MutationObserver(() => applyStagger(workspace)).observe(workspace, {
-      childList: true,
-      subtree: true,
-    });
-  }
 
   // Elastic pop burst on favorite toggle
   const fav = document.querySelector('#player-favorite');
   if (fav) {
     fav.addEventListener('click', () => {
       fav.classList.remove('pop-burst');
-      void fav.offsetWidth;
-      fav.classList.add('pop-burst');
+      requestAnimationFrame(() => fav.classList.add('pop-burst'));
     });
   }
 
-  // Re-sync on window resize
-  window.addEventListener('resize', () => {
-    syncSidebar(true);
-    syncSourceTabs(true);
-    syncDiscoverTabs(true);
-    syncFormats(true);
-    syncFilters(true);
-  });
-
-  requestAnimationFrame(syncAll);
+  syncAll();
 }

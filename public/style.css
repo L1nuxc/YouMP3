@@ -682,7 +682,6 @@ textarea:focus-visible {
   width: 32%;
   height: 32%;
   color: #ffffff70;
-  filter: drop-shadow(0 5px 20px #0005);
 }
 .cover-art.fallback-0 {
   background:
@@ -787,10 +786,9 @@ textarea:focus-visible {
   z-index: 2;
   opacity: 0;
   color: white;
-  background: #0007 !important;
-  backdrop-filter: blur(8px);
+  background: rgba(14, 14, 14, 0.78) !important;
   border: 0;
-  transition: opacity 0.18s;
+  transition: opacity 0.16s;
 }
 .track-tile:hover .tile-favorite,
 .tile-favorite:focus-visible,

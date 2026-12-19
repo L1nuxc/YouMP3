@@ -11,23 +11,28 @@ else {
       window.focus();
     }
   });
+  const tools = app.isPackaged
+    ? path.join(process.resourcesPath, 'tools')
+    : path.join(__dirname, '..', 'tools');
+  process.env.YTDLP_PATH = path.join(tools, 'yt-dlp.exe');
+  process.env.FFMPEG_PATH = path.join(tools, 'ffmpeg.exe');
+  process.env.YOUMP3_NODE = path.join(tools, 'node.exe');
+  process.env.YOUMP3_SEARCH_PLUGINS = app.isPackaged
+    ? path.join(process.resourcesPath, 'search-plugins')
+    : path.join(__dirname, '..', 'search-plugins');
+  process.env.YOUMP3_DOWNLOADS = path.join(app.getPath('userData'), 'audio');
+  process.env.YOUMP3_EXPORTS = app.getPath('downloads');
+  process.env.PORT = '0';
+  // Start importing and binding the local backend in parallel with Chromium init.
+  const backendPromise = import(pathToFileURL(path.join(__dirname, '..', 'server.mjs')).href).then(
+    async (mod) => ({ mod, port: await mod.listening }),
+  );
   app
     .whenReady()
     .then(async () => {
-      const tools = app.isPackaged
-        ? path.join(process.resourcesPath, 'tools')
-        : path.join(__dirname, '..', 'tools');
-      process.env.YTDLP_PATH = path.join(tools, 'yt-dlp.exe');
-      process.env.FFMPEG_PATH = path.join(tools, 'ffmpeg.exe');
-      process.env.YOUMP3_NODE = path.join(tools, 'node.exe');
-      process.env.YOUMP3_SEARCH_PLUGINS = app.isPackaged
-        ? path.join(process.resourcesPath, 'search-plugins')
-        : path.join(__dirname, '..', 'search-plugins');
-      process.env.YOUMP3_DOWNLOADS = path.join(app.getPath('userData'), 'audio');
-      process.env.YOUMP3_EXPORTS = app.getPath('downloads');
-      process.env.PORT = '0';
-      backend = await import(pathToFileURL(path.join(__dirname, '..', 'server.mjs')).href);
-      const port = await backend.listening,
+      const started = await backendPromise;
+      backend = started.mod;
+      const port = started.port,
         origin = `http://127.0.0.1:${port}`;
       session.defaultSession.setPermissionRequestHandler((_wc, _permission, callback) =>
         callback(false),
@@ -55,6 +60,7 @@ else {
           sandbox: true,
         },
       });
+      require('./zoom.cjs')(window.webContents);
       const trusted = (event) => {
         if (
           event.sender !== window.webContents ||
@@ -62,7 +68,43 @@ else {
         )
           throw new Error('Недопустимый источник');
       };
-      require('./updates.cjs')(app, ipcMain, trusted, backend);
+      const updateHandlers = new Map();
+      let updatesInitialized = false;
+      const initUpdates = () => {
+        if (updatesInitialized) return;
+        updatesInitialized = true;
+        require('./updates.cjs')(
+          app,
+          { handle: (channel, fn) => updateHandlers.set(channel, fn) },
+          trusted,
+          backend,
+        );
+      };
+      const initialUpdateState = {
+        status: app.isPackaged ? 'idle' : 'development',
+        version: app.getVersion(),
+        message: app.isPackaged ? '' : 'Обновления доступны в установленном приложении.',
+      };
+      ipcMain.handle('updates-state', (event) => {
+        trusted(event);
+        if (!updatesInitialized) return initialUpdateState;
+        return updateHandlers.get('updates-state')(event);
+      });
+      for (const channel of ['updates-check', 'updates-download', 'updates-install']) {
+        ipcMain.handle(channel, (event, ...args) => {
+          trusted(event);
+          initUpdates();
+          return updateHandlers.get(channel)(event, ...args);
+        });
+      }
+      if (!app.isPackaged) {
+        initUpdates();
+      } else {
+        window.webContents.once('did-finish-load', () => {
+          const timer = setTimeout(initUpdates, 1200);
+          timer.unref();
+        });
+      }
       ipcMain.handle('choose-folder', async (event) => {
         trusted(event);
         const result = await dialog.showOpenDialog(window, {

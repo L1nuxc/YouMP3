@@ -348,6 +348,7 @@ async function refresh() {
       signature = next;
       render();
     }
+    scheduleRefresh?.();
   } catch {
     $('#message').textContent = 'Локальный сервер недоступен.';
   }
@@ -635,7 +636,7 @@ $('#choose-folder').onclick = async () => {
     $('#settings-message').textContent = e.message;
   }
 };
-await loadSettings();
+loadSettings().catch(() => {});
 
 let discoverService =
     localStorage.getItem('discover-service') === '"soundcloud"' ? 'soundcloud' : 'youtube',
@@ -1362,19 +1363,26 @@ page = function (name) {
   $('#track-inspector').hidden = !['library', 'favorites'].includes(name);
   $('#queue-panel').hidden = ['library', 'favorites'].includes(name);
   if (['library', 'favorites'].includes(name)) render();
-  $('#workspace').scrollTop = 0;
 };
+const fallbackCoverSvg = (() => {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', '0 0 64 48');
+  svg.setAttribute('aria-hidden', 'true');
+  const p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+  p.setAttribute('d', 'M6 9C13 9 15 35 23 35S32 9 39 9s9 20 18 13M23 35l-5 10');
+  p.setAttribute('fill', 'none');
+  p.setAttribute('stroke', 'currentColor');
+  p.setAttribute('stroke-width', '4');
+  p.setAttribute('stroke-linecap', 'round');
+  p.setAttribute('stroke-linejoin', 'round');
+  svg.append(p);
+  return svg;
+})();
 function coverArt(j) {
   const holder = el('div', undefined, 'cover-art');
   let hash = 0;
   for (const ch of String(j.sourceId || j.id || j.title)) hash = (hash + ch.charCodeAt(0)) % 6;
   holder.classList.add('fallback-' + hash);
-  const mark = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-  mark.setAttribute('viewBox', '0 0 64 48');
-  mark.setAttribute('aria-hidden', 'true');
-  mark.innerHTML =
-    '<path d="M6 9C13 9 15 35 23 35S32 9 39 9s9 20 18 13M23 35l-5 10" fill="none" stroke="currentColor" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>';
-  holder.append(mark);
   if (j.cover || j.thumbnail) {
     const image = el('img');
     image.src = j.thumbnail || '/api/cover/' + j.id + (j.modified ? '?v=' + j.modified : '');
@@ -1382,8 +1390,13 @@ function coverArt(j) {
     image.loading = 'lazy';
     image.decoding = 'async';
     image.referrerPolicy = 'no-referrer';
-    image.onerror = () => image.remove();
+    image.onerror = () => {
+      image.remove();
+      holder.append(fallbackCoverSvg.cloneNode(true));
+    };
     holder.append(image);
+  } else {
+    holder.append(fallbackCoverSvg.cloneNode(true));
   }
   return holder;
 }
@@ -1890,19 +1903,29 @@ playerInfo = function (j) {
 function syncPlayback() {
   const empty = !playingId;
   $('#player').classList.toggle('is-empty', empty);
-  $('#play-pause').replaceChildren(studioIcon(audio.paused ? 'play' : 'pause'));
-  $('#play-pause').setAttribute('aria-label', audio.paused ? 'Воспроизвести' : 'Пауза');
+  const playBtn = $('#play-pause'),
+    playIcon = audio.paused ? 'play' : 'pause';
+  if (playBtn.dataset.iconState !== playIcon) {
+    playBtn.dataset.iconState = playIcon;
+    playBtn.replaceChildren(studioIcon(playIcon));
+    playBtn.setAttribute('aria-label', audio.paused ? 'Воспроизвести' : 'Пауза');
+  }
   for (const tile of document.querySelectorAll('.track-tile')) {
     const playing = tile.dataset.id === playingId && !audio.paused;
-    tile.classList.toggle('is-playing', playing);
-    const overlay = tile.querySelector('.tile-play-overlay');
-    if (overlay) overlay.replaceChildren(studioIcon(playing ? 'pause' : 'play'));
+    if (tile.classList.contains('is-playing') !== playing) {
+      tile.classList.toggle('is-playing', playing);
+      const overlay = tile.querySelector('.tile-play-overlay');
+      if (overlay) overlay.replaceChildren(studioIcon(playing ? 'pause' : 'play'));
+    }
   }
-  $('#mute').replaceChildren(studioIcon(audio.muted || audio.volume === 0 ? 'muted' : 'volume'));
-  $('#mute').setAttribute(
-    'aria-label',
-    audio.muted || audio.volume === 0 ? 'Включить звук' : 'Выключить звук',
-  );
+  const muteBtn = $('#mute'),
+    muted = audio.muted || audio.volume === 0,
+    muteIcon = muted ? 'muted' : 'volume';
+  if (muteBtn.dataset.iconState !== muteIcon) {
+    muteBtn.dataset.iconState = muteIcon;
+    muteBtn.replaceChildren(studioIcon(muteIcon));
+    muteBtn.setAttribute('aria-label', muted ? 'Включить звук' : 'Выключить звук');
+  }
 }
 audio.onplay = syncPlayback;
 audio.onpause = syncPlayback;
@@ -1936,9 +1959,10 @@ $('#volume').oninput = () => {
 };
 $('#volume').style.setProperty('--range-fill', audio.volume * 100 + '%');
 syncPlayback();
+const compactNumber = new Intl.NumberFormat('ru-RU', { notation: 'compact' });
 renderDiscover = function () {
   const list = $('#discover-results');
-  list.replaceChildren();
+  const fragment = document.createDocumentFragment();
   const visible = searchItems.filter((item) => item.url !== onlineItem?.url);
   for (const item of visible) {
     const card = el('article', undefined, 'search-card'),
@@ -1957,11 +1981,7 @@ renderDiscover = function () {
       el(
         'small',
         (item.duration ? time(item.duration) : '') +
-          (item.views !== null
-            ? ' · ' +
-              new Intl.NumberFormat('ru-RU', { notation: 'compact' }).format(item.views) +
-              ' просм.'
-            : ''),
+          (item.views !== null ? ' · ' + compactNumber.format(item.views) + ' просм.' : ''),
       ),
     );
     const actions = el('div', undefined, 'result-actions'),
@@ -1973,10 +1993,11 @@ renderDiscover = function () {
     actions.append(download, external);
     card.append(visual, body, actions);
     body.ondblclick = () => openOnline(item);
-    list.append(card);
+    fragment.append(card);
   }
   if (!visible.length && !onlineItem)
-    list.append(el('div', 'Ничего не найдено. Попробуйте другой запрос.', 'empty'));
+    fragment.append(el('div', 'Ничего не найдено. Попробуйте другой запрос.', 'empty'));
+  list.replaceChildren(fragment);
 };
 queueResult = async function (item, button, force = false) {
   button.disabled = true;
@@ -2321,7 +2342,11 @@ searchOnline = async (more) => {
   await runSearch(more);
   cacheSearch();
 };
-$('#discover-query').addEventListener('input', cacheSearch);
+let searchCacheTimer;
+$('#discover-query').addEventListener('input', () => {
+  clearTimeout(searchCacheTimer);
+  searchCacheTimer = setTimeout(cacheSearch, 400);
+});
 if (searchCache[discoverService]) {
   const cached = searchCache[discoverService];
   searchItems = cached.items || [];
@@ -2340,7 +2365,7 @@ const scrolls = stateRead('page-scrolls', {}),
 page = (name) => {
   scrolls[activePage] = $('#workspace').scrollTop;
   navigate(name);
-  requestAnimationFrame(() => ($('#workspace').scrollTop = scrolls[name] || 0));
+  $('#workspace').scrollTop = scrolls[name] || 0;
   workspace.savePreferences();
   localStorage.setItem('page-scrolls', JSON.stringify(scrolls));
 };
@@ -2362,12 +2387,30 @@ api('/api/health')
   .then((h) => {
     ready = h.ready;
     $('#engine').textContent = ready ? 'Готов к работе' : 'Инструменты недоступны';
+    button();
   })
   .catch(() => {});
 await refresh();
-requestAnimationFrame(() => ($('#workspace').scrollTop = scrolls[activePage] || 0));
+$('#workspace').scrollTop = scrolls[activePage] || 0;
 window.addEventListener('pagehide', () => {
   scrolls[activePage] = $('#workspace').scrollTop;
   localStorage.setItem('page-scrolls', JSON.stringify(scrolls));
 });
-setInterval(refresh, 2500);
+let refreshTimer, scheduleRefresh;
+scheduleRefresh = () => {
+  clearTimeout(refreshTimer);
+  const active = jobs.some((j) => !terminal(j) || j.analysisStatus === 'running' || j.editing);
+  refreshTimer = setTimeout(
+    async () => {
+      if (!document.hidden) await refresh();
+      scheduleRefresh();
+    },
+    active ? 1500 : 10000,
+  );
+};
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) {
+    refresh().finally(scheduleRefresh);
+  }
+});
+scheduleRefresh();

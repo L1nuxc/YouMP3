@@ -84,7 +84,7 @@ Storage.prototype.setItem = function (key, value) {
   if (this === localStorage && keys.has(key) && snapshot[key] !== String(value)) {
     snapshot[key] = String(value);
     clearTimeout(timer);
-    timer = setTimeout(flush, 350);
+    timer = setTimeout(flush, 1200);
   }
 };
 window.yoump3FlushPreferences = flush;

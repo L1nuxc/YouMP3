@@ -192,6 +192,9 @@ export function installWorkspace(ctx) {
     view = read('library-view', 'grid'),
     collections = read('collections', {}),
     signature = '',
+    recentSig = '',
+    queueSig = '',
+    lastPrefsSig = '',
     inspectorSig = '',
     restored = false,
     currentList = [],
@@ -351,8 +354,7 @@ export function installWorkspace(ctx) {
     count,
     button('Все', () => {
       selected = new Set(currentList.map((j) => j.id));
-      signature = '';
-      render();
+      syncSelection();
     }),
     button(
       'Теги',
@@ -420,8 +422,7 @@ export function installWorkspace(ctx) {
     ),
     iconButton('close', 'Снять выделение', () => {
       selected.clear();
-      signature = '';
-      render();
+      syncSelection();
     }),
   );
   filterRow.after(bulk);
@@ -465,14 +466,18 @@ export function installWorkspace(ctx) {
     }
   });
   function savePreferences() {
-    write('workspace-state', {
+    const payload = {
       filters,
       collection: collection.value,
       query: $('#search').value,
       sort: $('#sort').value,
       source: $('#filter').value,
       page: ctx.pageName(),
-    });
+    };
+    const next = JSON.stringify(payload);
+    if (next === lastPrefsSig) return;
+    lastPrefsSig = next;
+    write('workspace-state', payload);
   }
   $('#search').value = prefs.query || '';
   $('#sort').value = prefs.sort || 'new';
@@ -695,10 +700,17 @@ export function installWorkspace(ctx) {
   }
   function renderQueue() {
     const pending = live().filter((j) => !['done', 'canceled'].includes(j.status));
-    $('#queue-count').textContent = pending.filter((j) => j.status !== 'error').length;
-    $('#queue').replaceChildren();
+    const activeCount = pending.filter((j) => j.status !== 'error').length;
+    const nextQueueSig = JSON.stringify([
+      activeCount,
+      pending.map((j) => [j.id, j.status, Math.round(j.progress || 0), j.title, j.url, j.error]),
+    ]);
+    if (nextQueueSig === queueSig) return;
+    queueSig = nextQueueSig;
+    $('#queue-count').textContent = activeCount;
+    const fragment = document.createDocumentFragment();
     if (!pending.length)
-      $('#queue').append(
+      fragment.append(
         el('p', 'Очередь свободна. Найдите трек или вставьте ссылку.', 'queue-empty'),
       );
     for (const j of pending) {
@@ -741,66 +753,109 @@ export function installWorkspace(ctx) {
           ),
         );
       }
-      $('#queue').append(row);
+      fragment.append(row);
     }
+    $('#queue').replaceChildren(fragment);
   }
-  function render() {
-    if (!job(ctx.inspected()))
-      ctx.setInspected(live().find((j) => j.status === 'done')?.id || live()[0]?.id);
-    currentList = getList();
-    for (const id of selected) if (!job(id)) selected.delete(id);
-    const sig = JSON.stringify([currentList, view, [...selected], ctx.inspected()]);
-    if (sig !== signature) {
-      signature = sig;
-      $('#jobs').className = 'library-view view-' + view;
-      $('#jobs').replaceChildren(
-        ...(currentList.length
-          ? renderLibrary(currentList, view, {
-              ...ctx,
-              selected,
-              enqueue,
-              menu: trackMenu,
-              select: (id, checked) => {
-                checked ? selected.add(id) : selected.delete(id);
-                signature = '';
-                render();
-              },
-              open: (j) => {
-                ctx.setInspected(j.id);
-                document.body.classList.add('inspector-drawer');
-                inspectorSig = '';
-                render();
-              },
-              play,
-              trash: (id) => guard(() => trash([id]))(),
-            })
-          : [
-              el(
-                'div',
-                'Здесь пока нет треков. Измените фильтры, найдите музыку или добавьте файлы.',
-                'empty',
-              ),
-            ]),
-      );
+  function syncSelection() {
+    const inspected = ctx.inspected();
+    for (const tile of document.querySelectorAll('#jobs .track-tile')) {
+      const id = tile.dataset.id;
+      const isSelected = selected.has(id);
+      tile.classList.toggle('selected', id === inspected);
+      tile.classList.toggle('bulk-selected', isSelected);
+      const box = tile.querySelector('.track-select');
+      if (box && box.checked !== isSelected) box.checked = isSelected;
     }
     bulk.hidden = !selected.size;
     count.textContent = 'Выбрано: ' + selected.size;
-    $('#library-total').textContent = currentList.length + ' треков';
-    $('#count').textContent = live().filter((j) => j.status === 'done').length;
-    const recent = live()
+  }
+  function render() {
+    const allLive = live();
+    const liveById = new Map(allLive.map((j) => [j.id, j]));
+    if (!liveById.has(ctx.inspected()))
+      ctx.setInspected(allLive.find((j) => j.status === 'done')?.id || allLive[0]?.id);
+    currentList = getList();
+    for (const id of selected) if (!liveById.has(id)) selected.delete(id);
+    const libraryVisible = !$('#library-page').hidden;
+    if (libraryVisible) {
+      const listSig = JSON.stringify([
+        view,
+        currentList.map((j) => {
+          const base = [
+            j.id,
+            j.title,
+            j.artist,
+            j.duration,
+            j.format,
+            j.status,
+            j.cover,
+            j.modified,
+            j.favorite,
+          ];
+          if (view === 'table') {
+            const m = ctx.music(j);
+            base.push(m.bpm, m.key, m.scale);
+          }
+          return base;
+        }),
+      ]);
+      if (listSig !== signature) {
+        signature = listSig;
+        $('#jobs').className = 'library-view view-' + view;
+        $('#jobs').replaceChildren(
+          ...(currentList.length
+            ? renderLibrary(currentList, view, {
+                ...ctx,
+                selected,
+                enqueue,
+                menu: trackMenu,
+                select: (id, checked) => {
+                  checked ? selected.add(id) : selected.delete(id);
+                  syncSelection();
+                },
+                open: (j) => {
+                  ctx.setInspected(j.id);
+                  document.body.classList.add('inspector-drawer');
+                  inspectorSig = '';
+                  syncSelection();
+                  renderInspector();
+                },
+                play,
+                trash: (id) => guard(() => trash([id]))(),
+              })
+            : [
+                el(
+                  'div',
+                  'Здесь пока нет треков. Измените фильтры, найдите музыку или добавьте файлы.',
+                  'empty',
+                ),
+              ]),
+        );
+      }
+      syncSelection();
+      $('#library-total').textContent = currentList.length + ' треков';
+    }
+    $('#count').textContent = allLive.filter((j) => j.status === 'done').length;
+    const recent = allLive
       .slice()
       .sort((a, b) => b.created - a.created)
       .slice(0, 4);
-    $('#recent').replaceChildren(
-      ...(recent.length
-        ? recent.map(ctx.compact)
-        : [el('div', 'Добавьте первую ссылку или аудиофайл.', 'empty')]),
+    const nextRecentSig = JSON.stringify(
+      recent.map((j) => [j.id, j.title, j.artist, j.status, j.duration, j.cover, j.modified]),
     );
-    renderInspector();
+    if (nextRecentSig !== recentSig) {
+      recentSig = nextRecentSig;
+      $('#recent').replaceChildren(
+        ...(recent.length
+          ? recent.map(ctx.compact)
+          : [el('div', 'Добавьте первую ссылку или аудиофайл.', 'empty')]),
+      );
+    }
+    if (libraryVisible) renderInspector();
     renderQueue();
     syncPlayer();
     savePreferences();
-    enhanceSelects();
     if (!restored) {
       restored = true;
       const id = read('last-track', null),
@@ -1041,9 +1096,14 @@ export function installWorkspace(ctx) {
     if (online?.service === 'soundcloud') {
       $('#player-title').textContent = online.title;
       $('#player-artist').textContent = (online.artist || '') + ' · SoundCloud';
-      $('#play-pause').replaceChildren(icon(onlinePaused ? 'play' : 'pause'));
-      $('#play-pause').setAttribute('aria-label', onlinePaused ? 'Воспроизвести' : 'Пауза');
-      $('#play-pause').disabled = !widget;
+      const playBtn = $('#play-pause'),
+        playIcon = onlinePaused ? 'play' : 'pause';
+      if (playBtn.dataset.iconState !== playIcon) {
+        playBtn.dataset.iconState = playIcon;
+        playBtn.replaceChildren(icon(playIcon));
+        playBtn.setAttribute('aria-label', onlinePaused ? 'Воспроизвести' : 'Пауза');
+      }
+      playBtn.disabled = !widget;
       $('#player').classList.remove('is-empty');
       $('#seek').disabled = !widget;
       $('#seek').max = onlineDuration || 100;
@@ -1051,7 +1111,12 @@ export function installWorkspace(ctx) {
       $('#elapsed').textContent = ctx.time(onlinePosition);
       $('#duration').textContent = ctx.time(onlineDuration);
       $('#volume').value = read('online-volume', 0.65);
-      $('#mute').replaceChildren(icon(+$('#volume').value === 0 ? 'muted' : 'volume'));
+      const muteBtn = $('#mute'),
+        muteIcon = +$('#volume').value === 0 ? 'muted' : 'volume';
+      if (muteBtn.dataset.iconState !== muteIcon) {
+        muteBtn.dataset.iconState = muteIcon;
+        muteBtn.replaceChildren(icon(muteIcon));
+      }
       $('#seek').style.setProperty(
         '--range-fill',
         (onlineDuration ? (onlinePosition / onlineDuration) * 100 : 0) + '%',
@@ -1063,17 +1128,20 @@ export function installWorkspace(ctx) {
     window.dispatchEvent(new CustomEvent('yoump3-audio-start', { detail: source }));
   }
   ctx.audio.addEventListener('play', () => announce('library'));
+  function saveTrackPosition() {
+    if (!ctx.playing()) return;
+    markSaved = Date.now();
+    positionByTrack[ctx.playing()] = ctx.audio.currentTime;
+    write('track-positions', positionByTrack);
+  }
+  ctx.audio.addEventListener('pause', saveTrackPosition);
   ctx.audio.addEventListener('timeupdate', () => {
     if (online?.service === 'soundcloud') {
       syncPlayer();
       return;
     }
     if (ab.on && ab.b !== null && ctx.audio.currentTime >= ab.b) ctx.audio.currentTime = ab.a;
-    if (Date.now() - markSaved > 2000 && ctx.playing()) {
-      markSaved = Date.now();
-      positionByTrack[ctx.playing()] = ctx.audio.currentTime;
-      write('track-positions', positionByTrack);
-    }
+    if (Date.now() - markSaved > 10000 && ctx.playing()) saveTrackPosition();
   });
   ctx.audio.onended = () => adjacent(1, true);
   const toggle = () => {
@@ -1615,15 +1683,22 @@ export function installWorkspace(ctx) {
   notice.setAttribute('aria-live', 'polite');
   document.body.append(notice);
   let dismissedVersion = '',
-    lastUpdateSig = '';
+    lastUpdateSig = '',
+    lastRenderedUpdateSig = '';
   async function updateUpdates() {
     if (!window.desktop?.updateState) {
-      $('#update-status').textContent = 'Обновления доступны в установленном приложении Windows.';
-      $('#update-action').disabled = true;
+      if (lastRenderedUpdateSig !== 'no-desktop') {
+        lastRenderedUpdateSig = 'no-desktop';
+        $('#update-status').textContent = 'Обновления доступны в установленном приложении Windows.';
+        $('#update-action').disabled = true;
+      }
       return;
     }
     try {
       const s = await window.desktop.updateState();
+      const sig = JSON.stringify(s);
+      if (sig === lastRenderedUpdateSig) return;
+      lastRenderedUpdateSig = sig;
       $('#update-dot').hidden = !['available', 'ready'].includes(s.status);
       $('#update-status').textContent =
         'Версия ' +
@@ -1648,9 +1723,9 @@ export function installWorkspace(ctx) {
               ? await window.desktop.installUpdate()
               : await window.desktop.checkUpdate();
         if (result?.error) toast(result.error);
+        lastRenderedUpdateSig = '';
         await updateUpdates();
       });
-      const sig = JSON.stringify(s);
       if (
         sig !== lastUpdateSig &&
         ['available', 'downloading', 'ready'].includes(s.status) &&
@@ -1712,8 +1787,23 @@ export function installWorkspace(ctx) {
   $('#trim-audio').addEventListener('play', () => announce('trim'));
   enhanceSelects();
   let scheduled = false;
-  new MutationObserver(() => {
-    if (!scheduled) {
+  new MutationObserver((records) => {
+    let needsCheck = !!(popup && !popup.owner?.isConnected);
+    if (!needsCheck) {
+      for (const r of records) {
+        for (const n of r.addedNodes) {
+          if (
+            n.nodeType === 1 &&
+            (n.tagName === 'SELECT' || n.querySelector?.('select:not([data-enhanced])'))
+          ) {
+            needsCheck = true;
+            break;
+          }
+        }
+        if (needsCheck) break;
+      }
+    }
+    if (needsCheck && !scheduled) {
       scheduled = true;
       requestAnimationFrame(() => {
         scheduled = false;
@@ -1725,7 +1815,10 @@ export function installWorkspace(ctx) {
   window.addEventListener('yoump3-preferences-error', () =>
     toast('Не удалось сохранить настройки. Проверьте свободное место; запись будет повторена.'),
   );
-  window.addEventListener('pagehide', savePreferences);
+  window.addEventListener('pagehide', () => {
+    saveTrackPosition();
+    savePreferences();
+  });
   return {
     render,
     renderInspector,

@@ -39,11 +39,16 @@ await mkdir(downloads, { recursive: true });
 const ytdlp = process.env.YTDLP_PATH || path.join(root, 'tools', 'yt-dlp.exe');
 const ffmpeg = process.env.FFMPEG_PATH || 'ffmpeg';
 const settingsPath = path.join(downloads, 'settings.json');
+const preferencesPath = path.join(downloads, 'preferences.json');
+const indexPath = path.join(downloads, 'library.json');
 export let settings = { metadata: true, cover: true, folder: process.env.YOUMP3_EXPORTS || '' };
-Object.assign(
-  settings,
-  await readJSON(settingsPath, {}, (v) => v && typeof v === 'object' && !Array.isArray(v)),
-);
+const [loadedSettings, loadedPreferences, stored, dirEntries] = await Promise.all([
+  readJSON(settingsPath, {}, (v) => v && typeof v === 'object' && !Array.isArray(v)),
+  readJSON(preferencesPath, {}, (v) => v && typeof v === 'object' && !Array.isArray(v)),
+  readJSON(indexPath, [], (v) => Array.isArray(v) && v.every(validJob)),
+  readdir(downloads, { withFileTypes: true }),
+]);
+Object.assign(settings, loadedSettings);
 export async function setFolder(folder) {
   settings.folder = folder;
   await atomicJSON(settingsPath, settings);
@@ -59,50 +64,66 @@ export function stopWorkers() {
   for (const child of children) terminateProcess(child);
   for (const worker of workers) worker.terminate();
 }
-let preferences = await readJSON(
-  path.join(downloads, 'preferences.json'),
-  {},
-  (v) => v && typeof v === 'object' && !Array.isArray(v),
-);
-const indexPath = path.join(downloads, 'library.json');
-let stored = await readJSON(indexPath, [], (v) => Array.isArray(v) && v.every(validJob));
+let preferences = loadedPreferences;
+let startupDirty = false;
 const jobs = new Map(
   stored.map((j) => {
     if (!['done', 'error', 'canceled'].includes(j.status)) {
       j.status = 'queued';
       j.interrupted = true;
       delete j.error;
+      startupDirty = true;
     }
-    j.editing = false;
-    if (j.analysisStatus === 'running') j.analysisStatus = 'idle';
+    if (j.editing) {
+      j.editing = false;
+      startupDirty = true;
+    } else {
+      j.editing = false;
+    }
+    if (j.analysisStatus === 'running') {
+      j.analysisStatus = 'idle';
+      startupDirty = true;
+    }
     return [j.id, j];
   }),
 );
+const jobsCache = new Map();
+function invalidateJobsCache() {
+  jobsCache.clear();
+}
 let saving = Promise.resolve();
 function persist() {
+  invalidateJobsCache();
   saving = atomicJSON(indexPath, [...jobs.values()]);
   return saving;
 }
-for (const entry of await readdir(downloads, { withFileTypes: true })) {
-  if (!entry.isDirectory() || !/^[-a-f0-9]{36}$/.test(entry.name) || jobs.has(entry.name)) continue;
-  const files = await readdir(path.join(downloads, entry.name));
-  const file = files.find((f) => /^audio\.(mp3|wav|flac|m4a|opus|ogg)$/.test(f));
-  if (file) {
-    const s = await stat(path.join(downloads, entry.name, file));
-    jobs.set(entry.name, {
-      id: entry.name,
-      title: 'Ранее скачанное аудио',
-      format: path.extname(file).slice(1),
-      file,
-      status: 'done',
-      progress: 100,
-      size: s.size,
-      created: s.birthtimeMs,
-      service: 'archive',
-    });
-  }
+const orphanDirs = dirEntries.filter(
+  (entry) => entry.isDirectory() && /^[-a-f0-9]{36}$/.test(entry.name) && !jobs.has(entry.name),
+);
+if (orphanDirs.length) {
+  await Promise.all(
+    orphanDirs.map(async (entry) => {
+      const files = await readdir(path.join(downloads, entry.name));
+      const file = files.find((f) => /^audio\.(mp3|wav|flac|m4a|opus|ogg)$/.test(f));
+      if (file) {
+        const s = await stat(path.join(downloads, entry.name, file));
+        jobs.set(entry.name, {
+          id: entry.name,
+          title: 'Ранее скачанное аудио',
+          format: path.extname(file).slice(1),
+          file,
+          status: 'done',
+          progress: 100,
+          size: s.size,
+          created: s.birthtimeMs,
+          service: 'archive',
+        });
+        startupDirty = true;
+      }
+    }),
+  );
 }
-await persist();
+if (startupDirty) await persist();
 let analyzing = false;
 async function analyze(job) {
   analyzing = true;
@@ -285,6 +306,7 @@ async function processJob(job) {
       if (!parent || parent.status !== 'done') throw new Error('Исходник недоступен.');
       job.status = 'converting';
       job.file = 'audio.' + job.format;
+      invalidateJobsCache();
       if (parent.cover && job.settings.cover) {
         await copyFile(path.join(downloads, parent.id, 'cover.jpg'), path.join(dir, 'cover.jpg'));
         job.cover = true;
@@ -307,6 +329,7 @@ async function processJob(job) {
       return;
     }
     job.status = 'info';
+    invalidateJobsCache();
     const info = JSON.parse(
       await run(
         ytdlp,
@@ -358,10 +381,17 @@ async function processJob(job) {
       conversionArgs(job, dir),
       (line) => {
         const m = line.match(/download:\s*([\d.]+)%/);
-        if (m) job.progress = Math.min(99, Number(m[1]));
+        if (m) {
+          const nextProgress = Math.min(99, Number(m[1]));
+          if (nextProgress !== job.progress) {
+            job.progress = nextProgress;
+            invalidateJobsCache();
+          }
+        }
         if (line.includes('[ExtractAudio]')) {
           job.status = 'converting';
           job.progress = 99;
+          invalidateJobsCache();
         }
       },
       job,
@@ -373,6 +403,7 @@ async function processJob(job) {
     job.status = 'converting';
     job.progress = 99;
     job.file = 'audio.' + job.format;
+    invalidateJobsCache();
     if (info.thumbnail && job.settings.cover) {
       try {
         const thumb = await fetchCover(info.thumbnail, dir);
@@ -446,6 +477,49 @@ async function bodyJSON(req, limit = 262144) {
     throw Object.assign(new Error('Ожидается объект JSON'), { status: 400 });
   }
 }
+let healthCache = null;
+async function checkBinary(bin, versionArgs) {
+  if (bin.includes(path.sep) || bin.includes('/')) {
+    try {
+      const s = await stat(bin);
+      return s.isFile() && s.size > 0;
+    } catch {
+      return false;
+    }
+  }
+  try {
+    await run(bin, versionArgs);
+    return true;
+  } catch {
+    return false;
+  }
+}
+async function getHealth() {
+  if (healthCache?.ready) return healthCache;
+  const [ytdlpOk, ffmpegOk] = await Promise.all([
+    checkBinary(ytdlp, ['--version']),
+    checkBinary(ffmpeg, ['-version']),
+  ]);
+  const result = { ready: ytdlpOk && ffmpegOk, ytdlp: ytdlpOk, ffmpeg: ffmpegOk };
+  if (result.ready) healthCache = result;
+  return result;
+}
+const assetCache = new Map();
+async function readAsset(asset) {
+  const full = path.join(root, 'public', asset);
+  const s = await stat(full);
+  const cached = assetCache.get(asset);
+  if (cached && cached.mtimeMs === s.mtimeMs && cached.size === s.size) return cached;
+  const buf = await readFile(full);
+  const entry = {
+    buf,
+    mtimeMs: s.mtimeMs,
+    size: s.size,
+    etag: `"${s.size}-${Math.trunc(s.mtimeMs)}"`,
+  };
+  assetCache.set(asset, entry);
+  return entry;
+}
 export const server = http.createServer(async (req, res) => {
   try {
     if (!/^((127\.0\.0\.1|localhost):\d+)$/.test(req.headers.host || ''))
@@ -499,8 +573,11 @@ export const server = http.createServer(async (req, res) => {
       pump();
       return json(res, 200, { ok: true });
     }
-    if (u.pathname === '/api/storage' && req.method === 'GET')
-      return json(res, 200, { ...(await storageReport(downloads, [...jobs.values()])), warnings });
+    if (u.pathname === '/api/storage' && req.method === 'GET') {
+      const report = await storageReport(downloads, [...jobs.values()]);
+      invalidateJobsCache();
+      return json(res, 200, { ...report, warnings });
+    }
     if (u.pathname === '/api/storage/clean' && req.method === 'POST') {
       if (isBusy()) return json(res, 409, { error: 'Дождитесь завершения задач.' });
       const b = await bodyJSON(req);
@@ -528,6 +605,7 @@ export const server = http.createServer(async (req, res) => {
       const dir = path.join(downloads, j.id);
       if (editRoute[1] === 'art') {
         j.editing = true;
+        invalidateJobsCache();
         const temp = path.join(dir, 'custom-image');
         try {
           const chunks = [];
@@ -554,11 +632,13 @@ export const server = http.createServer(async (req, res) => {
             path.join(dir, 'pending-cover.jpg'),
           ]);
           j.pendingCover = true;
+          invalidateJobsCache();
           return json(res, 200, { ok: true });
         } catch {
           return json(res, 400, { error: 'Не удалось прочитать изображение.' });
         } finally {
           j.editing = false;
+          invalidateJobsCache();
           await unlink(temp).catch(() => {});
         }
       }
@@ -574,6 +654,7 @@ export const server = http.createServer(async (req, res) => {
           .slice(0, 200);
       if (!title) return json(res, 400, { error: 'Укажите название.' });
       j.editing = true;
+      invalidateJobsCache();
       try {
         const cover = b.removeCover
           ? null
@@ -619,6 +700,7 @@ export const server = http.createServer(async (req, res) => {
         return json(res, 500, { error: e.message });
       } finally {
         j.editing = false;
+        invalidateJobsCache();
       }
     }
     const waveMatch = u.pathname.match(/^\/api\/wave\/([a-f0-9-]+)$/);
@@ -892,31 +974,31 @@ export const server = http.createServer(async (req, res) => {
       return json(res, 202, { ok: true });
     }
     if (u.pathname === '/api/health') {
-      const checks = await Promise.allSettled([
-        run(ytdlp, ['--version']),
-        run(ffmpeg, ['-version']),
-      ]);
-      return json(res, 200, {
-        ready: checks.every((x) => x.status === 'fulfilled'),
-        ytdlp: checks[0].status === 'fulfilled',
-        ffmpeg: checks[1].status === 'fulfilled',
-      });
+      const result = await getHealth();
+      return json(res, 200, result);
     }
     if (u.pathname === '/api/jobs' && req.method === 'GET') {
       await saving;
-      const payload = [...jobs.values()]
-        .filter((j) => (u.searchParams.has('trash') ? j.deletedAt : !j.deletedAt))
-        .map(({ file, description, ...j }) =>
-          u.searchParams.has('compact') ? j : { ...j, description },
-        );
-      const text = JSON.stringify(payload),
-        tag = '"' + createHash('sha256').update(text).digest('hex') + '"';
-      res.setHeader('ETag', tag);
-      if (req.headers['if-none-match'] === tag) {
+      const trash = u.searchParams.has('trash');
+      const compact = u.searchParams.has('compact');
+      const cacheKey = (trash ? 2 : 0) | (compact ? 1 : 0);
+      let cached = jobsCache.get(cacheKey);
+      if (!cached) {
+        const payload = [...jobs.values()]
+          .filter((j) => (trash ? j.deletedAt : !j.deletedAt))
+          .map(({ file, description, ...j }) => (compact ? j : { ...j, description }));
+        const text = JSON.stringify(payload);
+        const tag = '"' + createHash('sha256').update(text).digest('hex') + '"';
+        cached = { text, tag };
+        jobsCache.set(cacheKey, cached);
+      }
+      res.setHeader('ETag', cached.tag);
+      if (req.headers['if-none-match'] === cached.tag) {
         res.writeHead(304);
         return res.end();
       }
-      return json(res, 200, payload);
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(cached.text);
     }
 
     if (u.pathname === '/api/jobs' && req.method === 'POST') {
@@ -969,8 +1051,20 @@ export const server = http.createServer(async (req, res) => {
       try {
         s = await stat(file);
       } catch {
-        j.missing = !cover;
+        if (!cover && !j.missing) {
+          j.missing = true;
+          invalidateJobsCache();
+        }
         return json(res, 404, { error: 'Файл отсутствует на диске.' });
+      }
+      if (cover) {
+        const etag = `"${s.size}-${Math.trunc(s.mtimeMs)}"`;
+        res.setHeader('ETag', etag);
+        res.setHeader('Cache-Control', 'private, max-age=300');
+        if (req.headers['if-none-match'] === etag) {
+          res.writeHead(304);
+          return res.end();
+        }
       }
       let range;
       if (req.headers.range) {
@@ -1051,6 +1145,7 @@ export const server = http.createServer(async (req, res) => {
     };
     const asset = assets[u.pathname];
     if (!asset) return json(res, 404, { error: 'Не найдено' });
+    const entry = await readAsset(asset);
     res.setHeader(
       'Content-Type',
       asset.endsWith('svg')
@@ -1061,7 +1156,13 @@ export const server = http.createServer(async (req, res) => {
             ? 'text/javascript'
             : 'text/html; charset=utf-8',
     );
-    res.end(await readFile(path.join(root, 'public', asset)));
+    res.setHeader('ETag', entry.etag);
+    res.setHeader('Cache-Control', asset.endsWith('svg') ? 'public, max-age=86400' : 'no-cache');
+    if (req.headers['if-none-match'] === entry.etag) {
+      res.writeHead(304);
+      return res.end();
+    }
+    res.end(entry.buf);
   } catch (e) {
     if (res.headersSent) {
       res.destroy();
