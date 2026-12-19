@@ -8,7 +8,7 @@
     <link rel="icon" href="/logo.svg" type="image/svg+xml" />
     <link rel="stylesheet" href="/style.css" />
     <link rel="stylesheet" href="/workspace.css" />
-    <link rel="stylesheet" href="/games.css" />
+    <link rel="stylesheet" href="/studio-redesign.css" />
   </head>
   <body data-service="youtube" class="studio-shell has-player">
     <header class="titlebar">
@@ -29,8 +29,6 @@
           <button data-page="favorites">
             <span data-icon="heart"></span><span>Избранное</span>
           </button>
-          <span class="nav-divider"></span
-          ><button data-page="games"><span data-icon="coffee"></span><span>Перерыв</span></button>
         </nav>
         <div class="sidebar-bottom">
           <span id="engine" role="status">Подключение…</span
@@ -146,7 +144,7 @@
         <section id="settings-page" hidden>
           <div class="page-heading">
             <h1>Настройки</h1>
-            <span class="version-badge">v1.0.1</span>
+            <span class="version-badge">v1.1.0</span>
           </div>
           <div class="settings-card">
             <section>
@@ -254,34 +252,6 @@
             </div>
           </div>
           <button id="discover-more" hidden type="button">Показать ещё</button>
-        </section>
-        <section id="games-page" hidden>
-          <div class="intro games-heading">
-            <div>
-              <span class="eyebrow">МИНУТА ДЛЯ СЕБЯ</span>
-              <h1>Перерыв.</h1>
-              <p>4 игры · рекорды · сохранение прогресса</p>
-            </div>
-            <div class="games-actions">
-              <button id="game-resume"><span data-icon="play"></span>Продолжить игру</button>
-              <label class="toggle-row game-sound-toggle"
-                ><span>Звуки эффектов</span><input id="game-sound" type="checkbox" role="switch"
-              /></label>
-            </div>
-          </div>
-          <div id="game-menu" class="game-menu"></div>
-          <section id="game-playroom" hidden>
-            <div class="game-toolbar">
-              <button id="game-home">← Все игры</button>
-              <h2 id="game-name"></h2>
-              <span id="game-record"></span><button id="game-pause">Ⅱ Пауза</button
-              ><button id="game-restart">Заново</button>
-            </div>
-            <p id="game-status" class="game-status" role="status"></p>
-            <div id="game-board" class="game-board"></div>
-            <div id="game-controls" class="game-controls"></div>
-          </section>
-          <div id="game-toast" class="game-toast" role="status" hidden></div>
         </section>
       </main>
       <aside id="context-panel" aria-label="Панель трека и очередь">

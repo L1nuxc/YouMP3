@@ -45,10 +45,9 @@ test('missing media cannot crash the server; trash, ETags and UI state survive p
     let origin = await start();
     assert.equal((await fetch(origin + '/api/files/' + id)).status, 404);
     assert.equal((await fetch(origin + '/api/jobs')).status, 200);
-    assert.equal((await fetch(origin + '/api/games', { method: 'POST', body: '[]' })).status, 400);
     assert.equal(
       (
-        await fetch(origin + '/api/games', {
+        await fetch(origin + '/api/preferences', {
           method: 'POST',
           headers: { Origin: 'https://example.com' },
           body: '{}',

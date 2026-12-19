@@ -1329,6 +1329,7 @@ export function installWorkspace(ctx) {
     write('panel-collapsed', document.body.classList.contains('panel-collapsed'));
   });
   collapse.classList.add('panel-collapse');
+  collapse.prepend(el('span', 'Панель'));
   $('.titlebar').append(collapse);
   document.body.classList.toggle('panel-collapsed', read('panel-collapsed', false));
   const helpButton = button('Как пользоваться', showIntro, 'text-button', 'help');
@@ -1350,8 +1351,8 @@ export function installWorkspace(ctx) {
           'Пробел — пауза, стрелки — перемотка и громкость. Кнопка очереди показывает следующие треки. A и B повторяют выбранный участок; обрезка открывается в панели трека.',
         ],
         [
-          'Сохранения и перерыв',
-          'В настройках можно сделать резервную копию с музыкой и прогрессом. Обновления скачиваются только по вашей кнопке. В «Перерыве» четыре игры с инструкциями.',
+          'Резервные копии и обновления',
+          'В настройках можно сделать резервную копию с музыкой и настройками. Обновления скачиваются только по вашей кнопке.',
         ],
       ];
     let index = 0;
@@ -1407,7 +1408,7 @@ export function installWorkspace(ctx) {
     el('h2', 'Библиотека и резервная копия'),
     el(
       'p',
-      'Копия включает аудио, теги, избранное, анализ и прогресс игр. Восстановление добавляет отсутствующие треки.',
+      'Копия включает аудио, теги, избранное и анализ. Восстановление добавляет отсутствующие треки.',
     ),
   );
   const storageInfo = el(
@@ -1437,7 +1438,6 @@ export function installWorkspace(ctx) {
       guard(async () => {
         if (!window.desktop?.createBackup)
           return toast('Резервная копия с аудиофайлами доступна в приложении Windows.');
-        await window.yoump3FlushGames?.();
         await window.yoump3FlushPreferences?.();
         const r = await window.desktop.createBackup();
         if (r) toast('Копия создана: ' + r.folder);
@@ -1453,13 +1453,11 @@ export function installWorkspace(ctx) {
         ctx.audio.pause();
         clearOnline();
         window.dispatchEvent(new CustomEvent('yoump3-audio-start', { detail: 'backup' }));
-        await window.yoump3FlushGames?.();
         await window.yoump3FlushPreferences?.();
         const r = await window.desktop.restoreBackup();
         if (r) {
           toast('Восстановлено треков: ' + r.count);
           await window.yoump3ReloadPreferences?.();
-          await window.yoump3RestoreGames?.();
           location.reload();
         }
       }),
@@ -1579,7 +1577,7 @@ export function installWorkspace(ctx) {
         return;
       }
       if (!ctx.playing() && !online && e.key !== '?') return;
-      if (editing || e.ctrlKey || e.metaKey || e.altKey || ctx.pageName() === 'games') return;
+      if (editing || e.ctrlKey || e.metaKey || e.altKey) return;
       let handled = true;
       switch (e.code) {
         case 'Space':

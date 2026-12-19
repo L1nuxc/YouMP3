@@ -1,8 +1,8 @@
 import './preferences.js';
 import { installWorkspace } from './workspace.js';
+import { installLiquidMotion } from './motion.js';
 import { createIcon } from './icons.js';
 import { resolvedMusic, descriptionMusic } from '/description-music.mjs';
-import { initGames } from '/games.js';
 const $ = (s) => document.querySelector(s);
 const formats = {
   mp3: ['128', '192', '256', '320'],
@@ -17,7 +17,6 @@ let selected = 'mp3',
   jobs = [],
   signature = '';
 function page(name) {
-  $('#games-page').hidden = name !== 'games';
   $('#download-page').hidden = name !== 'download';
   $('#library-page').hidden = name !== 'library';
   $('#settings-page').hidden = name !== 'settings';
@@ -1350,7 +1349,7 @@ page = function (name) {
   const library = name === 'favorites' ? 'library' : name;
   previousPage(library);
   document.body.dataset.page = name;
-  document.body.classList.toggle('wide-workspace', ['settings', 'games'].includes(name));
+  document.body.classList.toggle('wide-workspace', name === 'settings');
   document.body.classList.remove('inspector-drawer');
   $('#favorites').checked = name === 'favorites';
   $('#library-title').textContent = name === 'favorites' ? 'Избранное' : 'Библиотека';
@@ -2081,7 +2080,6 @@ document.addEventListener('keydown', (e) => {
     e.code === 'Space' &&
     !['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON'].includes(document.activeElement?.tagName) &&
     !document.querySelector('dialog[open]') &&
-    activePage !== 'games' &&
     playingId
   ) {
     e.preventDefault();
@@ -2348,7 +2346,7 @@ page = (name) => {
 };
 const savedPage = stateRead('workspace-state', {}).page;
 page(
-  ['discover', 'download', 'library', 'favorites', 'games', 'settings'].includes(savedPage)
+  ['discover', 'download', 'library', 'favorites', 'settings'].includes(savedPage)
     ? savedPage
     : 'discover',
 );
@@ -2359,18 +2357,13 @@ window.yoump3FlushPreferences = async () => {
   workspace.savePreferences();
   await flushPreferences();
 };
-await initGames({
-  jobs: () => jobs,
-  onSound: () => {
-    audio.pause();
-    closeOnline();
-  },
-});
-try {
-  const h = await api('/api/health');
-  ready = h.ready;
-  $('#engine').textContent = ready ? '● Локально' : 'Инструменты недоступны';
-} catch {}
+installLiquidMotion();
+api('/api/health')
+  .then((h) => {
+    ready = h.ready;
+    $('#engine').textContent = ready ? 'Готов к работе' : 'Инструменты недоступны';
+  })
+  .catch(() => {});
 await refresh();
 requestAnimationFrame(() => ($('#workspace').scrollTop = scrolls[activePage] || 0));
 window.addEventListener('pagehide', () => {

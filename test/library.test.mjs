@@ -77,23 +77,6 @@ test('import, analysis, file download and library survive server restart', async
     assert.equal(wave.peaks.length, 900);
     assert.ok(wave.peaks.some((v) => v > 0));
     assert.equal(wave.duration, 20);
-    const gameSave = {
-      schema: 2,
-      updated: Date.now(),
-      last: '2048',
-      records: { 2048: 256 },
-      states: { 2048: { board: [2, 4, 8, ...Array(13).fill(0)], score: 20 } },
-    };
-    assert.equal(
-      (
-        await fetch(origin + '/api/games', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(gameSave),
-        })
-      ).status,
-      200,
-    );
     assert.equal(
       (
         await fetch(origin + '/api/correct/' + id, {
@@ -110,7 +93,6 @@ test('import, analysis, file download and library survive server restart', async
     assert.equal(restored.title, 'Test-C-major-120');
     assert.deepEqual(restored.analysis, job.analysis);
     assert.equal(restored.manualAnalysis.confirmed, true);
-    assert.deepEqual(await (await fetch(origin + '/api/games')).json(), gameSave);
   } finally {
     await stop();
     await rm(dir, { recursive: true, force: true });

@@ -1,4 +1,3 @@
-import { validGameSave } from './public/game-models.js';
 import { descriptionMusic } from './src/description-music.mjs';
 import { correction } from './src/edits.mjs';
 import http from 'node:http';
@@ -55,12 +54,6 @@ const searches = new Map();
 let maintenanceTask = null;
 const waves = new Map(),
   descriptions = new Map();
-let gameState = await readJSON(
-  path.join(downloads, 'games.json'),
-  {},
-  (v) => v && typeof v === 'object' && !Array.isArray(v),
-);
-let gameSaving = Promise.resolve();
 const workers = new Set();
 export function stopWorkers() {
   for (const child of children) terminateProcess(child);
@@ -628,18 +621,6 @@ export const server = http.createServer(async (req, res) => {
         j.editing = false;
       }
     }
-    if (u.pathname === '/api/games') {
-      if (req.method === 'POST') {
-        const b = await bodyJSON(req);
-        if (!validGameSave(b)) return json(res, 400, { error: 'Некорректное сохранение игры' });
-        gameSaving = atomicJSON(path.join(downloads, 'games.json'), b);
-        await gameSaving;
-        gameState = b;
-        return json(res, 200, { ok: true });
-      }
-      if (req.method === 'GET') return json(res, 200, gameState);
-      return json(res, 405, { error: 'Метод не поддерживается' });
-    }
     const waveMatch = u.pathname.match(/^\/api\/wave\/([a-f0-9-]+)$/);
     if (waveMatch && req.method === 'GET') {
       const j = jobs.get(waveMatch[1]);
@@ -1055,20 +1036,18 @@ export const server = http.createServer(async (req, res) => {
       '/preferences.js': 'preferences.js',
       '/workspace.js': 'workspace.js',
       '/workspace.css': 'workspace.css',
+      '/studio-redesign.css': 'studio-redesign.css',
+      '/motion.js': 'motion.js',
       '/icons.js': 'icons.js',
       '/lucide.svg': 'lucide.svg',
       '/check.svg': 'check.svg',
       '/library-view.js': 'library-view.js',
-      '/game-models.js': 'game-models.js',
       '/logo.svg': 'logo.svg',
-      '/games.css': 'games.css',
       '/timeline.css': 'timeline.css',
       '/description-music.mjs': '../src/description-music.mjs',
       '/': 'index.html',
       '/style.css': 'style.css',
       '/app.js': 'app.js',
-      '/games.js': 'games.js',
-      '/games-rules.js': 'games-rules.js',
     };
     const asset = assets[u.pathname];
     if (!asset) return json(res, 404, { error: 'Не найдено' });
@@ -1135,26 +1114,14 @@ export const waitForMaintenance = () => maintenanceTask?.catch(() => {});
 export function backupTo(folder) {
   return withMaintenance(async () => {
     await saving;
-    await gameSaving;
-    return backupLibrary(
-      downloads,
-      folder,
-      structuredClone([...jobs.values()]),
-      gameState,
-      preferences,
-    );
+    return backupLibrary(downloads, folder, structuredClone([...jobs.values()]), {}, preferences);
   });
 }
 export function restoreFrom(folder) {
   return withMaintenance(async () => {
     await saving;
-    await gameSaving;
     const result = await restoreLibrary(downloads, folder, jobs);
     for (const j of result.jobs) jobs.set(j.id, j);
-    if (result.games && typeof result.games === 'object' && !Array.isArray(result.games)) {
-      gameState = result.games;
-      await atomicJSON(path.join(downloads, 'games.json'), gameState);
-    }
     if (
       result.preferences &&
       typeof result.preferences === 'object' &&

@@ -70,27 +70,6 @@ app.whenReady().then(async () => {
         'seek-step': '5',
       }),
     );
-    await fs.writeFile(
-      path.join(root, 'games.json'),
-      JSON.stringify({
-        schema: 2,
-        records: { 'snake-normal': 100 },
-        states: {
-          2048: { board: [2, 2, 0, 0, ...Array(12).fill(0)], score: 0 },
-          snake: {
-            body: [
-              [15, 7],
-              [14, 7],
-              [13, 7],
-            ],
-            dir: [1, 0],
-            food: [1, 1],
-            score: 0,
-            speed: 'normal',
-          },
-        },
-      }),
-    );
     process.env.PORT = '0';
     process.env.YOUMP3_DOWNLOADS = root;
     process.env.FFMPEG_PATH = ffmpeg;
@@ -266,86 +245,6 @@ app.whenReady().then(async () => {
       if (!document.querySelector('#trim-dialog').open || !document.querySelector('#trim-fade-in'))
         throw Error('Trim editor/fades missing');
       document.querySelector('[data-close=trim-dialog]').click();
-    });
-    phase = 'games';
-    await run(async () => {
-      const wait = (ms) => new Promise((r) => setTimeout(r, ms)),
-        assert = (v, m) => {
-          if (!v) throw Error(m);
-        };
-      document.querySelector('[data-page=games]').click();
-      assert(document.querySelectorAll('.game-card').length === 4, 'exactly four games');
-      document.querySelector('[data-game=studio]').click();
-      const earn = document.querySelector('.studio-earn');
-      earn.focus();
-      const before = document.querySelector('.studio-scene b').textContent;
-      earn.click();
-      await wait(350);
-      assert(earn === document.querySelector('.studio-earn'), 'stable clicker button');
-      await wait(1100);
-      const saved = await (await fetch('/api/games')).json();
-      assert(saved.states.studio.coins >= 1, 'continuous clicker persistence');
-      assert(document.querySelector('.studio-scene b').textContent !== before, 'click income');
-      document.querySelector('#game-home').click();
-      document.querySelector('[data-game="2048"]').click();
-      document.body.dispatchEvent(
-        new KeyboardEvent('keydown', { code: 'ArrowLeft', key: 'ArrowLeft', bubbles: true }),
-      );
-      await wait(230);
-      assert(document.querySelector('#game-status').textContent.includes('4'), '2048 merge');
-      assert(document.querySelector('.number-tile.merged'), 'merge animation');
-      document.body.dispatchEvent(
-        new KeyboardEvent('keydown', { code: 'KeyZ', key: 'z', bubbles: true }),
-      );
-      assert(document.querySelectorAll('.number-tile').length === 2, '2048 undo');
-    });
-    await delay(200);
-    await fs.writeFile(
-      path.resolve('build/design-games.png'),
-      (await w.webContents.capturePage()).toPNG(),
-    );
-    phase = 'snake-and-guess';
-    await run(async () => {
-      const wait = (ms) => new Promise((r) => setTimeout(r, ms)),
-        assert = (v, m) => {
-          if (!v) throw Error(m);
-        };
-      document.querySelector('#game-home').click();
-      document.querySelector('[data-game=snake]').click();
-      assert(document.querySelector('.snake-field canvas'), 'snake canvas');
-      [...document.querySelectorAll('#game-controls button')]
-        .find((b) => b.textContent === 'Начать')
-        .click();
-      document.querySelector('#game-pause').click();
-      assert(!document.querySelector('#game-pause-message').hidden, 'snake pause');
-      assert(document.querySelector('.snake-overlay').textContent.length > 0, 'snake instructions');
-      document.querySelector('#game-pause').click();
-      for (let n = 0; n < 120 && !document.querySelector('.game-result'); n++) await wait(50);
-      assert(document.querySelector('.game-result'), 'snake collision result');
-      await wait(1200);
-      const saved = await (await fetch('/api/games')).json();
-      assert(
-        !saved.states.snake && saved.records['snake-normal'] === 100,
-        'finished game saved without new record',
-      );
-      document.querySelector('#game-home').click();
-      document.querySelector('[data-game=guess]').click();
-      assert(document.querySelector('[aria-label="Громкость угадай трек"]'), 'guess volume');
-      for (let n = 0; n < 100 && document.querySelector('.guess-listen').disabled; n++)
-        await wait(50);
-      assert(!document.querySelector('.guess-listen').disabled, 'guess audio ready');
-      document.querySelector('.guess-listen').click();
-      await wait(200);
-      assert(
-        [...document.querySelectorAll('.guess-choices button')].some((b) => !b.disabled),
-        'answers after listening',
-      );
-      document.querySelector('.guess-choices button').click();
-      assert(
-        document.querySelector('.guess-feedback').textContent.length > 0,
-        'round feedback persists',
-      );
-      document.querySelector('#game-home').click();
     });
     phase = 'delete';
     await run(async () => {
@@ -624,13 +523,6 @@ app.whenReady().then(async () => {
               throw Error('Settings buttons touch');
           }
         }
-        document.querySelector('[data-page=games]').click();
-        const sound = document.querySelector('#game-sound');
-        if (
-          sound.getAttribute('role') !== 'switch' ||
-          getComputedStyle(sound).appearance !== 'none'
-        )
-          throw Error('Game effects switch');
         document.querySelector('[data-page=library]').click();
       });
       await fs.writeFile(
@@ -650,7 +542,7 @@ app.whenReady().then(async () => {
             'long titles, full-width rows and column geometry at 1440/1360/1000/760',
             'neutral chrome and official Lucide icons',
             'local/SoundCloud volume wheel, bounds and unmute',
-            'settings button spacing and game effects switch',
+            'settings button spacing',
             'bulk selection',
             'visible actions',
             'real audio',
@@ -659,13 +551,8 @@ app.whenReady().then(async () => {
             'source detection',
             'drafts',
             'trim/fades',
-            'four games',
-            'stable clicker and continuous saves',
             'SoundCloud volume and seeking (Widget API contract)',
             'update notice and explicit download',
-            '2048 merge/undo',
-            'snake pause',
-            'guess audio/volume/feedback',
             'trash/undo',
             'responsive 1440/1000/760',
           ],

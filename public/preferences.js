@@ -19,8 +19,6 @@ const keys = new Set([
   'seek-step',
   'online-volume',
   'online-before-mute',
-  'guess-volume',
-  'game-effects',
   'discover-service',
   'download-format',
   'discover-format',
