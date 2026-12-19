@@ -21,7 +21,7 @@ npm run format:check
 npm run dist
 ```
 
-Результат: release/YouMP3-Setup-1.0.0-x64.exe.
+Результат: `release/YouMP3-Setup-<version>-x64.exe`.
 В установщик включаются runtime, кодеки и resources/YouMP3-source.zip.
 Перед сборкой исходники собираются по списку разрешённых файлов. Пользовательские данные и локальные инструменты в архив не входят.
 
