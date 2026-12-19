@@ -208,7 +208,20 @@ app.whenReady().then(async () => {
     );
     phase = 'dropdown';
     await run(async () => {
+      const wait = (ms) => new Promise((r) => setTimeout(r, ms));
       document.querySelector('[data-page=download]').click();
+      if (document.querySelector('#message').textContent)
+        throw Error(
+          'Unexpected download status error: ' + document.querySelector('#message').textContent,
+        );
+      const wavBtn = [...document.querySelectorAll('#formats button')].find(
+        (b) => b.textContent === 'WAV',
+      );
+      wavBtn.click();
+      await wait(60);
+      const pill = document.querySelector('#formats .liquid-chip-pill');
+      if (!pill || !pill.isConnected || pill.getBoundingClientRect().width < 20)
+        throw Error('Format capsule pill disappeared after switching format');
       const select = document
         .querySelector('#quality')
         .parentElement.querySelector('.select-trigger');

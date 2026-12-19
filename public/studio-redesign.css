@@ -646,14 +646,17 @@ body.panel-collapsed #context-panel {
   color: #ffffff;
 }
 
-.format-buttons button.active {
+.format-buttons button.active,
+.format-buttons button.active:hover {
   background: var(--primary);
   color: var(--on-primary);
   font-weight: 650;
 }
 
-.format-buttons.has-liquid-chip button.active {
+.format-buttons.has-liquid-chip button.active,
+.format-buttons.has-liquid-chip button.active:hover {
   background: transparent;
+  color: var(--on-primary);
 }
 
 .liquid-chip-pill {
@@ -875,14 +878,17 @@ body.panel-collapsed #context-panel {
   background: rgba(255, 255, 255, 0.05);
 }
 
-.filter-chips > button.active {
+.filter-chips > button.active,
+.filter-chips > button.active:hover {
   background: var(--primary);
   color: var(--on-primary);
   font-weight: 600;
 }
 
-.filter-chips.has-liquid-chip > button.active {
+.filter-chips.has-liquid-chip > button.active,
+.filter-chips.has-liquid-chip > button.active:hover {
   background: transparent;
+  color: var(--on-primary);
 }
 
 /* Right Context Panel (Queue & Track Inspector) */

@@ -93,6 +93,7 @@ function createLiquidTracker(container, activeSelector, pillClass, axis, hostCla
   };
 
   const apply = (measured, instant = false) => {
+    if (!pill.isConnected) container.prepend(pill);
     if (!measured || measured.hidden) return;
     if (measured.missing) {
       if (pill.style.opacity !== '0') pill.style.opacity = '0';

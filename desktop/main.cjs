@@ -1,14 +1,18 @@
 const { app, BrowserWindow, dialog, session, ipcMain, clipboard, shell } = require('electron');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
-let backend, window;
+const createSplash = require('./splash.cjs');
+let backend, window, splash;
 if (!app.requestSingleInstanceLock()) app.quit();
 else {
   app.on('second-instance', () => {
-    if (window) {
+    if (window && !window.isDestroyed() && window.isVisible()) {
       if (window.isMinimized()) window.restore();
       window.show();
       window.focus();
+    } else if (splash && !splash.isDestroyed()) {
+      splash.show();
+      splash.focus();
     }
   });
   const tools = app.isPackaged
@@ -30,6 +34,7 @@ else {
   app
     .whenReady()
     .then(async () => {
+      splash = createSplash(BrowserWindow, app.getVersion(), path.join(__dirname, 'icon.png'));
       const started = await backendPromise;
       backend = started.mod;
       const port = started.port,
@@ -47,6 +52,7 @@ else {
         height: 960,
         minWidth: 760,
         minHeight: 640,
+        show: false,
         title: 'YouMP3',
         backgroundColor: '#0b0b0b',
         icon: path.join(__dirname, 'icon.png'),
@@ -60,6 +66,18 @@ else {
           sandbox: true,
         },
       });
+      let revealed = false;
+      const revealMain = () => {
+        if (revealed) return;
+        revealed = true;
+        if (window && !window.isDestroyed()) {
+          window.show();
+          window.focus();
+        }
+        if (splash && !splash.isDestroyed()) splash.destroy();
+        splash = null;
+      };
+      window.once('ready-to-show', revealMain);
       require('./zoom.cjs')(window.webContents);
       const trusted = (event) => {
         if (
@@ -203,8 +221,11 @@ else {
         }
       });
       await window.loadURL(origin);
+      setTimeout(revealMain, 1500).unref();
     })
     .catch((error) => {
+      if (splash && !splash.isDestroyed()) splash.destroy();
+      splash = null;
       dialog.showErrorBox('YouMP3', error.message);
       app.quit();
     });

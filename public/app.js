@@ -59,15 +59,21 @@ for (const b of document.querySelectorAll('button[data-service]')) {
 source(service);
 function choose(f) {
   selected = f;
-  $('#formats').replaceChildren();
-  for (const key of Object.keys(formats)) {
-    const b = document.createElement('button');
-    b.type = 'button';
-    b.textContent = key.toUpperCase();
-    b.className = key === f ? 'active' : '';
-    b.setAttribute('aria-pressed', String(key === f));
-    b.onclick = () => choose(key);
-    $('#formats').append(b);
+  const host = $('#formats');
+  if (!host.querySelector('button')) {
+    for (const key of Object.keys(formats)) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.dataset.format = key;
+      b.textContent = key.toUpperCase();
+      b.onclick = () => choose(key);
+      host.append(b);
+    }
+  }
+  for (const b of host.querySelectorAll('button')) {
+    const active = b.dataset.format === f;
+    b.classList.toggle('active', active);
+    b.setAttribute('aria-pressed', String(active));
   }
   $('#quality').replaceChildren(
     ...formats[f].map((v) => new Option(v + (['wav', 'flac'].includes(f) ? ' бит' : ' кбит/с'), v)),
@@ -328,30 +334,39 @@ $('#import').onchange = async () => {
   }
   $('#import').value = '';
 };
-let jobsTag = '';
+let jobsTag = '',
+  refreshTimer,
+  scheduleRefresh;
 async function refresh() {
+  let nextJobs;
   try {
     const res = await fetch('/api/jobs?compact=1', {
       headers: jobsTag ? { 'If-None-Match': jobsTag } : {},
     });
-    if (res.status === 304) return;
+    if (res.status === 304) {
+      if ($('#message').textContent === 'Локальный сервер недоступен.')
+        $('#message').textContent = '';
+      return;
+    }
     if (!res.ok) throw Error();
     jobsTag = res.headers.get('ETag') || '';
-    const nextJobs = await res.json();
-    for (const j of nextJobs)
-      if (j.status === 'done' && jobs.some((old) => old.id === j.id && old.status !== 'done'))
-        window.dispatchEvent(new CustomEvent('yoump3-ready', { detail: j.title }));
-    jobs = nextJobs;
-    button();
-    const next = JSON.stringify(jobs);
-    if (next !== signature) {
-      signature = next;
-      render();
-    }
-    scheduleRefresh?.();
+    nextJobs = await res.json();
   } catch {
     $('#message').textContent = 'Локальный сервер недоступен.';
+    return;
   }
+  if ($('#message').textContent === 'Локальный сервер недоступен.') $('#message').textContent = '';
+  for (const j of nextJobs)
+    if (j.status === 'done' && jobs.some((old) => old.id === j.id && old.status !== 'done'))
+      window.dispatchEvent(new CustomEvent('yoump3-ready', { detail: j.title }));
+  jobs = nextJobs;
+  button();
+  const next = JSON.stringify(jobs);
+  if (next !== signature) {
+    signature = next;
+    render();
+  }
+  scheduleRefresh?.();
 }
 
 let playingId = null,
@@ -2396,7 +2411,6 @@ window.addEventListener('pagehide', () => {
   scrolls[activePage] = $('#workspace').scrollTop;
   localStorage.setItem('page-scrolls', JSON.stringify(scrolls));
 });
-let refreshTimer, scheduleRefresh;
 scheduleRefresh = () => {
   clearTimeout(refreshTimer);
   const active = jobs.some((j) => !terminal(j) || j.analysisStatus === 'running' || j.editing);
