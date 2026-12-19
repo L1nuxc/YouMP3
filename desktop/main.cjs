@@ -2,7 +2,10 @@ const { app, BrowserWindow, dialog, session, ipcMain, clipboard, shell } = requi
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const createSplash = require('./splash.cjs');
-let backend, window, splash;
+let backend,
+  window,
+  splash,
+  quitting = false;
 if (!app.requestSingleInstanceLock()) app.quit();
 else {
   app.on('second-instance', () => {
@@ -28,15 +31,26 @@ else {
   process.env.YOUMP3_EXPORTS = app.getPath('downloads');
   process.env.PORT = '0';
   // Start importing and binding the local backend in parallel with Chromium init.
-  const backendPromise = import(pathToFileURL(path.join(__dirname, '..', 'server.mjs')).href).then(
-    async (mod) => ({ mod, port: await mod.listening }),
-  );
+  const backendPromise = import(pathToFileURL(path.join(__dirname, '..', 'server.mjs')).href)
+    .then(async (mod) => ({ mod, port: await mod.listening }))
+    .then(
+      (value) => ({ value }),
+      (error) => ({ error }),
+    );
   app
     .whenReady()
     .then(async () => {
+      if (quitting) return;
       splash = createSplash(BrowserWindow, app.getVersion(), path.join(__dirname, 'icon.png'));
-      const started = await backendPromise;
+      const resolved = await backendPromise;
+      if (resolved.error) throw resolved.error;
+      const started = resolved.value;
       backend = started.mod;
+      if (quitting) {
+        backend.stopWorkers();
+        backend.server.close();
+        return;
+      }
       const port = started.port,
         origin = `http://127.0.0.1:${port}`;
       session.defaultSession.setPermissionRequestHandler((_wc, _permission, callback) =>
@@ -57,7 +71,7 @@ else {
         backgroundColor: '#0b0b0b',
         icon: path.join(__dirname, 'icon.png'),
         titleBarStyle: 'hidden',
-        titleBarOverlay: { color: '#0d0d0d', symbolColor: '#b0b0b0', height: 44 },
+        titleBarOverlay: { color: '#0e0e0e', symbolColor: '#b0b0b0', height: 44 },
         autoHideMenuBar: true,
         webPreferences: {
           preload: path.join(__dirname, 'preload.cjs'),
@@ -80,11 +94,39 @@ else {
       window.once('ready-to-show', revealMain);
       require('./zoom.cjs')(window.webContents);
       const trusted = (event) => {
-        if (
-          event.sender !== window.webContents ||
-          event.senderFrame.url.split('/').slice(0, 3).join('/') !== origin
-        )
+        if (!window || window.isDestroyed() || event.sender !== window.webContents)
           throw new Error('Недопустимый источник');
+        const frameUrl = event.senderFrame?.url;
+        if (!frameUrl) throw new Error('Недопустимый источник');
+        let frameOrigin;
+        try {
+          frameOrigin = new URL(frameUrl).origin;
+        } catch {
+          throw new Error('Недопустимый источник');
+        }
+        if (frameOrigin !== origin) throw new Error('Недопустимый источник');
+      };
+      let closing = false,
+        closeRequested = false;
+      const flushBeforeExit = async () => {
+        let timer;
+        try {
+          await backend.waitForMaintenance();
+          if (window && !window.isDestroyed()) {
+            await Promise.race([
+              window.webContents.executeJavaScript(
+                'Promise.all([window.yoump3FlushGames?.(),window.yoump3FlushPreferences?.()])',
+              ),
+              new Promise((resolve) => {
+                timer = setTimeout(resolve, 2500);
+                timer.unref();
+              }),
+            ]);
+          }
+        } catch {
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
       };
       const updateHandlers = new Map();
       let updatesInitialized = false;
@@ -109,10 +151,16 @@ else {
         return updateHandlers.get('updates-state')(event);
       });
       for (const channel of ['updates-check', 'updates-download', 'updates-install']) {
-        ipcMain.handle(channel, (event, ...args) => {
+        ipcMain.handle(channel, async (event, ...args) => {
           trusted(event);
           initUpdates();
-          return updateHandlers.get(channel)(event, ...args);
+          if (channel === 'updates-install') {
+            await flushBeforeExit();
+            closing = true;
+          }
+          const result = await updateHandlers.get(channel)(event, ...args);
+          if (channel === 'updates-install' && result?.error) closing = false;
+          return result;
         });
       }
       if (!app.isPackaged) {
@@ -197,27 +245,22 @@ else {
       });
       window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
       window.webContents.on('will-navigate', (event, url) => {
-        if (new URL(url).origin !== origin) event.preventDefault();
+        try {
+          if (new URL(url).origin !== origin) event.preventDefault();
+        } catch {
+          event.preventDefault();
+        }
       });
-      let closing = false,
-        closeRequested = false;
       window.on('close', async (event) => {
         if (closing) return;
         event.preventDefault();
         if (closeRequested) return;
         closeRequested = true;
         try {
-          await backend.waitForMaintenance();
-          await Promise.race([
-            window.webContents.executeJavaScript(
-              'Promise.all([window.yoump3FlushGames?.(),window.yoump3FlushPreferences?.()])',
-            ),
-            new Promise((resolve) => setTimeout(resolve, 2500)),
-          ]);
-        } catch {
+          await flushBeforeExit();
         } finally {
           closing = true;
-          window.close();
+          if (window && !window.isDestroyed()) window.close();
         }
       });
       await window.loadURL(origin);
@@ -226,11 +269,15 @@ else {
     .catch((error) => {
       if (splash && !splash.isDestroyed()) splash.destroy();
       splash = null;
-      dialog.showErrorBox('YouMP3', error.message);
+      if (!quitting) dialog.showErrorBox('YouMP3', error.message);
       app.quit();
     });
-  app.on('window-all-closed', () => app.quit());
+  app.on('window-all-closed', () => {
+    quitting = true;
+    app.quit();
+  });
   app.on('will-quit', () => {
+    quitting = true;
     backend?.stopWorkers();
     backend?.server.close();
   });

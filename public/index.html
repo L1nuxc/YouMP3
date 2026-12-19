@@ -14,6 +14,7 @@
       }
     </style>
     <link rel="icon" href="/logo.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/timeline.css" />
     <link rel="stylesheet" href="/style.css" />
     <link rel="stylesheet" href="/workspace.css" />
     <link rel="stylesheet" href="/studio-redesign.css" />
@@ -284,7 +285,9 @@
             id="meta-art"
             type="file"
             accept="image/jpeg,image/png,image/webp" /></label
-        ><label><input id="meta-remove" type="checkbox" /> Удалить обложку</label>
+        ><label class="checkbox-row"
+          ><input id="meta-remove" type="checkbox" /> Удалить обложку</label
+        >
         <p class="hint">
           Запись тегов создаёт новую версию аудио. Ранее экспортированные копии не изменяются.
           Обложки: MP3, M4A, FLAC.
@@ -302,13 +305,13 @@
         <label
           >BPM<input id="correct-bpm" type="number" min="20" max="400" step=".01" required
         /></label>
-        <div>
+        <div class="bpm-step-actions">
           <button type="button" id="bpm-half">÷2</button
           ><button type="button" id="bpm-double">×2</button>
         </div>
-        <label>Нота<select id="correct-key"></select></label
+        <label>Нота<select id="correct-key" aria-label="Нота"></select></label
         ><label
-          >Лад<select id="correct-scale">
+          >Лад<select id="correct-scale" aria-label="Лад">
             <option value="minor">Minor / минор</option>
             <option value="major">Major / мажор</option>
           </select></label
@@ -329,6 +332,7 @@
         <h2>Теги</h2>
         <label for="tags-input">Через запятую</label
         ><input id="tags-input" maxlength="500" placeholder="биты, для записи, семплы" />
+        <p id="edit-message" role="status"></p>
         <div class="dialog-actions">
           <button type="button" data-close="edit-dialog">Отмена</button
           ><button class="primary">Сохранить</button>
@@ -343,7 +347,7 @@
           <span id="trim-selection-length">Выделите фрагмент</span
           ><label
             >Масштаб
-            <select id="trim-zoom">
+            <select id="trim-zoom" aria-label="Масштаб">
               <option value="1">1×</option>
               <option value="2">2×</option>
               <option value="4">4×</option>
@@ -381,9 +385,9 @@
         <audio id="trim-audio" preload="metadata"></audio>
         <div class="trim-fields">
           <label
-            >Начало, сек<input id="trim-start" type="number" min="0" step="0.1" required /></label
+            >Начало, сек<input id="trim-start" type="number" min="0" step="0.01" required /></label
           ><label
-            >Конец, сек<input id="trim-end" type="number" min="0.1" step="0.1" required
+            >Конец, сек<input id="trim-end" type="number" min="0.05" step="0.01" required
           /></label>
         </div>
         <div class="trim-marks">

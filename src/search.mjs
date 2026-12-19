@@ -94,34 +94,45 @@ export function normalizeResults(data, service) {
   return items.slice(0, 10);
 }
 export function startSearch(binary, options, children) {
-  let process;
+  let child;
   const promise = new Promise((resolve, reject) => {
     let text = '',
       error = '',
       settled = false;
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (child) children.delete(child);
+    };
     const finish = (err, data) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      cleanup();
       err ? reject(err) : resolve(data);
     };
-    process = spawn(binary, searchArgs(options), { windowsHide: true, shell: false });
-    children.add(process);
+    child = spawn(binary, searchArgs(options), { windowsHide: true, shell: false });
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    children.add(child);
     const timer = setTimeout(() => {
-      terminateProcess(process);
+      terminateProcess(child);
       finish(new Error('Поиск занял слишком много времени. Попробуйте ещё раз.'));
     }, 60000);
-    process.stdout.on('data', (b) => {
+    timer.unref();
+    child.stdout.on('data', (b) => {
+      if (settled) return;
       text += b;
       if (text.length > 8 * 1024 * 1024) {
-        terminateProcess(process);
+        terminateProcess(child);
         finish(new Error('Слишком большой ответ поиска.'));
       }
     });
-    process.stderr.on('data', (b) => (error = (error + b).slice(-1500)));
-    process.on('error', (e) => finish(e));
-    process.on('close', (code) => {
-      children.delete(process);
+    child.stderr.on('data', (b) => {
+      if (!settled) error = (error + b).slice(-1500);
+    });
+    child.on('error', (e) => finish(e));
+    child.on('close', (code) => {
+      cleanup();
+      if (settled) return;
       if (code !== 0) return finish(new Error(error || 'Поиск недоступен. Попробуйте позже.'));
       try {
         finish(
@@ -140,5 +151,5 @@ export function startSearch(binary, options, children) {
       }
     });
   });
-  return { promise, cancel: () => terminateProcess(process) };
+  return { promise, cancel: () => terminateProcess(child) };
 }

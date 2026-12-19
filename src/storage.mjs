@@ -45,6 +45,9 @@ export function atomicJSON(file, value) {
       await rename(file + '.tmp', file);
     });
   queues.set(file, task);
+  task.finally(() => {
+    if (queues.get(file) === task) queues.delete(file);
+  });
   return task;
 }
 export const validJob = (j) =>
@@ -53,6 +56,7 @@ export const validJob = (j) =>
   typeof j.title === 'string' &&
   ['mp3', 'wav', 'flac', 'm4a', 'opus', 'ogg'].includes(j.format) &&
   ['queued', 'info', 'downloading', 'converting', 'done', 'error', 'canceled'].includes(j.status) &&
+  (j.status !== 'done' || typeof j.file === 'string') &&
   (!j.file || /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,160}\.(mp3|wav|flac|m4a|opus|ogg)$/.test(j.file));
 export function jobDirectory(root, id) {
   if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id))
@@ -74,7 +78,8 @@ async function directory(dir) {
 export async function backupLibrary(root, destination, jobs, games, preferences = {}) {
   const base = path.resolve(destination),
     source = path.resolve(root);
-  if (base === source || base.startsWith(source + path.sep))
+  const norm = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
+  if (norm(base) === norm(source) || norm(base).startsWith(norm(source) + path.sep))
     throw Error('Выберите папку вне библиотеки.');
   const folder = path.join(
     base,
@@ -114,6 +119,9 @@ export async function restoreLibrary(root, folder, existing) {
     throw Error('Слишком большой индекс резервной копии.');
   const manifest = JSON.parse(await readFile(file, 'utf8'));
   if (
+    !manifest ||
+    typeof manifest !== 'object' ||
+    Array.isArray(manifest) ||
     manifest.schema !== 1 ||
     !Array.isArray(manifest.jobs) ||
     manifest.jobs.length > 20000 ||
@@ -128,12 +136,44 @@ export async function restoreLibrary(root, folder, existing) {
   }
   const restored = [],
     moved = [],
+    repaired = [],
+    seen = new Set(),
     stage = path.join(root, '.restore-' + randomUUID());
   await mkdir(stage);
   try {
     for (const job of manifest.jobs) {
-      if (existing.has(job.id)) continue;
+      if (seen.has(job.id)) continue;
+      seen.add(job.id);
       const dest = jobDirectory(root, job.id);
+      if (existing.has(job.id)) {
+        const cur = existing.get(job.id);
+        if (!cur || cur.status !== 'done' || !cur.file) continue;
+        let hasAudio = false;
+        try {
+          await regular(path.join(dest, cur.file));
+          hasAudio = true;
+        } catch {}
+        if (hasAudio) continue;
+        await mkdir(dest, { recursive: true });
+        await copyFile(path.join(folder, job.id, job.file), path.join(dest, job.file));
+        if (job.cover) {
+          let hasCover = false;
+          try {
+            await regular(path.join(dest, 'cover.jpg'));
+            hasCover = true;
+          } catch {}
+          if (!hasCover)
+            await copyFile(path.join(folder, job.id, 'cover.jpg'), path.join(dest, 'cover.jpg'));
+        }
+        const s = await stat(path.join(dest, job.file));
+        repaired.push({
+          id: job.id,
+          file: job.file,
+          size: s.size,
+          cover: cur.cover || !!job.cover,
+        });
+        continue;
+      }
       try {
         await lstat(dest);
         continue;
@@ -164,11 +204,18 @@ export async function restoreLibrary(root, folder, existing) {
       throw Error('Unexpected restore directory');
     await rm(stage, { recursive: true, force: true });
   }
-  return { jobs: restored, games: manifest.games, preferences: manifest.preferences };
+  return {
+    jobs: restored,
+    repaired,
+    games: manifest.games,
+    preferences: manifest.preferences,
+  };
 }
 const disposable = (name, current) =>
   name !== current &&
   (/^(audio|edited-[a-f0-9-]+)\.(mp3|wav|flac|m4a|opus|ogg)$/.test(name) ||
+    /^source\.(m4a|webm|ogg|mp4|mp3|wav|flac|opus|aac|mka)(\.part)?$/i.test(name) ||
+    /\.part$/i.test(name) ||
     ['custom-image', 'pending-cover.jpg', 'thumbnail-image'].includes(name));
 export async function storageReport(root, jobs) {
   let bytes = 0,

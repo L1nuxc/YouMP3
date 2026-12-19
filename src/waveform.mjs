@@ -2,6 +2,8 @@ import { spawn } from 'node:child_process';
 import { terminateProcess } from './process.mjs';
 export function waveform(binary, file, duration, children) {
   return new Promise((resolve, reject) => {
+    if (!Number.isFinite(duration) || duration <= 0)
+      return reject(new Error('Некорректная длительность аудио.'));
     const peaks = new Array(900).fill(0);
     let samples = 0,
       carry = Buffer.alloc(0),
@@ -32,12 +34,14 @@ export function waveform(binary, file, duration, children) {
       terminateProcess(p);
       reject(new Error('Не удалось построить волну за 60 секунд.'));
     }, 60000);
+    timer.unref();
     p.stdout.on('data', (chunk) => {
       const b = Buffer.concat([carry, chunk]),
         end = b.length - (b.length % 4);
       for (let i = 0; i < end; i += 4) {
         const bin = Math.min(899, Math.floor((samples++ / (duration * 4000)) * 900));
-        peaks[bin] = Math.max(peaks[bin], Math.abs(b.readFloatLE(i)));
+        const v = Math.abs(b.readFloatLE(i));
+        if (Number.isFinite(v) && v > peaks[bin]) peaks[bin] = v;
       }
       carry = b.subarray(end);
     });

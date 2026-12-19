@@ -1,4 +1,3 @@
-@import url('/timeline.css');
 :root {
   font-family: 'Segoe UI Variable', 'Segoe UI', Arial, sans-serif;
   color: #ededed;
@@ -1053,6 +1052,11 @@ progress::-webkit-progress-value {
 .track-menu > summary {
   list-style: none;
   display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 32px;
+  height: 32px;
+  border-radius: 8px;
 }
 .track-menu > summary::-webkit-details-marker {
   display: none;
@@ -1376,6 +1380,8 @@ progress::-webkit-progress-value {
   height: 100%;
   border: 0;
   display: block;
+  background: #141414;
+  color-scheme: dark;
 }
 .online-bottom {
   display: flex;
@@ -1457,11 +1463,22 @@ progress::-webkit-progress-value {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.compact-job small {
+.compact-job .compact-copy small {
   font-size: 10px;
   color: #777;
   display: block;
   margin-top: 5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.compact-job > small {
+  font-size: 11px;
+  color: #777;
+  margin-top: 0;
+  flex-shrink: 0;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
 .settings-card {
   max-width: 800px;
@@ -2123,9 +2140,6 @@ footer {
   }
   .album-grid {
     gap: 25px 15px;
-  }
-  .player-track #player-favorite {
-    display: none;
   }
   #player {
     grid-template-columns: 200px minmax(200px, 1fr) 170px;

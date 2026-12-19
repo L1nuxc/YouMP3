@@ -36,7 +36,14 @@ function keyValue(m) {
   return {
     key: flats[spelling] || spelling,
     ...(m[3]
-      ? { scale: /^(minor|min|минор|m)$/.test(m[3].toLowerCase()) ? 'minor' : 'major' }
+      ? {
+          scale:
+            m[3] === 'M'
+              ? 'major'
+              : /^(minor|min|минор|m)$/.test(m[3].toLowerCase())
+                ? 'minor'
+                : 'major',
+        }
       : {}),
   };
 }

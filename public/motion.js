@@ -9,8 +9,14 @@ function animateLiquidBox(pill, from, to, axis = 'y') {
   if (!pill || !to || to.width === 0 || to.height === 0) return;
   pill.style.opacity = '1';
   pill.style.transform = `translate3d(${to.x}px, ${to.y}px, 0)`;
-  if (axis === 'x') pill.style.width = `${to.width}px`;
-  else pill.style.height = `${to.height}px`;
+  if (axis === 'xy') {
+    pill.style.width = `${to.width}px`;
+    pill.style.height = `${to.height}px`;
+  } else if (axis === 'x') {
+    pill.style.width = `${to.width}px`;
+  } else {
+    pill.style.height = `${to.height}px`;
+  }
 
   if (!from || reducedMotion() || !pill.animate) return;
   const dx = to.x - from.x;
@@ -25,13 +31,15 @@ function animateLiquidBox(pill, from, to, axis = 'y') {
   }
 
   // Pure transform FLIP (compositor-only, no width/height animation frames).
-  const startScaleX = axis === 'x' && to.width > 0 ? from.width / to.width : 1;
-  const startScaleY = axis === 'y' && to.height > 0 ? from.height / to.height : 1;
+  const startScaleX = (axis === 'x' || axis === 'xy') && to.width > 0 ? from.width / to.width : 1;
+  const startScaleY =
+    (axis === 'y' || axis === 'xy') && to.height > 0 ? from.height / to.height : 1;
   const stretch = Math.min(0.14, dist / 300);
   const midX = from.x + dx * 0.45;
   const midY = from.y + dy * 0.45;
-  const midScaleX = axis === 'x' ? ((startScaleX + 1) / 2) * (1 + stretch) : 1 - stretch * 0.25;
-  const midScaleY = axis === 'y' ? ((startScaleY + 1) / 2) * (1 + stretch) : 1 - stretch * 0.2;
+  const horizontal = axis === 'x' || (axis === 'xy' && Math.abs(dx) >= Math.abs(dy));
+  const midScaleX = horizontal ? ((startScaleX + 1) / 2) * (1 + stretch) : 1 - stretch * 0.16;
+  const midScaleY = horizontal ? 1 - stretch * 0.14 : ((startScaleY + 1) / 2) * (1 + stretch);
 
   const frames = [
     {
@@ -60,8 +68,8 @@ function measureRelative(container, el) {
   const er = el.getBoundingClientRect();
   if (!er.width || !er.height) return null;
   return {
-    x: er.left - cr.left,
-    y: er.top - cr.top,
+    x: er.left - cr.left - container.clientLeft + container.scrollLeft,
+    y: er.top - cr.top - container.clientTop + container.scrollTop,
     width: er.width,
     height: er.height,
   };
@@ -86,9 +94,11 @@ function createLiquidTracker(container, activeSelector, pillClass, axis, hostCla
     const next = measureRelative(container, active);
     if (!next) return { hidden: true };
     const target =
-      axis === 'x'
-        ? { x: next.x, y: 0, width: next.width, height: next.height }
-        : { x: 0, y: next.y, width: next.width, height: next.height };
+      axis === 'xy'
+        ? next
+        : axis === 'x'
+          ? { x: next.x, y: 0, width: next.width, height: next.height }
+          : { x: 0, y: next.y, width: next.width, height: next.height };
     return { target };
   };
 
@@ -182,7 +192,7 @@ export function installLiquidMotion() {
         document.querySelector('#formats'),
         'button.active',
         'liquid-chip-pill',
-        'x',
+        'xy',
         'has-liquid-chip',
       ),
       animateOnPage: false,
@@ -192,7 +202,7 @@ export function installLiquidMotion() {
         document.querySelector('#library-sources'),
         ':scope > button.active',
         'liquid-chip-pill',
-        'x',
+        'xy',
         'has-liquid-chip',
       ),
       animateOnPage: false,
@@ -216,13 +226,18 @@ export function installLiquidMotion() {
     attributes: true,
     attributeFilter: ['data-page', 'data-service'],
   });
+  window.addEventListener('resize', syncAll);
+  document.fonts?.ready?.then(syncAll);
 
-  // Elastic pop burst on favorite toggle
+  // Elastic pop burst on favorite toggle (replays reliably on every click)
   const fav = document.querySelector('#player-favorite');
   if (fav) {
+    fav.addEventListener('animationend', () => fav.classList.remove('pop-burst'));
     fav.addEventListener('click', () => {
+      if (fav.disabled || document.querySelector('#player')?.classList.contains('is-empty')) return;
       fav.classList.remove('pop-burst');
-      requestAnimationFrame(() => fav.classList.add('pop-burst'));
+      void fav.offsetWidth;
+      fav.classList.add('pop-burst');
     });
   }
 

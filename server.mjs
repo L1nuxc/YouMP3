@@ -20,6 +20,7 @@ import {
   stat,
   readdir,
   unlink,
+  rm,
   writeFile,
   rename,
   open,
@@ -29,7 +30,7 @@ import { safeName, rangeHeader } from './src/media.mjs';
 import { searchOptions, startSearch } from './src/search.mjs';
 import { waveform } from './src/waveform.mjs';
 import { Worker } from 'node:worker_threads';
-import { createReadStream } from 'node:fs';
+import { createReadStream, constants as fsConstants } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { validate, conversionArgs, encodeArgs } from './src/options.mjs';
@@ -60,9 +61,21 @@ let maintenanceTask = null;
 const waves = new Map(),
   descriptions = new Map();
 const workers = new Set();
+const workerPids = new Map();
+function stopWorker(worker) {
+  const pid = workerPids.get(worker);
+  if (pid) {
+    workerPids.delete(worker);
+    terminateProcess({ pid });
+  }
+  try {
+    worker.postMessage('cancel');
+  } catch {}
+  worker.terminate().catch(() => {});
+}
 export function stopWorkers() {
   for (const child of children) terminateProcess(child);
-  for (const worker of workers) worker.terminate();
+  for (const worker of workers) stopWorker(worker);
 }
 let preferences = loadedPreferences;
 let startupDirty = false;
@@ -94,17 +107,21 @@ function invalidateJobsCache() {
 let saving = Promise.resolve();
 function persist() {
   invalidateJobsCache();
-  saving = atomicJSON(indexPath, [...jobs.values()]);
-  return saving;
+  const task = atomicJSON(indexPath, [...jobs.values()]);
+  saving = task.catch(() => {});
+  return task;
 }
+const uuidPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const orphanDirs = dirEntries.filter(
-  (entry) => entry.isDirectory() && /^[-a-f0-9]{36}$/.test(entry.name) && !jobs.has(entry.name),
+  (entry) => entry.isDirectory() && uuidPattern.test(entry.name) && !jobs.has(entry.name),
 );
 if (orphanDirs.length) {
   await Promise.all(
     orphanDirs.map(async (entry) => {
       const files = await readdir(path.join(downloads, entry.name));
-      const file = files.find((f) => /^audio\.(mp3|wav|flac|m4a|opus|ogg)$/.test(f));
+      const file = files.find((f) =>
+        /^(audio|edited-[a-f0-9-]+)\.(mp3|wav|flac|m4a|opus|ogg)$/.test(f),
+      );
       if (file) {
         const s = await stat(path.join(downloads, entry.name, file));
         jobs.set(entry.name, {
@@ -164,11 +181,21 @@ async function analyze(job) {
     workerData: { ffmpeg, file: path.join(downloads, job.id, job.file), needs },
   });
   workers.add(worker);
-  worker.once('exit', () => workers.delete(worker));
-  const timeout = setTimeout(() => worker.terminate(), 180000);
+  worker.once('exit', () => {
+    workers.delete(worker);
+    workerPids.delete(worker);
+  });
+  const timeout = setTimeout(() => stopWorker(worker), 180000);
+  timeout.unref();
   let received = false;
-  worker.once('message', async (result) => {
+  worker.on('message', async (result) => {
+    if (result?.type === 'pid' && result.pid) {
+      workerPids.set(worker, result.pid);
+      return;
+    }
+    if (received) return;
     received = true;
+    workerPids.delete(worker);
     if (result.error) {
       job.analysisStatus = 'error';
       job.analysisError = result.error;
@@ -178,7 +205,7 @@ async function analyze(job) {
     }
     clearTimeout(timeout);
     analyzing = false;
-    await persist();
+    await persist().catch(() => {});
   });
   worker.once('error', (error) => {
     job.analysisError = error.message;
@@ -189,7 +216,7 @@ async function analyze(job) {
       job.analysisStatus = 'error';
       job.analysisError ||= 'Анализ прерван.';
       analyzing = false;
-      await persist();
+      await persist().catch(() => {});
     }
   });
 }
@@ -201,6 +228,7 @@ async function pump() {
   try {
     let job;
     while ((job = [...jobs.values()].find((j) => j.status === 'queued'))) await processJob(job);
+  } catch {
   } finally {
     working = false;
   }
@@ -212,15 +240,28 @@ async function exportJob(job) {
       job.artist ? job.artist + ' — ' + (job.track || job.title) : job.title,
       job.format,
     );
-    let dest = path.join(job.settings.folder, name);
-    try {
-      await copyFile(path.join(downloads, job.id, job.file), dest, 1);
-    } catch (e) {
-      if (e.code !== 'EEXIST') throw e;
-      dest = path.join(job.settings.folder, job.id.slice(0, 8) + ' — ' + name);
-      await copyFile(path.join(downloads, job.id, job.file), dest, 1);
+    const src = path.join(downloads, job.id, job.file);
+    let dest = null;
+    for (let n = 0; n < 1000; n++) {
+      const candidate = path.join(
+        job.settings.folder,
+        n === 0
+          ? name
+          : n === 1
+            ? job.id.slice(0, 8) + ' — ' + name
+            : job.id.slice(0, 8) + '-' + n + ' — ' + name,
+      );
+      try {
+        await copyFile(src, candidate, fsConstants.COPYFILE_EXCL);
+        dest = candidate;
+        break;
+      } catch (e) {
+        if (e.code !== 'EEXIST') throw e;
+      }
     }
+    if (!dest) throw new Error('Не удалось подобрать свободное имя файла.');
     job.exported = dest;
+    delete job.exportError;
   } catch (e) {
     job.exportError = 'Не удалось сохранить в папку: ' + e.message;
   }
@@ -254,30 +295,39 @@ function run(command, args, onLine = () => {}, owner) {
   return new Promise((resolve, reject) => {
     if (owner?.status === 'canceled') return reject(new Error('Отменено'));
     const p = spawn(command, args, { windowsHide: true, shell: false });
+    p.stdout.setEncoding('utf8');
+    p.stderr.setEncoding('utf8');
     let out = '',
       err = '',
-      pending = '';
+      pending = '',
+      settled = false;
+    const cleanup = () => {
+      clearTimeout(timeout);
+      children.delete(p);
+      if (owner && owned.get(owner.id) === p) owned.delete(owner.id);
+    };
+    const done = (error, value) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      error ? reject(error) : resolve(value);
+    };
     const timeout = setTimeout(
       () => {
         terminateProcess(p);
-        reject(new Error('Превышено время ожидания. Повторите задачу.'));
+        done(new Error('Превышено время ожидания. Повторите задачу.'));
       },
       owner ? 1800000 : 90000,
     );
     timeout.unref();
-    p.once('close', () => clearTimeout(timeout));
-    p.once('error', () => clearTimeout(timeout));
     children.add(p);
-    p.on('close', () => children.delete(p));
-    if (owner) {
-      owned.set(owner.id, p);
-      p.on('close', () => owned.delete(owner.id));
-    }
+    if (owner) owned.set(owner.id, p);
     p.stdout.on('data', (b) => {
+      if (settled) return;
       out += b;
       if (out.length > 8 * 1024 * 1024) {
         terminateProcess(p);
-        reject(new Error('Слишком большой ответ инструмента.'));
+        done(new Error('Слишком большой ответ инструмента.'));
         return;
       }
       pending += b;
@@ -286,24 +336,37 @@ function run(command, args, onLine = () => {}, owner) {
       lines.forEach(onLine);
     });
     p.stderr.on('data', (b) => {
-      err = (err + b).slice(-8000);
+      if (!settled) err = (err + b).slice(-8000);
     });
-    p.on('error', reject);
+    p.on('error', (e) => done(e));
     p.on('close', (code) => {
+      cleanup();
+      if (settled) return;
       if (pending) onLine(pending);
-      if (owner?.status === 'canceled') return reject(new Error('Отменено'));
-      code === 0 ? resolve(out) : reject(new Error(err || `Процесс завершился с кодом ${code}`));
+      if (owner?.status === 'canceled') return done(new Error('Отменено'));
+      code === 0 ? done(null, out) : done(new Error(err || `Процесс завершился с кодом ${code}`));
     });
   });
 }
-async function processJob(job) {
+async function cleanJobTempFiles(dir) {
   try {
-    const dir = path.join(downloads, job.id);
+    const entries = await readdir(dir);
+    for (const f of entries) {
+      if (/^source\./i.test(f) || /\.part$/i.test(f) || f === 'thumbnail-image') {
+        await unlink(path.join(dir, f)).catch(() => {});
+      }
+    }
+  } catch {}
+}
+async function processJob(job) {
+  const dir = path.join(downloads, job.id);
+  try {
     await mkdir(dir, { recursive: true });
     if (job.status === 'canceled') return;
     if (job.kind === 'trim') {
       const parent = jobs.get(job.parentId);
-      if (!parent || parent.status !== 'done') throw new Error('Исходник недоступен.');
+      if (!parent || parent.status !== 'done' || parent.deletedAt || parent.editing)
+        throw new Error('Исходник недоступен.');
       job.status = 'converting';
       job.file = 'audio.' + job.format;
       invalidateJobsCache();
@@ -328,6 +391,7 @@ async function processJob(job) {
       if (job.status !== 'canceled') job.status = 'done';
       return;
     }
+    await cleanJobTempFiles(dir);
     job.status = 'info';
     invalidateJobsCache();
     const info = JSON.parse(
@@ -405,8 +469,9 @@ async function processJob(job) {
     job.file = 'audio.' + job.format;
     invalidateJobsCache();
     if (info.thumbnail && job.settings.cover) {
+      let thumb = null;
       try {
-        const thumb = await fetchCover(info.thumbnail, dir);
+        thumb = await fetchCover(info.thumbnail, dir);
         await run(
           ffmpeg,
           [
@@ -414,6 +479,8 @@ async function processJob(job) {
             '-v',
             'error',
             '-y',
+            '-protocol_whitelist',
+            'file,pipe',
             '-i',
             thumb,
             '-frames:v',
@@ -429,6 +496,8 @@ async function processJob(job) {
       } catch (e) {
         if (job.status === 'canceled') throw e;
         job.coverWarning = 'Обложка недоступна; аудио сохранено без неё.';
+      } finally {
+        if (thumb) await unlink(thumb).catch(() => {});
       }
     }
     await run(
@@ -441,7 +510,7 @@ async function processJob(job) {
       () => {},
       job,
     );
-    await unlink(path.join(dir, source));
+    await unlink(path.join(dir, source)).catch(() => {});
     if (!job.file) throw new Error('Конвертация не создала файл.');
     job.size = (await stat(path.join(dir, job.file))).size;
     job.progress = 100;
@@ -454,7 +523,8 @@ async function processJob(job) {
       job.error = e.message.replaceAll(root, '[локальная папка]').slice(-2000);
     }
   } finally {
-    await persist();
+    await cleanJobTempFiles(dir);
+    await persist().catch(() => {});
   }
 }
 function json(res, status, data) {
@@ -520,6 +590,13 @@ async function readAsset(asset) {
   assetCache.set(asset, entry);
   return entry;
 }
+const validPreferences = (b) =>
+  b &&
+  typeof b === 'object' &&
+  !Array.isArray(b) &&
+  Object.entries(b).every(
+    ([k, v]) => /^[a-z-]{1,40}$/.test(k) && typeof v === 'string' && v.length <= 1024 * 1024,
+  );
 export const server = http.createServer(async (req, res) => {
   try {
     if (!/^((127\.0\.0\.1|localhost):\d+)$/.test(req.headers.host || ''))
@@ -540,11 +617,7 @@ export const server = http.createServer(async (req, res) => {
       if (req.method === 'GET') return json(res, 200, preferences);
       if (req.method !== 'POST') return json(res, 405, { error: 'Метод не поддерживается' });
       const b = await bodyJSON(req, 2 * 1024 * 1024);
-      if (
-        !Object.entries(b).every(
-          ([k, v]) => /^[a-z-]{1,40}$/.test(k) && typeof v === 'string' && v.length <= 1024 * 1024,
-        )
-      )
+      if (!validPreferences(b))
         return json(res, 400, { error: 'Некорректные настройки интерфейса' });
       preferences = b;
       await atomicJSON(path.join(downloads, 'preferences.json'), preferences);
@@ -563,7 +636,11 @@ export const server = http.createServer(async (req, res) => {
       if (libraryAction[1] === 'trash') j.deletedAt = Date.now();
       else if (libraryAction[1] === 'restore') delete j.deletedAt;
       else {
-        if (!j.url || !['error', 'canceled'].includes(j.status))
+        if (
+          (!j.url && j.kind !== 'trim') ||
+          j.deletedAt ||
+          !['error', 'canceled'].includes(j.status)
+        )
           return json(res, 400, { error: 'Повтор доступен для неудачной загрузки.' });
         j.status = 'queued';
         j.progress = 0;
@@ -579,17 +656,26 @@ export const server = http.createServer(async (req, res) => {
       return json(res, 200, { ...report, warnings });
     }
     if (u.pathname === '/api/storage/clean' && req.method === 'POST') {
-      if (isBusy()) return json(res, 409, { error: 'Дождитесь завершения задач.' });
       const b = await bodyJSON(req);
-      await cleanStorage(downloads, [...jobs.values()], b.purge === true);
-      if (b.purge === true) for (const [id, j] of jobs) if (j.deletedAt) jobs.delete(id);
-      await persist();
+      if (isBusy()) return json(res, 409, { error: 'Дождитесь завершения задач.' });
+      await withMaintenance(async () => {
+        const snapshot = [...jobs.values()];
+        const purgeIds =
+          b.purge === true ? snapshot.filter((j) => j.deletedAt).map((j) => j.id) : [];
+        await cleanStorage(downloads, snapshot, b.purge === true);
+        for (const id of purgeIds) {
+          jobs.delete(id);
+          waves.delete(id);
+        }
+        await persist();
+      });
       return json(res, 200, { ok: true });
     }
     const editRoute = u.pathname.match(/^\/api\/(correct|metadata|art)\/([a-f0-9-]+)$/);
     if (editRoute && req.method === 'POST') {
       const j = jobs.get(editRoute[2]);
-      if (!j || j.status !== 'done') return json(res, 404, { error: 'Готовый трек не найден.' });
+      if (!j || j.status !== 'done' || j.deletedAt)
+        return json(res, 404, { error: 'Готовый трек не найден.' });
       if (j.editing || j.analysisStatus === 'running')
         return json(res, 409, { error: 'Дождитесь завершения текущей операции.' });
       if (editRoute[1] === 'correct') {
@@ -643,6 +729,8 @@ export const server = http.createServer(async (req, res) => {
         }
       }
       const b = await bodyJSON(req);
+      if (j.editing || j.analysisStatus === 'running' || j.deletedAt)
+        return json(res, 409, { error: 'Дождитесь завершения текущей операции.' });
       const title = String(b.title || '')
           .trim()
           .slice(0, 200),
@@ -656,9 +744,10 @@ export const server = http.createServer(async (req, res) => {
       j.editing = true;
       invalidateJobsCache();
       try {
+        const usePending = j.pendingCover && b.usePendingCover !== false;
         const cover = b.removeCover
           ? null
-          : j.pendingCover
+          : usePending
             ? 'pending-cover.jpg'
             : j.cover
               ? 'cover.jpg'
@@ -679,6 +768,7 @@ export const server = http.createServer(async (req, res) => {
         await run(ffmpeg, encodeArgs(options, path.join(dir, j.file), path.join(dir, file)));
         if (cover === 'pending-cover.jpg')
           await copyFile(path.join(dir, cover), path.join(dir, 'cover.jpg'));
+        else if (b.removeCover) await unlink(path.join(dir, 'cover.jpg')).catch(() => {});
         Object.assign(j, {
           title,
           track: title,
@@ -706,8 +796,15 @@ export const server = http.createServer(async (req, res) => {
     const waveMatch = u.pathname.match(/^\/api\/wave\/([a-f0-9-]+)$/);
     if (waveMatch && req.method === 'GET') {
       const j = jobs.get(waveMatch[1]);
-      if (!j || j.status !== 'done') return json(res, 404, { error: 'Аудио недоступно.' });
-      if (!waves.has(j.id)) {
+      if (!j || j.status !== 'done' || j.deletedAt)
+        return json(res, 404, { error: 'Аудио недоступно.' });
+      if (j.editing) return json(res, 409, { error: 'Дождитесь завершения текущей операции.' });
+      const existingWave = waves.get(j.id);
+      if (!existingWave || existingWave.status === 'error') {
+        if (waves.size >= 60) {
+          const oldest = [...waves.entries()].find(([, v]) => v.status !== 'running')?.[0];
+          if (oldest) waves.delete(oldest);
+        }
         const state = { status: 'running' };
         waves.set(j.id, state);
         (async () => {
@@ -718,17 +815,26 @@ export const server = http.createServer(async (req, res) => {
               Object.assign(state, { status: 'done', ...data });
               return;
             } catch {}
-            if (!j.duration) {
+            if (!j.duration || j.duration <= 0) {
               let text = '';
               try {
-                await run(ffmpeg, ['-hide_banner', '-i', path.join(downloads, j.id, j.file)]);
+                await run(ffmpeg, [
+                  '-nostdin',
+                  '-hide_banner',
+                  '-protocol_whitelist',
+                  'file,pipe',
+                  '-i',
+                  path.join(downloads, j.id, j.file),
+                ]);
               } catch (e) {
                 text = e.message;
               }
               const m = text.match(/Duration:\s*(\d+):(\d+):([\d.]+)/);
-              if (!m) throw new Error('Не удалось определить длительность.');
-              j.duration = +m[1] * 3600 + +m[2] * 60 + +m[3];
-              await persist();
+              const parsedDuration = m ? +m[1] * 3600 + +m[2] * 60 + +m[3] : 0;
+              if (!parsedDuration || parsedDuration <= 0)
+                throw new Error('Не удалось определить длительность.');
+              j.duration = parsedDuration;
+              await persist().catch(() => {});
             }
             const data = await waveform(
               ffmpeg,
@@ -748,8 +854,14 @@ export const server = http.createServer(async (req, res) => {
     const detailsMatch = u.pathname.match(/^\/api\/description\/([\w-]{11})$/);
     if (detailsMatch && req.method === 'GET') {
       const id = detailsMatch[1];
-      if (!descriptions.has(id)) {
-        if (descriptions.size > 40) descriptions.delete(descriptions.keys().next().value);
+      const existingDesc = descriptions.get(id);
+      if (!existingDesc || existingDesc.status === 'error') {
+        if ([...descriptions.values()].filter((d) => d.status === 'running').length >= 2)
+          return json(res, 429, { error: 'Дождитесь загрузки описания.' });
+        if (descriptions.size > 40) {
+          const oldest = [...descriptions.entries()].find(([, v]) => v.status !== 'running')?.[0];
+          if (oldest) descriptions.delete(oldest);
+        }
         const state = { status: 'running' };
         descriptions.set(id, state);
         const task = startSearch(
@@ -818,10 +930,13 @@ export const server = http.createServer(async (req, res) => {
       const s = searches.get(searchMatch[1]);
       if (!s) return json(res, 404, { error: 'Поиск устарел. Повторите запрос.' });
       if (req.method === 'DELETE') {
-        s.status = 'canceled';
-        s.cancel();
+        if (s.status === 'running') {
+          s.status = 'canceled';
+          s.cancel();
+        }
         return json(res, 200, { ok: true });
       }
+      if (req.method !== 'GET') return json(res, 405, { error: 'Метод не поддерживается' });
       const { cancel, key, ...data } = s;
       return json(res, 200, data);
     }
@@ -865,6 +980,8 @@ export const server = http.createServer(async (req, res) => {
         end = Number(b.end);
       if (
         j.status !== 'done' ||
+        j.deletedAt ||
+        j.editing ||
         !Number.isFinite(start) ||
         !Number.isFinite(end) ||
         start < 0 ||
@@ -908,45 +1025,68 @@ export const server = http.createServer(async (req, res) => {
         dir = path.join(downloads, id);
       await mkdir(dir);
       const file = 'audio.' + ext;
+      const cleanupImportDir = () => rm(dir, { recursive: true, force: true }).catch(() => {});
       let size = 0;
       const handle = await open(path.join(dir, file), 'w');
       try {
         for await (const b of req) {
           size += b.length;
-          if (size > 200 * 1024 * 1024) throw new Error('Лимит импорта — 200 МБ.');
+          if (size > 200 * 1024 * 1024)
+            throw Object.assign(new Error('Лимит импорта — 200 МБ.'), { status: 413 });
           await handle.write(b);
         }
       } catch (e) {
-        await handle.close();
-        await unlink(path.join(dir, file));
-        return json(res, 413, { error: e.message });
+        await handle.close().catch(() => {});
+        await cleanupImportDir();
+        return json(res, e.status || 500, {
+          error: e.status ? e.message : 'Не удалось сохранить файл при импорте.',
+        });
       }
       await handle.close();
       if (!size) {
-        await unlink(path.join(dir, file));
+        await cleanupImportDir();
         return json(res, 400, { error: 'Файл пуст.' });
       }
       let probe = '';
       try {
-        await run(ffmpeg, ['-hide_banner', '-i', path.join(dir, file)]);
+        await run(ffmpeg, [
+          '-nostdin',
+          '-hide_banner',
+          '-protocol_whitelist',
+          'file,pipe',
+          '-i',
+          path.join(dir, file),
+        ]);
       } catch (e) {
         probe = e.message;
       }
-      const duration = probe.match(/Duration:\s*(\d+):(\d+):([\d.]+)/);
-      if (!duration) {
-        await unlink(path.join(dir, file));
+      const durationMatch = probe.match(/Duration:\s*(\d+):(\d+):([\d.]+)/);
+      const seconds = durationMatch
+        ? Number(durationMatch[1]) * 3600 + Number(durationMatch[2]) * 60 + Number(durationMatch[3])
+        : 0;
+      if (!durationMatch || !/Audio:/i.test(probe) || !Number.isFinite(seconds) || seconds <= 0) {
+        await cleanupImportDir();
         return json(res, 400, { error: 'Не удалось прочитать аудиофайл.' });
       }
       const tag = (key) =>
         probe.match(new RegExp('^\\s*' + key + '\\s*:\\s*(.+)$', 'im'))?.[1]?.trim();
-      const title = tag('title') || path.basename(name).replace(/\.[^.]+$/, '');
+      const title = (
+        tag('title') ||
+        path
+          .basename(name)
+          .replace(/\.[^.]+$/, '')
+          .trim() ||
+        'Без названия'
+      ).slice(0, 200);
+      const artist = (tag('artist') || '').slice(0, 160);
+      const album = (tag('album') || '').slice(0, 200);
       const job = {
         id,
         title,
         track: title,
-        artist: tag('artist'),
-        album: tag('album'),
-        duration: Number(duration[1]) * 3600 + Number(duration[2]) * 60 + Number(duration[3]),
+        artist,
+        album,
+        duration: seconds,
         service: 'import',
         format: ext,
         file,
@@ -962,23 +1102,29 @@ export const server = http.createServer(async (req, res) => {
     const am = u.pathname.match(/^\/api\/analyze\/([a-f0-9-]+)$/);
     if (am && req.method === 'POST') {
       const job = jobs.get(am[1]);
-      if (!job || job.status !== 'done')
+      if (!job || job.status !== 'done' || job.deletedAt)
         return json(res, 404, { error: 'Готовый файл не найден.' });
-      if (analyzing) return json(res, 409, { error: 'Дождитесь завершения анализа.' });
+      if (analyzing || job.editing)
+        return json(res, 409, { error: 'Дождитесь завершения анализа.' });
       analyze(job).catch(async (e) => {
         analyzing = false;
         job.analysisStatus = 'error';
         job.analysisError = e.message;
-        await persist();
+        await persist().catch(() => {});
       });
       return json(res, 202, { ok: true });
     }
     if (u.pathname === '/api/health') {
+      if (req.method !== 'GET') return json(res, 405, { error: 'Метод не поддерживается' });
       const result = await getHealth();
       return json(res, 200, result);
     }
     if (u.pathname === '/api/jobs' && req.method === 'GET') {
-      await saving;
+      while (true) {
+        const pendingSave = saving;
+        await pendingSave;
+        if (pendingSave === saving) break;
+      }
       const trash = u.searchParams.has('trash');
       const compact = u.searchParams.has('compact');
       const cacheKey = (trash ? 2 : 0) | (compact ? 1 : 0);
@@ -1004,18 +1150,13 @@ export const server = http.createServer(async (req, res) => {
     if (u.pathname === '/api/jobs' && req.method === 'POST') {
       if (!req.headers['content-type']?.startsWith('application/json'))
         return json(res, 415, { error: 'Ожидается JSON' });
-      let body = '';
-      for await (const b of req) {
-        body += b;
-        if (body.length > 4096) return json(res, 413, { error: 'Слишком большой запрос' });
-      }
+      const input = await bodyJSON(req, 4096);
       let options;
       try {
-        options = validate(JSON.parse(body));
+        options = validate(input);
       } catch (e) {
         return json(res, 400, { error: e.message });
       }
-      const input = JSON.parse(body);
       const duplicate = [...jobs.values()].find(
         (j) => j.url === options.url && !j.deletedAt && !['error', 'canceled'].includes(j.status),
       );
@@ -1041,6 +1182,8 @@ export const server = http.createServer(async (req, res) => {
     }
     const media = u.pathname.match(/^\/api\/(stream|cover)\/([a-f0-9-]+)$/);
     if (media) {
+      if (!['GET', 'HEAD'].includes(req.method))
+        return json(res, 405, { error: 'Метод не поддерживается' });
       const j = jobs.get(media[2]);
       if (!j || j.deletedAt || j.status !== 'done')
         return json(res, 404, { error: 'Файл недоступен' });
@@ -1056,6 +1199,10 @@ export const server = http.createServer(async (req, res) => {
           invalidateJobsCache();
         }
         return json(res, 404, { error: 'Файл отсутствует на диске.' });
+      }
+      if (!cover && j.missing) {
+        j.missing = false;
+        invalidateJobsCache();
       }
       if (cover) {
         const etag = `"${s.size}-${Math.trunc(s.mtimeMs)}"`;
@@ -1145,6 +1292,8 @@ export const server = http.createServer(async (req, res) => {
     };
     const asset = assets[u.pathname];
     if (!asset) return json(res, 404, { error: 'Не найдено' });
+    if (!['GET', 'HEAD'].includes(req.method))
+      return json(res, 405, { error: 'Метод не поддерживается' });
     const entry = await readAsset(asset);
     res.setHeader(
       'Content-Type',
@@ -1162,6 +1311,7 @@ export const server = http.createServer(async (req, res) => {
       res.writeHead(304);
       return res.end();
     }
+    if (req.method === 'HEAD') return res.end();
     res.end(entry.buf);
   } catch (e) {
     if (res.headersSent) {
@@ -1223,16 +1373,21 @@ export function restoreFrom(folder) {
     await saving;
     const result = await restoreLibrary(downloads, folder, jobs);
     for (const j of result.jobs) jobs.set(j.id, j);
-    if (
-      result.preferences &&
-      typeof result.preferences === 'object' &&
-      !Array.isArray(result.preferences)
-    ) {
+    for (const r of result.repaired || []) {
+      const existing = jobs.get(r.id);
+      if (existing) {
+        existing.file = r.file;
+        existing.size = r.size;
+        existing.cover = r.cover;
+        existing.missing = false;
+      }
+    }
+    if (validPreferences(result.preferences)) {
       preferences = result.preferences;
       await atomicJSON(path.join(downloads, 'preferences.json'), preferences);
     }
     await persist();
-    return { count: result.jobs.length };
+    return { count: result.jobs.length + (result.repaired?.length || 0) };
   });
 }
 export async function exportTo(ids, folder) {

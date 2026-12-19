@@ -124,6 +124,7 @@ $('#convert').onsubmit = async (e) => {
   $('#duplicates').replaceChildren();
   const links = $('#url').value.split(/\s+/).filter(Boolean);
   let count = 0;
+  const errors = [];
   for (const url of links) {
     try {
       await enqueue(url);
@@ -146,10 +147,14 @@ $('#convert').onsubmit = async (e) => {
         };
         box.append(b);
         $('#duplicates').append(box);
-      } else $('#message').textContent = error.message;
+      } else errors.push(error.message);
     }
   }
-  if (count) $('#message').textContent = 'Добавлено в очередь: ' + count;
+  if (count && errors.length)
+    $('#message').textContent =
+      'Добавлено в очередь: ' + count + '. Ошибок: ' + errors.length + ' (' + errors[0] + ')';
+  else if (count) $('#message').textContent = 'Добавлено в очередь: ' + count;
+  else if (errors.length) $('#message').textContent = errors[0];
   await refresh();
   button();
 };
@@ -335,26 +340,34 @@ $('#import').onchange = async () => {
   $('#import').value = '';
 };
 let jobsTag = '',
+  refreshSeq = 0,
   refreshTimer,
-  scheduleRefresh;
+  scheduleRefresh,
+  checkHealth;
 async function refresh() {
+  const seq = ++refreshSeq;
   let nextJobs;
   try {
     const res = await fetch('/api/jobs?compact=1', {
       headers: jobsTag ? { 'If-None-Match': jobsTag } : {},
     });
+    if (seq !== refreshSeq) return;
     if (res.status === 304) {
       if ($('#message').textContent === 'Локальный сервер недоступен.')
         $('#message').textContent = '';
+      if (!ready) checkHealth?.();
       return;
     }
     if (!res.ok) throw Error();
-    jobsTag = res.headers.get('ETag') || '';
+    const nextTag = res.headers.get('ETag') || '';
     nextJobs = await res.json();
+    if (seq !== refreshSeq) return;
+    jobsTag = nextTag;
   } catch {
-    $('#message').textContent = 'Локальный сервер недоступен.';
+    if (seq === refreshSeq) $('#message').textContent = 'Локальный сервер недоступен.';
     return;
   }
+  if (!ready) checkHealth?.();
   if ($('#message').textContent === 'Локальный сервер недоступен.') $('#message').textContent = '';
   for (const j of nextJobs)
     if (j.status === 'done' && jobs.some((old) => old.id === j.id && old.status !== 'done'))
@@ -473,14 +486,19 @@ $('#previous').onclick = () => adjacent(-1);
 $('#next').onclick = () => adjacent(1);
 audio.onended = () => adjacent(1);
 $('#player-favorite').onclick = async () => {
-  const j = jobs.find((j) => j.id === playingId);
-  if (j) {
+  const j = jobs.find((item) => item.id === playingId);
+  if (!j) return;
+  try {
     await edit(j.id, { favorite: !j.favorite });
-    playerInfo(jobs.find((j) => j.id === playingId));
+    const updated = jobs.find((item) => item.id === playingId);
+    if (updated) playerInfo(updated);
+  } catch (e) {
+    report(e);
   }
 };
 $('#player-trim').onclick = () => {
-  const j = jobs.find((j) => j.id === playingId);
+  if ($('#player-trim').disabled) return;
+  const j = jobs.find((item) => item.id === playingId);
   if (j) openTrim(j);
 };
 for (const edge of ['start', 'end'])
@@ -510,13 +528,20 @@ $('#preview-trim').onclick = async () => {
 };
 $('#trim-form').onsubmit = async (event) => {
   event.preventDefault();
+  const submitBtn = $('#trim-form button.primary');
+  if (submitBtn) submitBtn.disabled = true;
+  $('#trim-message').textContent = '';
   try {
+    const start = Number($('#trim-start').value),
+      end = Number($('#trim-end').value);
+    if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start)
+      throw new Error('Укажите корректное начало и конец фрагмента.');
     await api('/api/trim/' + trimId, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        start: Number($('#trim-start').value),
-        end: Number($('#trim-end').value),
+        start,
+        end,
         fadeIn: Number($('#trim-fade-in')?.value || 0),
         fadeOut: Number($('#trim-fade-out')?.value || 0),
       }),
@@ -525,6 +550,8 @@ $('#trim-form').onsubmit = async (event) => {
     await refresh();
   } catch (e) {
     $('#trim-message').textContent = e.message;
+  } finally {
+    if (submitBtn) submitBtn.disabled = false;
   }
 };
 for (const b of document.querySelectorAll('[data-close]'))
@@ -534,11 +561,14 @@ for (const b of document.querySelectorAll('[data-close]'))
   };
 $('#edit-form').onsubmit = async (event) => {
   event.preventDefault();
+  const msg = $('#edit-message');
+  if (msg) msg.textContent = '';
   try {
     await edit(editId, { tags: $('#tags-input').value.split(',') });
     $('#edit-dialog').close();
   } catch (e) {
-    $('#library-message').textContent = e.message;
+    if (msg) msg.textContent = e.message;
+    report(e);
   }
 };
 const baseRow = row;
@@ -562,6 +592,7 @@ row = function (j) {
     tags.onclick = () => {
       editId = j.id;
       $('#tags-input').value = (j.tags || []).join(', ');
+      if ($('#edit-message')) $('#edit-message').textContent = '';
       $('#edit-dialog').showModal();
     };
     actions.append(trim, tags);
@@ -960,6 +991,17 @@ function drawTrim() {
     }
   }
 }
+const roundTrim = (v) => Math.floor(Math.max(0, v) * 100) / 100;
+function syncTrimBounds(duration) {
+  if (Number.isFinite(duration) && duration > 0) {
+    const maxAttr = String(Math.ceil(duration * 100) / 100);
+    $('#trim-start').max = maxAttr;
+    $('#trim-end').max = maxAttr;
+  } else {
+    $('#trim-start').removeAttribute('max');
+    $('#trim-end').removeAttribute('max');
+  }
+}
 async function openTrim(j) {
   trimVersion++;
   const version = trimVersion;
@@ -969,13 +1011,17 @@ async function openTrim(j) {
   trimId = j.id;
   trimPeaks = null;
   trimDuration = j.duration || 0;
+  trimAudio.volume = audio.volume;
+  trimAudio.muted = audio.muted;
   $('#trim-title').textContent = j.title;
   $('#trim-message').textContent = '';
   $('#trim-wave-status').textContent = 'Подготавливаем звуковую волну…';
   $('#trim-zoom').value = '1';
+  $('#trim-zoom').dispatchEvent(new Event('sync-select'));
   $('#trim-track').style.width = '100%';
-  $('#trim-start').value = 0;
-  $('#trim-end').value = trimDuration || 0;
+  syncTrimBounds(trimDuration);
+  $('#trim-start').value = '0';
+  $('#trim-end').value = trimDuration ? roundTrim(trimDuration).toFixed(2) : '0';
   $('#trim-dialog').showModal();
   trimAudio.src = '/api/stream/' + j.id;
   trimAudio.load();
@@ -987,9 +1033,8 @@ async function openTrim(j) {
       if (w.status === 'done') {
         trimDuration = w.duration;
         trimPeaks = w.peaks;
-        $('#trim-end').value = Math.min(trimEnd() || w.duration, w.duration).toFixed(2);
-        $('#trim-start').max = String(w.duration);
-        $('#trim-end').max = String(w.duration);
+        syncTrimBounds(w.duration);
+        $('#trim-end').value = roundTrim(Math.min(trimEnd() || w.duration, w.duration)).toFixed(2);
         $('#trim-wave-status').textContent =
           'Тяните края выделения. Нажмите на волну, чтобы слушать с этой точки.';
         drawTrim();
@@ -1005,9 +1050,11 @@ async function openTrim(j) {
   }
 }
 trimAudio.onloadedmetadata = () => {
-  if (Number.isFinite(trimAudio.duration)) {
+  if (Number.isFinite(trimAudio.duration) && trimAudio.duration > 0) {
     trimDuration = trimAudio.duration;
-    if (!trimEnd()) $('#trim-end').value = trimDuration.toFixed(2);
+    syncTrimBounds(trimDuration);
+    if (!trimEnd() || trimEnd() > trimDuration)
+      $('#trim-end').value = roundTrim(trimDuration).toFixed(2);
     drawTrim();
   }
 };
@@ -1017,6 +1064,12 @@ trimAudio.ontimeupdate = () => {
     else trimAudio.pause();
   }
   drawTrim();
+};
+trimAudio.onended = () => {
+  if (rangePlayback && $('#trim-loop').checked) {
+    trimAudio.currentTime = trimStart();
+    trimAudio.play().catch(() => {});
+  }
 };
 trimAudio.onplay = () => ($('#trim-play').textContent = 'Ⅱ Пауза');
 trimAudio.onpause = () => ($('#trim-play').textContent = '▶ Слушать');
@@ -1037,20 +1090,45 @@ $('#preview-trim').onclick = () => {
 };
 for (const edge of ['start', 'end'])
   $('#mark-' + edge).onclick = () => {
+    if (!trimDuration) return;
     const pos = trimAudio.currentTime;
-    if (edge === 'start') $('#trim-start').value = Math.min(pos, trimEnd() - 0.05).toFixed(2);
-    else $('#trim-end').value = Math.max(pos, trimStart() + 0.05).toFixed(2);
+    if (edge === 'start')
+      $('#trim-start').value = roundTrim(Math.max(0, Math.min(pos, trimEnd() - 0.05))).toFixed(2);
+    else
+      $('#trim-end').value = roundTrim(
+        Math.min(trimDuration, Math.max(pos, trimStart() + 0.05)),
+      ).toFixed(2);
     drawTrim();
   };
-for (const edge of ['start', 'end'])
-  $('#trim-' + edge).oninput = () => {
-    let v = Number($('#trim-' + edge).value);
-    v = Math.max(0, Math.min(trimDuration, v));
-    if (edge === 'start') v = Math.min(v, trimEnd() - 0.05);
-    else v = Math.max(v, trimStart() + 0.05);
-    $('#trim-' + edge).value = v;
-    drawTrim();
+function clampTrimInput(edge) {
+  if (!trimDuration) return;
+  const input = $('#trim-' + edge);
+  let v = Number(input.value);
+  if (!Number.isFinite(v)) v = edge === 'start' ? 0 : trimDuration;
+  v = Math.max(0, Math.min(trimDuration, v));
+  if (edge === 'start') v = Math.max(0, Math.min(v, Math.max(0, trimEnd() - 0.05)));
+  else v = Math.min(trimDuration, Math.max(v, Math.min(trimDuration, trimStart() + 0.05)));
+  input.value = roundTrim(v).toFixed(2);
+  drawTrim();
+}
+for (const edge of ['start', 'end']) {
+  const input = $('#trim-' + edge);
+  input.oninput = () => {
+    if (!trimDuration || input.value === '') return;
+    const start = trimStart(),
+      end = trimEnd();
+    if (
+      Number.isFinite(start) &&
+      Number.isFinite(end) &&
+      start >= 0 &&
+      end <= trimDuration + 0.01 &&
+      end - start >= 0.05
+    )
+      drawTrim();
   };
+  input.onchange = () => clampTrimInput(edge);
+  input.onblur = () => clampTrimInput(edge);
+}
 function pointerTime(event) {
   const r = $('#trim-track').getBoundingClientRect();
   return Math.max(0, Math.min(trimDuration, ((event.clientX - r.left) / r.width) * trimDuration));
@@ -1062,9 +1140,10 @@ for (const [id, edge] of [
   const h = $('#' + id);
   let dragging = false;
   function change(v) {
-    if (edge === 'start') v = Math.min(v, trimEnd() - 0.05);
-    else v = Math.max(v, trimStart() + 0.05);
-    $('#trim-' + edge).value = Math.max(0, Math.min(trimDuration, v)).toFixed(2);
+    if (!trimDuration) return;
+    if (edge === 'start') v = Math.max(0, Math.min(v, Math.max(0, trimEnd() - 0.05)));
+    else v = Math.min(trimDuration, Math.max(v, Math.min(trimDuration, trimStart() + 0.05)));
+    $('#trim-' + edge).value = roundTrim(Math.max(0, Math.min(trimDuration, v))).toFixed(2);
     drawTrim();
   }
   h.onpointerdown = (e) => {
@@ -1077,10 +1156,14 @@ for (const [id, edge] of [
     if (dragging) change(pointerTime(e));
   };
   h.onpointerup = (e) => {
+    e.stopPropagation();
     dragging = false;
-    h.releasePointerCapture(e.pointerId);
+    if (h.hasPointerCapture(e.pointerId)) h.releasePointerCapture(e.pointerId);
   };
-  h.onpointercancel = () => (dragging = false);
+  h.onpointercancel = (e) => {
+    dragging = false;
+    if (h.hasPointerCapture(e.pointerId)) h.releasePointerCapture(e.pointerId);
+  };
   h.onkeydown = (e) => {
     if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) {
       e.preventDefault();
@@ -1113,10 +1196,14 @@ track.onpointermove = (e) => {
   }
 };
 track.onpointerup = (e) => {
+  if (!trimScrubbing) return;
   trimScrubbing = false;
-  track.releasePointerCapture(e.pointerId);
+  if (track.hasPointerCapture(e.pointerId)) track.releasePointerCapture(e.pointerId);
 };
-track.onpointercancel = () => (trimScrubbing = false);
+track.onpointercancel = (e) => {
+  trimScrubbing = false;
+  if (track.hasPointerCapture(e.pointerId)) track.releasePointerCapture(e.pointerId);
+};
 $('#trim-zoom').onchange = () => {
   $('#trim-track').style.width = Number($('#trim-zoom').value) * 100 + '%';
   drawTrim();
@@ -1140,7 +1227,9 @@ function descriptionBlock(item) {
     body.textContent = item.description || 'Загружаем полное описание…';
     try {
       for (let i = 0; i < 125; i++) {
+        if (!details.isConnected) return;
         const r = await api('/api/description/' + item.id);
+        if (!details.isConnected) return;
         if (r.status === 'error') throw new Error(r.error);
         if (r.status === 'done') {
           body.textContent = r.description;
@@ -1203,6 +1292,8 @@ row = (j) => {
     $('#correct-bpm').value = a.bpm || 120;
     $('#correct-key').value = a.key || 'C';
     $('#correct-scale').value = a.scale || 'minor';
+    $('#correct-key').dispatchEvent(new Event('sync-select'));
+    $('#correct-scale').dispatchEvent(new Event('sync-select'));
     $('#correct-message').textContent = '';
     $('#correction-dialog').showModal();
   };
@@ -1243,8 +1334,14 @@ for (const key of ['C', 'C#', 'D', 'Eb', 'E', 'F', 'F#', 'G', 'Ab', 'A', 'Bb', '
   $('#correct-key').append(new Option(key, key));
 $('#meta-close').onclick = () => $('#metadata-dialog').close();
 $('#correct-close').onclick = () => $('#correction-dialog').close();
-$('#bpm-half').onclick = () => ($('#correct-bpm').value = Number($('#correct-bpm').value) / 2);
-$('#bpm-double').onclick = () => ($('#correct-bpm').value = Number($('#correct-bpm').value) * 2);
+const scaleBpm = (factor) => {
+  const v = Number($('#correct-bpm').value);
+  if (!Number.isFinite(v) || v <= 0) return;
+  const next = Math.max(20, Math.min(400, Math.round(v * factor * 100) / 100));
+  $('#correct-bpm').value = String(next);
+};
+$('#bpm-half').onclick = () => scaleBpm(0.5);
+$('#bpm-double').onclick = () => scaleBpm(2);
 async function saveCorrection(data) {
   await api('/api/correct/' + correctionId, {
     method: 'POST',
@@ -1274,8 +1371,8 @@ $('#metadata-form').onsubmit = async (e) => {
   $('#meta-message').textContent = 'Записываем файл…';
   try {
     const image = $('#meta-art').files[0];
-    if (image && !$('#meta-remove').checked)
-      await api('/api/art/' + metadataId, { method: 'POST', body: image });
+    const uploadedArt = Boolean(image && !$('#meta-remove').checked);
+    if (uploadedArt) await api('/api/art/' + metadataId, { method: 'POST', body: image });
     await api('/api/metadata/' + metadataId, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -1284,6 +1381,7 @@ $('#metadata-form').onsubmit = async (e) => {
         artist: $('#meta-artist').value,
         album: $('#meta-album').value,
         removeCover: $('#meta-remove').checked,
+        usePendingCover: uploadedArt,
       }),
     });
     $('#metadata-dialog').close();
@@ -1587,6 +1685,8 @@ for (const b of document.querySelectorAll('[data-filter]'))
     $('#filter').value = b.dataset.filter;
     for (const chip of document.querySelectorAll('[data-filter]'))
       chip.classList.toggle('active', chip === b);
+    const menu = b.closest('details.track-menu');
+    if (menu) menu.open = false;
     render();
   };
 renderQueue = function () {
@@ -1905,12 +2005,18 @@ async function loadMiniWave(j, target, generation) {
   target.append(wave, times, trim);
   update();
 }
-const studioPlayerInfo = playerInfo;
 playerInfo = function (j) {
-  studioPlayerInfo(j);
+  if (!j) return;
+  $('#player-title').textContent = j.title;
+  $('#player-artist').textContent = j.artist || names[j.service] || '';
   $('#player-art').replaceChildren(coverArt(j));
-  $('#player-favorite').replaceChildren(studioIcon('heart'));
-  $('#player-favorite').classList.toggle('is-favorite', !!j.favorite);
+  const favBtn = $('#player-favorite');
+  favBtn.replaceChildren(studioIcon('heart'));
+  favBtn.classList.toggle('is-favorite', !!j.favorite);
+  favBtn.setAttribute('aria-pressed', String(!!j.favorite));
+  favBtn.setAttribute('aria-label', j.favorite ? 'Убрать из избранного' : 'В избранное');
+  favBtn.disabled = false;
+  $('#player-trim').disabled = false;
   $('#player').classList.remove('is-empty');
   for (const c of document.querySelectorAll('#player .player-center button,#player #seek'))
     c.disabled = false;
@@ -1958,7 +2064,9 @@ $('#player-trim').title = 'Обрезать трек';
 $('#player-trim').setAttribute('aria-label', 'Обрезать трек');
 $('#player-art').replaceChildren(coverArt({ id: 'idle' }));
 $('#player-favorite').replaceChildren(studioIcon('heart'));
-for (const c of document.querySelectorAll('#player .player-center button,#player #seek'))
+for (const c of document.querySelectorAll(
+  '#player .player-center button,#player #seek,#player-favorite,#player-trim',
+))
   c.disabled = true;
 const studioMute = $('#mute').onclick;
 $('#mute').onclick = () => {
@@ -2049,11 +2157,30 @@ queueResult = async function (item, button, force = false) {
     } else report(e);
   }
 };
+function welcomeSearchBlock() {
+  const box = el('div', undefined, 'search-welcome'),
+    mark = el('span', undefined, 'welcome-mark'),
+    img = el('img');
+  img.src = '/logo.svg';
+  img.alt = '';
+  mark.append(img);
+  box.append(
+    mark,
+    el('h2', 'С чего начнём?'),
+    el('p', 'Название трека, любимый артист или просто «type beat».'),
+  );
+  return box;
+}
 const studioOpenOnline = openOnline;
 openOnline = function (item) {
   studioOpenOnline(item);
-  $('#online-download').disabled = false;
-  $('#online-download').textContent = 'В очередь';
+  const dlBtn = $('#online-download');
+  dlBtn.disabled = false;
+  dlBtn.classList.remove('queued');
+  dlBtn.textContent = 'В очередь';
+  dlBtn.title = '';
+  dlBtn.removeAttribute('aria-label');
+  dlBtn.onclick = () => onlineItem && queueResult(onlineItem, dlBtn);
   $('#online-original').replaceChildren(studioIcon('external'));
   if (item.service === 'soundcloud' && item.description) {
     const details = el('details', undefined, 'video-description');
@@ -2074,7 +2201,11 @@ searchOnline = async function (more = false) {
     for (let n = 0; n < 4; n++) list.append(el('div', undefined, 'search-skeleton'));
   }
   const result = await studioSearch(more);
-  if (!searchBusy && searchItems.length === 0 && $('#discover-message').textContent)
+  if (
+    !searchBusy &&
+    searchItems.length === 0 &&
+    $('#discover-results').querySelector('.search-skeleton')
+  )
     $('#discover-results').replaceChildren();
   return result;
 };
@@ -2085,11 +2216,14 @@ button = function () {
 };
 const sourceDrafts = { youtube: '', soundcloud: '' };
 const studioSource = source;
-source = function (value) {
-  sourceDrafts[service] = $('#url').value;
+let syncingUrlDraft = false;
+source = function (value, { auto = false } = {}) {
+  if (!auto) sourceDrafts[service] = $('#url').value;
   studioSource(value);
+  syncingUrlDraft = true;
   $('#url').value = sourceDrafts[value] || '';
   $('#url').dispatchEvent(new Event('input'));
+  syncingUrlDraft = false;
   $('#tagline').textContent = 'YouTube и SoundCloud — ссылки определяются автоматически.';
 };
 function inferService(url) {
@@ -2112,15 +2246,6 @@ document.addEventListener('click', (e) => {
 });
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') document.body.classList.remove('inspector-drawer');
-  if (
-    e.code === 'Space' &&
-    !['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON'].includes(document.activeElement?.tagName) &&
-    !document.querySelector('dialog[open]') &&
-    playingId
-  ) {
-    e.preventDefault();
-    audio.paused ? audio.play().catch(report) : audio.pause();
-  }
 });
 window.addEventListener('yoump3-ready', (e) => toast('Готово: ' + e.detail));
 
@@ -2217,6 +2342,12 @@ const workspace = installWorkspace({
     $('#player-artist').textContent = '';
     $('#player-art').replaceChildren(coverArt({ id: 'idle' }));
     $('#player-favorite').classList.remove('is-favorite');
+    $('#player-favorite').setAttribute('aria-pressed', 'false');
+    $('#player-favorite').setAttribute('aria-label', 'В избранное');
+    for (const c of document.querySelectorAll(
+      '#player .player-center button,#player #seek,#player-favorite,#player-trim',
+    ))
+      c.disabled = true;
     $('#elapsed').textContent = '0:00';
     $('#duration').textContent = '0:00';
     $('#seek').value = 0;
@@ -2287,6 +2418,7 @@ choose = (f) => {
   basicChoose(f);
   localStorage.setItem('download-format', f);
   $('#quality').value = qualityMemory[f] || $('#quality').value;
+  $('#quality').dispatchEvent(new Event('sync-select'));
 };
 $('#quality').onchange = () => {
   qualityMemory[selected] = $('#quality').value;
@@ -2300,6 +2432,8 @@ discoverQuality = () => {
   localStorage.setItem('discover-format', $('#discover-format').value);
   $('#discover-quality').value =
     qualityMemory[$('#discover-format').value] || $('#discover-quality').value;
+  $('#discover-format').dispatchEvent(new Event('sync-select'));
+  $('#discover-quality').dispatchEvent(new Event('sync-select'));
 };
 $('#discover-format').onchange = discoverQuality;
 $('#discover-quality').onchange = () => {
@@ -2315,11 +2449,12 @@ $('#paste').onclick = async () => {
   $('#url').dispatchEvent(new Event('input'));
 };
 $('#url').addEventListener('input', () => {
+  if (syncingUrlDraft) return;
   const text = $('#url').value.trim(),
     value = inferService(text);
   if (/^https:\/\/\S+$/.test(text) && value !== service) {
     sourceDrafts[value] = text;
-    source(value);
+    source(value, { auto: true });
   }
 });
 const searchCache = stateRead('discover-cache', {});
@@ -2348,14 +2483,17 @@ discoverSource = (value) => {
   searchQuery = cached?.query || '';
   $('#discover-query').value = searchQuery;
   $('#discover-message').textContent = searchItems.length ? 'Найдено: ' + searchItems.length : '';
-  renderDiscover();
+  if (!searchItems.length && !searchQuery)
+    $('#discover-results').replaceChildren(welcomeSearchBlock());
+  else renderDiscover();
   searchControls();
   requestAnimationFrame(() => ($('#workspace').scrollTop = cached?.scroll || 0));
 };
 const runSearch = searchOnline;
 searchOnline = async (more) => {
+  const genBefore = searchGeneration;
   await runSearch(more);
-  cacheSearch();
+  if (searchGeneration === genBefore + 1) cacheSearch();
 };
 let searchCacheTimer;
 $('#discover-query').addEventListener('input', () => {
@@ -2368,7 +2506,11 @@ if (searchCache[discoverService]) {
   searchPage = cached.page || 1;
   searchQuery = cached.query || '';
   $('#discover-query').value = searchQuery;
-  if (searchItems.length) renderDiscover();
+  if (searchItems.length) {
+    $('#discover-message').textContent = 'Найдено: ' + searchItems.length;
+    renderDiscover();
+  }
+  searchControls();
 }
 for (const b of document.querySelectorAll('[data-discover]')) {
   const active = b.dataset.discover === discoverService;
@@ -2377,8 +2519,10 @@ for (const b of document.querySelectorAll('[data-discover]')) {
 }
 const scrolls = stateRead('page-scrolls', {}),
   navigate = page;
+let pageInitialized = false;
 page = (name) => {
-  scrolls[activePage] = $('#workspace').scrollTop;
+  if (pageInitialized) scrolls[activePage] = $('#workspace').scrollTop;
+  pageInitialized = true;
   navigate(name);
   $('#workspace').scrollTop = scrolls[name] || 0;
   workspace.savePreferences();
@@ -2394,20 +2538,30 @@ const flushPreferences = window.yoump3FlushPreferences;
 window.yoump3FlushPreferences = async () => {
   scrolls[activePage] = $('#workspace').scrollTop;
   localStorage.setItem('page-scrolls', JSON.stringify(scrolls));
+  workspace.saveTrackPosition();
   workspace.savePreferences();
   await flushPreferences();
 };
 installLiquidMotion();
-api('/api/health')
-  .then((h) => {
-    ready = h.ready;
-    $('#engine').textContent = ready ? 'Готов к работе' : 'Инструменты недоступны';
-    button();
-  })
-  .catch(() => {});
+let healthChecking = false;
+checkHealth = () => {
+  if (healthChecking || ready) return;
+  healthChecking = true;
+  api('/api/health')
+    .then((h) => {
+      ready = h.ready;
+      $('#engine').textContent = ready ? 'Готов к работе' : 'Инструменты недоступны';
+      button();
+    })
+    .catch(() => {})
+    .finally(() => {
+      healthChecking = false;
+    });
+};
+checkHealth();
 await refresh();
 $('#workspace').scrollTop = scrolls[activePage] || 0;
-window.addEventListener('pagehide', () => {
+window.addEventListener('yoump3-before-pagehide', () => {
   scrolls[activePage] = $('#workspace').scrollTop;
   localStorage.setItem('page-scrolls', JSON.stringify(scrolls));
 });

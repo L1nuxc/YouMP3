@@ -51,13 +51,12 @@ try {
 } catch {}
 function flush() {
   clearTimeout(timer);
-  const pending = { ...snapshot };
   chain = chain
     .catch(() => {})
     .then(async () => {
       if (!loaded) {
         const remote = await remotePreferences();
-        snapshot = { ...remote, ...pending };
+        snapshot = { ...remote, ...snapshot };
         mirror(snapshot);
         loaded = true;
       }
@@ -89,6 +88,7 @@ Storage.prototype.setItem = function (key, value) {
 };
 window.yoump3FlushPreferences = flush;
 window.addEventListener('pagehide', () => {
+  window.dispatchEvent(new Event('yoump3-before-pagehide'));
   if (loaded)
     navigator.sendBeacon(
       '/api/preferences',

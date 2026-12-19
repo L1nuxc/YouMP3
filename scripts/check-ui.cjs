@@ -131,6 +131,24 @@ app.whenReady().then(async () => {
       );
       document.querySelector('[aria-label="Исправить BPM / ключ"]').click();
       assert(document.querySelector('#correction-dialog').open, 'correction dialog');
+      // Verify custom select trigger synced with value & popup positioned near trigger inside dialog
+      const keyTrigger = document
+        .querySelector('#correct-key')
+        .parentElement.querySelector('.select-trigger');
+      assert(
+        keyTrigger.textContent.trim() === document.querySelector('#correct-key').value,
+        'correction select trigger synced',
+      );
+      keyTrigger.click();
+      const keyPopup = document.querySelector('.select-popup');
+      assert(keyPopup, 'dialog select popup opened');
+      const trigRect = keyTrigger.getBoundingClientRect(),
+        popRect = keyPopup.getBoundingClientRect();
+      assert(
+        Math.abs(popRect.left - trigRect.left) < 40 &&
+          Math.abs(popRect.top - trigRect.bottom) < 280,
+        'dialog select popup aligned to trigger',
+      );
       document.querySelector('#correct-close').click();
       [...document.querySelectorAll('.visible-track-actions button')]
         .find((b) => b.textContent === 'Изменить данные')
@@ -194,6 +212,15 @@ app.whenReady().then(async () => {
           '/lucide.svg#shuffle',
         'official shuffle icon',
       );
+      const playRect = document.querySelector('#play-pause').getBoundingClientRect();
+      assert(
+        Math.abs(playRect.width - playRect.height) < 1 && playRect.width >= 36,
+        'play-pause button is circular 38x38',
+      );
+      assert(
+        document.querySelector('.view-switch button.active'),
+        'active library view button highlighted',
+      );
       for (const selector of ['#player', '#context-panel']) {
         const color = getComputedStyle(document.querySelector(selector))
           .backgroundColor.match(/\d+/g)
@@ -233,6 +260,8 @@ app.whenReady().then(async () => {
       document.querySelector('#url').dispatchEvent(new Event('input'));
       if (document.body.dataset.service !== 'soundcloud') throw Error('Source detection');
       document.querySelector('[data-service=youtube]').click();
+      if (document.body.dataset.service !== 'youtube')
+        throw Error('Could not switch back to YouTube after SoundCloud auto-detect');
       document.querySelector('[data-service=soundcloud]').click();
       if (!document.querySelector('#url').value.includes('soundcloud')) throw Error('Draft lost');
     });
@@ -257,6 +286,11 @@ app.whenReady().then(async () => {
         await wait(50);
       if (!document.querySelector('#trim-dialog').open || !document.querySelector('#trim-fade-in'))
         throw Error('Trim editor/fades missing');
+      // Verify 2-decimal trim values pass HTML5 constraint validation
+      document.querySelector('#trim-start').value = '1.23';
+      document.querySelector('#trim-end').value = '5.67';
+      if (!document.querySelector('#trim-form').checkValidity())
+        throw Error('Trim form failed HTML5 validity with 2-decimal timestamps');
       document.querySelector('[data-close=trim-dialog]').click();
     });
     phase = 'delete';
@@ -443,6 +477,13 @@ app.whenReady().then(async () => {
       await delay(150);
       await run(() => {
         if (document.documentElement.scrollWidth > innerWidth) throw Error('Horizontal overflow');
+        if (innerWidth <= 820) {
+          const sb = document.querySelector('.sidebar').getBoundingClientRect();
+          const ws = document.querySelector('#workspace').getBoundingClientRect();
+          if (sb.width > 80) throw Error('Sidebar did not collapse at narrow width: ' + sb.width);
+          if (ws.width < innerWidth - 100)
+            throw Error('Workspace crushed at narrow width: ' + ws.width);
+        }
       });
       for (const view of ['Список', 'Таблица']) {
         await run(() => document.querySelector('[aria-label="Список"]').click());

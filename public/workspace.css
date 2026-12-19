@@ -15,35 +15,73 @@
   stroke-linejoin: round;
   flex-shrink: 0;
 }
-*,
-*:focus,
-*:focus-visible {
-  outline: none !important;
+*:focus:not(:focus-visible) {
+  outline: none;
 }
-button:focus-visible,
-a:focus-visible,
-summary:focus-visible,
-[role='separator']:focus-visible {
-  background-color: #ffffff16 !important;
-  box-shadow: none !important;
+:focus-visible {
+  outline: 2px solid rgba(237, 237, 237, 0.72);
+  outline-offset: 2px;
 }
-input:focus-visible,
-select:focus-visible,
-textarea:focus-visible {
-  box-shadow: none !important;
-  border-color: #ffffff20 !important;
-  background-color: #ffffff06;
+.url-box input:focus-visible,
+.url-box textarea:focus-visible,
+.search-field input:focus-visible {
+  outline: none;
 }
 .url-box:focus-within,
 .search-field:focus-within {
   border-color: #ffffff25;
   box-shadow: none;
 }
-* {
-  scrollbar-width: none !important;
+.sidebar,
+#workspace,
+#context-panel,
+.playback-drawer,
+.select-popup {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.14) transparent;
 }
-*::-webkit-scrollbar {
-  display: none !important;
+.view-table,
+#trim-viewport {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.22) transparent;
+}
+.sidebar::-webkit-scrollbar,
+#workspace::-webkit-scrollbar,
+#context-panel::-webkit-scrollbar,
+.playback-drawer::-webkit-scrollbar,
+.select-popup::-webkit-scrollbar,
+.view-table::-webkit-scrollbar,
+#trim-viewport::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.sidebar::-webkit-scrollbar-thumb,
+#workspace::-webkit-scrollbar-thumb,
+#context-panel::-webkit-scrollbar-thumb,
+.playback-drawer::-webkit-scrollbar-thumb,
+.select-popup::-webkit-scrollbar-thumb,
+.view-table::-webkit-scrollbar-thumb,
+#trim-viewport::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.18);
+  border-radius: 999px;
+}
+.sidebar::-webkit-scrollbar-track,
+#workspace::-webkit-scrollbar-track,
+#context-panel::-webkit-scrollbar-track,
+.playback-drawer::-webkit-scrollbar-track,
+.select-popup::-webkit-scrollbar-track,
+.view-table::-webkit-scrollbar-track,
+#trim-viewport::-webkit-scrollbar-track {
+  background: transparent;
+}
+.sidebar::-webkit-scrollbar-button,
+#workspace::-webkit-scrollbar-button,
+#context-panel::-webkit-scrollbar-button,
+.playback-drawer::-webkit-scrollbar-button,
+.select-popup::-webkit-scrollbar-button,
+.view-table::-webkit-scrollbar-button,
+#trim-viewport::-webkit-scrollbar-button {
+  display: none;
 }
 #workspace {
   scrollbar-gutter: auto;
@@ -324,6 +362,10 @@ input[type='checkbox'] {
 .view-switch button:hover {
   color: var(--control-accent);
 }
+.view-switch button.active {
+  background: rgba(255, 255, 255, 0.12);
+  color: #ffffff;
+}
 .view-switch .icon {
   width: 16px;
   height: 16px;
@@ -377,8 +419,8 @@ input[type='checkbox'] {
 }
 .track-select {
   position: absolute;
-  left: 12px;
-  top: 12px;
+  left: 16px;
+  top: 16px;
   width: 18px;
   height: 18px;
   z-index: 4;
@@ -430,7 +472,7 @@ input[type='checkbox'] {
 }
 .library-view .library-row {
   display: grid;
-  grid-template-columns: 18px 44px minmax(0, 1fr) 44px 96px;
+  grid-template-columns: 18px 44px minmax(0, 1fr) minmax(44px, auto) 96px;
   align-items: center;
   gap: 14px;
   width: 100%;
@@ -499,6 +541,10 @@ input[type='checkbox'] {
   font-size: 11px;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+  max-width: 96px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-align: right;
 }
 .track-actions {
   display: flex;
@@ -918,7 +964,7 @@ input[type='range']:disabled {
   padding: 0;
 }
 .settings-card section {
-  padding: 24px !important;
+  padding: 24px;
   border: 1px solid var(--line);
   border-radius: 14px;
   background: #ffffff05;
@@ -1274,6 +1320,7 @@ input[type='checkbox']:not([role='switch']):checked {
   width: 32px;
   min-width: 32px;
   height: 32px;
+  min-height: 32px;
   padding: 7px;
 }
 .result-play svg {
@@ -1307,7 +1354,7 @@ input[type='checkbox']:not([role='switch']):checked {
 }
 @media (max-width: 820px) {
   .library-view .library-row {
-    grid-template-columns: 16px 40px minmax(0, 1fr) 36px 96px;
+    grid-template-columns: 16px 40px minmax(0, 1fr) minmax(36px, auto) 96px;
     gap: 10px;
     padding: 9px 8px;
   }

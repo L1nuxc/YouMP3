@@ -68,7 +68,8 @@ export function validate(input) {
     m4a: ['128', '192', '256'],
     opus: ['96', '128', '192'],
   };
-  if (!allowed[format]?.includes(quality)) throw new Error('Недопустимый формат или качество.');
+  if (!Object.hasOwn(allowed, format) || !allowed[format].includes(quality))
+    throw new Error('Недопустимый формат или качество.');
   return { url: canonical, service, format, quality };
 }
 export function conversionArgs(job, dir) {
@@ -131,17 +132,18 @@ export function encodeArgs(job, source, output) {
       'attached_pic',
     );
   else args.push('-vn');
-  if (job.trim)
-    args.push('-ss', String(job.trim.start), '-t', String(job.trim.end - job.trim.start));
-  const fades = [];
+  const filters = [];
   if (job.trim) {
-    const length = job.trim.end - job.trim.start,
+    const start = Number(job.trim.start) || 0,
+      end = Number(job.trim.end) || 0,
+      length = Math.max(0, end - start),
       fadeIn = Math.min(length / 2, Number(job.fadeIn) || 0),
       fadeOut = Math.min(length / 2, Number(job.fadeOut) || 0);
-    if (fadeIn > 0) fades.push('afade=t=in:st=0:d=' + fadeIn);
-    if (fadeOut > 0) fades.push('afade=t=out:st=' + (length - fadeOut) + ':d=' + fadeOut);
+    filters.push(`atrim=start=${start}:end=${end}`, 'asetpts=PTS-STARTPTS');
+    if (fadeIn > 0) filters.push('afade=t=in:st=0:d=' + fadeIn);
+    if (fadeOut > 0) filters.push('afade=t=out:st=' + (length - fadeOut) + ':d=' + fadeOut);
   }
-  if (fades.length) args.push('-af', fades.join(','));
+  if (filters.length) args.push('-af', filters.join(','));
   args.push('-map_metadata', '-1', '-c:a', codecs[job.format]);
   if (job.settings?.metadata) {
     for (const [tag, value] of Object.entries({

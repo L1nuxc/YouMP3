@@ -91,9 +91,25 @@ function positionPopup(node, anchor) {
     width = Math.max(r.width, 190);
   node.style.width = Math.min(width, innerWidth - 20) + 'px';
   node.style.maxHeight = height + 'px';
-  node.style.left = Math.max(10, Math.min(innerWidth - width - 10, r.left)) + 'px';
-  node.style.top =
-    (r.bottom + height + 10 < innerHeight ? r.bottom + 7 : Math.max(10, r.top - height - 7)) + 'px';
+  let left = Math.max(10, Math.min(innerWidth - width - 10, r.left));
+  let top = r.bottom + height + 10 < innerHeight ? r.bottom + 7 : Math.max(10, r.top - height - 7);
+  const hostDialog = node.parentElement?.tagName === 'DIALOG' ? node.parentElement : null;
+  if (hostDialog && getComputedStyle(hostDialog).transform !== 'none') {
+    const dr = hostDialog.getBoundingClientRect();
+    left -= dr.left + hostDialog.clientLeft;
+    top -= dr.top + hostDialog.clientTop;
+  }
+  node.style.left = left + 'px';
+  node.style.top = top + 'px';
+}
+function cleanLabelText(select) {
+  const label = select.closest('label');
+  if (!label) return '';
+  return [...label.childNodes]
+    .filter((n) => n.nodeType === 3)
+    .map((n) => n.textContent.trim())
+    .filter(Boolean)
+    .join(' ');
 }
 export function enhanceSelects() {
   for (const select of all('select:not([data-enhanced])').filter((s) => !s.hidden)) {
@@ -115,11 +131,12 @@ export function enhanceSelects() {
       trigger.disabled = select.disabled;
       trigger.setAttribute(
         'aria-label',
-        select.getAttribute('aria-label') || select.closest('label')?.textContent || select.id,
+        select.getAttribute('aria-label') || cleanLabelText(select) || select.id,
       );
     };
     sync();
     select.addEventListener('change', sync);
+    select.addEventListener('sync-select', sync);
     const observer = new MutationObserver(sync);
     observer.observe(select, { attributes: true, childList: true, subtree: true });
     function open() {
@@ -187,15 +204,23 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') closePopup(true);
 });
 window.addEventListener('resize', () => closePopup());
+document.addEventListener(
+  'scroll',
+  (e) => {
+    if (popup && (!e.target?.contains || !popup.node.contains(e.target))) closePopup();
+  },
+  true,
+);
 export function installWorkspace(ctx) {
   let selected = new Set(),
     view = read('library-view', 'grid'),
-    collections = read('collections', {}),
+    collections = Object.assign(Object.create(null), read('collections', {})),
     signature = '',
     recentSig = '',
     queueSig = '',
     lastPrefsSig = '',
     inspectorSig = '',
+    playingInfoSig = '',
     restored = false,
     currentList = [],
     queue = read('play-queue', []),
@@ -210,6 +235,15 @@ export function installWorkspace(ctx) {
     onlineDuration = 0,
     onlinePosition = 0,
     onlineToken = 0;
+  const isSoundCloud = () => online?.service === 'soundcloud';
+  const pluralTracks = (n) =>
+    n +
+    ' ' +
+    (n % 10 === 1 && n % 100 !== 11
+      ? 'трек'
+      : n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 12 || n % 100 > 14)
+        ? 'трека'
+        : 'треков');
   const prefs = read('workspace-state', {}),
     filters = prefs.filters || {},
     positionByTrack = read('track-positions', {});
@@ -241,20 +275,30 @@ export function installWorkspace(ctx) {
   const live = () => ctx.jobs().filter((j) => !j.deletedAt),
     job = (id) => live().find((j) => j.id === id);
   const tools = el('div', undefined, 'library-extra'),
-    views = el('div', undefined, 'view-switch');
+    views = el('div', undefined, 'view-switch'),
+    viewButtons = new Map();
+  const syncViewButtons = () => {
+    for (const [id, btn] of viewButtons) {
+      btn.classList.toggle('active', id === view);
+      btn.setAttribute('aria-pressed', String(id === view));
+    }
+  };
   for (const [id, label] of [
     ['grid', 'Обложки'],
     ['list', 'Список'],
     ['table', 'Таблица'],
-  ])
-    views.append(
-      iconButton(id, label, () => {
-        view = id;
-        write('library-view', view);
-        signature = '';
-        render();
-      }),
-    );
+  ]) {
+    const btn = iconButton(id, label, () => {
+      view = id;
+      write('library-view', view);
+      syncViewButtons();
+      signature = '';
+      render();
+    });
+    viewButtons.set(id, btn);
+    views.append(btn);
+  }
+  syncViewButtons();
   const collection = el('select');
   collection.id = 'collection-filter';
   collection.setAttribute('aria-label', 'Подборка');
@@ -285,10 +329,11 @@ export function installWorkspace(ctx) {
           maxLength: 60,
         });
         if (!name) return;
-        collections[name] ||= [];
+        if (!Object.hasOwn(collections, name)) collections[name] = [];
         write('collections', collections);
         collectionOptions();
         collection.value = name;
+        collection.dispatchEvent(new Event('sync-select'));
         signature = '';
         render();
       }),
@@ -296,6 +341,7 @@ export function installWorkspace(ctx) {
       'plus',
     ),
   );
+  const hasActiveFilters = () => Object.values(filters).some((v) => String(v || '').trim() !== '');
   const filterToggle = button(
     'Фильтры',
     () => {
@@ -303,10 +349,11 @@ export function installWorkspace(ctx) {
     },
     'text-button',
   );
+  const syncFilterToggle = () => filterToggle.classList.toggle('active', hasActiveFilters());
   tools.append(filterToggle);
   $('.library-tools').after(tools);
   const filterRow = el('div', undefined, 'advanced-filters');
-  filterRow.hidden = true;
+  filterRow.hidden = !hasActiveFilters();
   for (const [id, label, placeholder] of [
     ['bpmMin', 'BPM от', '60'],
     ['bpmMax', 'BPM до', '180'],
@@ -326,6 +373,7 @@ export function installWorkspace(ctx) {
     input.value = filters[id] || '';
     input.oninput = () => {
       filters[id] = input.value;
+      syncFilterToggle();
       signature = '';
       savePreferences();
       render();
@@ -339,6 +387,7 @@ export function installWorkspace(ctx) {
       () => {
         for (const input of filterRow.querySelectorAll('input')) input.value = '';
         for (const key of Object.keys(filters)) delete filters[key];
+        syncFilterToggle();
         signature = '';
         savePreferences();
         render();
@@ -346,6 +395,7 @@ export function installWorkspace(ctx) {
       'text-button',
     ),
   );
+  syncFilterToggle();
   tools.after(filterRow);
   const bulk = el('div', undefined, 'bulk-actions');
   bulk.hidden = true;
@@ -381,7 +431,8 @@ export function installWorkspace(ctx) {
           { input: collection.value, confirm: 'Добавить', maxLength: 60 },
         );
         if (!name) return;
-        collections[name] = [...new Set([...(collections[name] || []), ...selected])];
+        const existingCol = Object.hasOwn(collections, name) ? collections[name] : [];
+        collections[name] = [...new Set([...existingCol, ...selected])];
         write('collections', collections);
         collectionOptions();
         toast('Треки добавлены в «' + name + '»');
@@ -482,16 +533,21 @@ export function installWorkspace(ctx) {
   $('#search').value = prefs.query || '';
   $('#sort').value = prefs.sort || 'new';
   $('#filter').value = prefs.source || '';
+  for (const chip of all('[data-filter]'))
+    chip.classList.toggle('active', chip.dataset.filter === $('#filter').value);
   function getList() {
     const q = $('#search').value.toLocaleLowerCase(),
       source = $('#filter').value;
     const list = live().filter((j) => {
       const m = ctx.music(j),
         key = (m.key || '') + ' ' + (m.scale || '');
+      const colItems = Object.hasOwn(collections, collection.value)
+        ? collections[collection.value]
+        : [];
       return (
         (!source || j.service === source) &&
         (!$('#favorites').checked || j.favorite) &&
-        (!collection.value || (collections[collection.value] || []).includes(j.id)) &&
+        (!collection.value || colItems.includes(j.id)) &&
         [j.title, j.artist, j.url, ...(j.tags || [])]
           .filter(Boolean)
           .join(' ')
@@ -535,6 +591,7 @@ export function installWorkspace(ctx) {
     inspectorSig = '';
     await ctx.refresh();
     if (!done.length) return;
+    for (const old of all('.undo-toast')) old.remove();
     const n = el('div', undefined, 'undo-toast');
     n.append(
       el('span', 'Удалено: ' + done.length),
@@ -606,7 +663,7 @@ export function installWorkspace(ctx) {
     );
     if (j.status !== 'done') {
       panel.append(el('p', j.error || ctx.statuses[j.status], 'inspector-warning'));
-      if (j.url && ['error', 'canceled'].includes(j.status))
+      if ((j.url || j.kind === 'trim') && ['error', 'canceled'].includes(j.status))
         panel.append(
           button(
             'Повторить загрузку',
@@ -648,15 +705,26 @@ export function installWorkspace(ctx) {
     );
     panel.append(primary);
     const actions = el('div', undefined, 'visible-track-actions');
+    const analyzeBtn = button(
+      j.analysisStatus === 'running' ? 'Анализ…' : 'Определить BPM / тональность',
+      guard(async () => {
+        analyzeBtn.disabled = true;
+        try {
+          await post('/api/analyze/' + j.id);
+          await ctx.refresh();
+        } catch (e) {
+          analyzeBtn.disabled = false;
+          throw e;
+        }
+      }),
+      '',
+      'refresh',
+    );
+    analyzeBtn.disabled = j.analysisStatus === 'running';
     actions.append(
       button('Обрезать трек', () => ctx.trim(j), '', 'scissors'),
       button('Изменить данные', () => ctx.action(j, 'Теги файла'), '', 'edit'),
-      button(
-        'Определить BPM / тональность',
-        () => ctx.action(j, j.analysis ? 'Повторить анализ' : 'BPM / Тональность'),
-        '',
-        'refresh',
-      ),
+      analyzeBtn,
       button('Редактировать теги', () => ctx.action(j, '# Теги'), '', 'library'),
       button('Включить следующим', () => enqueue(j), '', 'queue'),
     );
@@ -687,8 +755,19 @@ export function installWorkspace(ctx) {
       ),
     );
     panel.append(actions);
-    if (j.tags?.length)
-      panel.append(el('p', j.tags.map((t) => '#' + t).join(' '), 'inspector-tags'));
+    if (j.tags?.length) {
+      const tagsBox = el('div', undefined, 'inspector-tags');
+      for (const tag of j.tags) {
+        tagsBox.append(
+          button('#' + tag, () => {
+            $('#search').value = tag;
+            signature = '';
+            render();
+          }),
+        );
+      }
+      panel.append(tagsBox);
+    }
     for (const message of [
       j.error,
       j.analysisError,
@@ -715,7 +794,9 @@ export function installWorkspace(ctx) {
       );
     for (const j of pending) {
       const row = el('div', undefined, 'queue-item'),
+        art = el('div', undefined, 'queue-art'),
         copy = el('div', undefined, 'queue-copy');
+      art.append(ctx.cover(j));
       copy.append(
         el('strong', j.title || j.url),
         el(
@@ -726,6 +807,7 @@ export function installWorkspace(ctx) {
       if (j.status === 'error') {
         copy.append(el('p', j.error, 'queue-error'));
         row.append(
+          art,
           copy,
           iconButton(
             'refresh',
@@ -742,6 +824,7 @@ export function installWorkspace(ctx) {
         progress.value = j.progress;
         copy.append(progress);
         row.append(
+          art,
           copy,
           iconButton(
             'close',
@@ -834,7 +917,7 @@ export function installWorkspace(ctx) {
         );
       }
       syncSelection();
-      $('#library-total').textContent = currentList.length + ' треков';
+      $('#library-total').textContent = pluralTracks(currentList.length);
     }
     $('#count').textContent = allLive.filter((j) => j.status === 'done').length;
     const recent = allLive
@@ -854,6 +937,23 @@ export function installWorkspace(ctx) {
     }
     if (libraryVisible) renderInspector();
     renderQueue();
+    const playing = liveById.get(ctx.playing());
+    if (playing && !isSoundCloud()) {
+      const nextPlayingSig = JSON.stringify([
+        playing.id,
+        playing.title,
+        playing.artist,
+        playing.cover,
+        playing.modified,
+        playing.favorite,
+      ]);
+      if (nextPlayingSig !== playingInfoSig) {
+        playingInfoSig = nextPlayingSig;
+        ctx.playerInfo(playing);
+      }
+    } else if (!playing) {
+      playingInfoSig = '';
+    }
     syncPlayer();
     savePreferences();
     if (!restored) {
@@ -871,9 +971,13 @@ export function installWorkspace(ctx) {
   function enqueue(j) {
     if (j.status !== 'done') return;
     const current = ctx.playing();
+    if (j.id === current) {
+      toast('Этот трек уже играет');
+      return;
+    }
     if (!queue.length && current) queue = [current];
-    const at = queue.indexOf(current);
     queue = queue.filter((id) => id !== j.id);
+    const at = queue.indexOf(current);
     queue.splice(at < 0 ? queue.length : at + 1, 0, j.id);
     manualQueue = true;
     write('play-queue', queue);
@@ -882,12 +986,13 @@ export function installWorkspace(ctx) {
   }
   async function play(j, keepQueue = false) {
     clearOnline();
-    if (!keepQueue && !manualQueue) {
-      queue = currentList.filter((j) => j.status === 'done').map((j) => j.id);
+    if (!keepQueue) {
+      manualQueue = false;
+      queue = currentList.filter((item) => item.status === 'done').map((item) => item.id);
       if (!queue.includes(j.id))
         queue = live()
-          .filter((j) => j.status === 'done')
-          .map((j) => j.id);
+          .filter((item) => item.status === 'done')
+          .map((item) => item.id);
       if (shuffle) queue = [j.id, ...shuffled(queue.filter((id) => id !== j.id))];
       write('play-queue', queue);
     } else if (!queue.includes(j.id)) {
@@ -941,6 +1046,7 @@ export function installWorkspace(ctx) {
       }
       write('shuffle', shuffle);
       syncPlayer();
+      renderPlaybackQueue();
     }),
     repeatButton = iconButton('repeat', 'Повтор', () => {
       repeat = { off: 'all', all: 'one', one: 'off' }[repeat];
@@ -976,14 +1082,18 @@ export function installWorkspace(ctx) {
       const row = el('div', undefined, 'playback-row');
       row.draggable = true;
       row.ondragstart = () => (dragged = i);
-      row.ondragover = (e) => e.preventDefault();
+      row.ondragend = () => (dragged = undefined);
+      row.ondragover = (e) => {
+        if (dragged !== undefined) e.preventDefault();
+      };
       row.ondrop = (e) => {
+        if (dragged === undefined) return;
         e.preventDefault();
         e.stopPropagation();
-        if (dragged === undefined) return;
         const copy = queue.slice(),
-          [id] = copy.splice(dragged, 1);
-        copy.splice(i, 0, id);
+          [movedId] = copy.splice(dragged, 1);
+        dragged = undefined;
+        copy.splice(i, 0, movedId);
         queue = copy;
         manualQueue = true;
         write('play-queue', queue);
@@ -1062,17 +1172,20 @@ export function installWorkspace(ctx) {
     }
   });
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && !loopPanel.hidden) {
-      loopPanel.hidden = true;
-      loopToggle.setAttribute('aria-expanded', 'false');
-      loopToggle.focus();
+    if (e.key === 'Escape') {
+      if (!loopPanel.hidden) {
+        loopPanel.hidden = true;
+        loopToggle.setAttribute('aria-expanded', 'false');
+        loopToggle.focus();
+      }
+      if (!drawer.hidden) drawer.hidden = true;
     }
   });
   const seekTip = el('span', undefined, 'seek-tooltip');
   $('.timeline').append(seekTip);
   $('#seek').addEventListener('pointermove', (e) => {
     const r = $('#seek').getBoundingClientRect(),
-      duration = online ? onlineDuration : ctx.audio.duration;
+      duration = isSoundCloud() ? onlineDuration : ctx.audio.duration;
     seekTip.textContent = ctx.time(
       Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)) * (duration || 0),
     );
@@ -1080,7 +1193,8 @@ export function installWorkspace(ctx) {
   });
   $('#seek').addEventListener('pointerleave', () => (seekTip.textContent = ''));
   function syncPlayer() {
-    $('#player-favorite').disabled = online?.service === 'soundcloud';
+    $('#player-favorite').disabled = isSoundCloud() || !ctx.playing();
+    $('#player-trim').disabled = isSoundCloud() || !ctx.playing();
     shuffleButton.classList.toggle('active', shuffle);
     shuffleButton.setAttribute('aria-pressed', shuffle);
     repeatButton.classList.toggle('active', repeat !== 'off');
@@ -1093,7 +1207,7 @@ export function installWorkspace(ctx) {
     bButton.classList.toggle('active', ab.b !== null);
     aButton.title = ab.a === null ? 'Начало участка' : 'A: ' + ctx.time(ab.a);
     bButton.title = ab.b === null ? 'Конец участка' : 'B: ' + ctx.time(ab.b);
-    if (online?.service === 'soundcloud') {
+    if (isSoundCloud()) {
       $('#player-title').textContent = online.title;
       $('#player-artist').textContent = (online.artist || '') + ' · SoundCloud';
       const playBtn = $('#play-pause'),
@@ -1110,12 +1224,16 @@ export function installWorkspace(ctx) {
       $('#seek').value = onlinePosition;
       $('#elapsed').textContent = ctx.time(onlinePosition);
       $('#duration').textContent = ctx.time(onlineDuration);
-      $('#volume').value = read('online-volume', 0.65);
+      const scVol = read('online-volume', 0.65);
+      $('#volume').value = scVol;
+      $('#volume').style.setProperty('--range-fill', scVol * 100 + '%');
       const muteBtn = $('#mute'),
-        muteIcon = +$('#volume').value === 0 ? 'muted' : 'volume';
+        muted = +$('#volume').value === 0,
+        muteIcon = muted ? 'muted' : 'volume';
       if (muteBtn.dataset.iconState !== muteIcon) {
         muteBtn.dataset.iconState = muteIcon;
         muteBtn.replaceChildren(icon(muteIcon));
+        muteBtn.setAttribute('aria-label', muted ? 'Включить звук' : 'Выключить звук');
       }
       $('#seek').style.setProperty(
         '--range-fill',
@@ -1136,26 +1254,34 @@ export function installWorkspace(ctx) {
   }
   ctx.audio.addEventListener('pause', saveTrackPosition);
   ctx.audio.addEventListener('timeupdate', () => {
-    if (online?.service === 'soundcloud') {
+    if (isSoundCloud()) {
       syncPlayer();
       return;
     }
     if (ab.on && ab.b !== null && ctx.audio.currentTime >= ab.b) ctx.audio.currentTime = ab.a;
     if (Date.now() - markSaved > 10000 && ctx.playing()) saveTrackPosition();
   });
-  ctx.audio.onended = () => adjacent(1, true);
+  ctx.audio.onended = () => {
+    if (ab.on && ab.a !== null) {
+      ctx.audio.currentTime = ab.a;
+      ctx.audio.play().catch(report);
+      return;
+    }
+    adjacent(1, true);
+  };
   const toggle = () => {
-    if (online?.service === 'soundcloud') {
+    if (isSoundCloud()) {
       widget?.toggle();
       return;
     }
+    if (!ctx.playing()) return;
     ctx.audio.paused ? ctx.audio.play().catch(report) : ctx.audio.pause();
   };
   $('#play-pause').onclick = toggle;
   let volumeBeforeMute = ctx.audio.volume || 0.65;
   const setVolume = (value) => {
     value = Math.max(0, Math.min(1, value));
-    if (online?.service === 'soundcloud') {
+    if (isSoundCloud()) {
       widget?.setVolume(value * 100);
       write('online-volume', value);
       if (onlineVolume) {
@@ -1175,10 +1301,10 @@ export function installWorkspace(ctx) {
   };
   $('#volume').oninput = () => setVolume(+$('#volume').value);
   const wheelVolume = (e) => {
-    if (!e.deltaY || (online && !widget)) return;
+    if (!e.deltaY || (isSoundCloud() && !widget)) return;
     e.preventDefault();
     setVolume(
-      (online ? read('online-volume', 0.65) : ctx.audio.muted ? 0 : ctx.audio.volume) -
+      (isSoundCloud() ? read('online-volume', 0.65) : ctx.audio.muted ? 0 : ctx.audio.volume) -
         Math.sign(e.deltaY) * 0.05,
     );
   };
@@ -1189,7 +1315,8 @@ export function installWorkspace(ctx) {
   volumeControl.title = 'Громкость · колесо мыши';
   volumeControl.addEventListener('wheel', wheelVolume, { passive: false });
   $('#mute').onclick = () => {
-    if (online && widget) {
+    if (isSoundCloud()) {
+      if (!widget) return;
       widget.getVolume((v) => {
         if (v > 0) {
           write('online-before-mute', v / 100);
@@ -1209,23 +1336,38 @@ export function installWorkspace(ctx) {
   const seek = (delta) => {
     ab.on = false;
     syncPlayer();
-    if (online?.service === 'soundcloud' && !widget) return;
-    if (online && widget)
+    if (isSoundCloud()) {
+      if (!widget) return;
       widget.getPosition((ms) =>
         widget.seekTo(Math.max(0, Math.min(onlineDuration * 1000, ms + delta * 1000))),
       );
-    else if (Number.isFinite(ctx.audio.duration))
+    } else if (Number.isFinite(ctx.audio.duration))
       ctx.audio.currentTime = Math.max(
         0,
         Math.min(ctx.audio.duration, ctx.audio.currentTime + delta),
       );
   };
+  const syncSeekStepLabels = () => {
+    const step = read('seek-step', 5);
+    $('#back10').textContent = '−' + step;
+    $('#back10').setAttribute('aria-label', 'Назад на ' + step + ' секунд');
+    $('#forward10').textContent = '+' + step;
+    $('#forward10').setAttribute('aria-label', 'Вперёд на ' + step + ' секунд');
+  };
+  syncSeekStepLabels();
   $('#back10').onclick = () => seek(-read('seek-step', 5));
   $('#forward10').onclick = () => seek(read('seek-step', 5));
   $('#seek').oninput = () => {
     ab.on = false;
-    if (online && widget) widget.seekTo(+$('#seek').value * 1000);
-    else ctx.audio.currentTime = +$('#seek').value;
+    const target = +$('#seek').value;
+    if (isSoundCloud()) {
+      if (!widget) return;
+      onlinePosition = target;
+      widget.seekTo(target * 1000);
+    } else {
+      ctx.audio.currentTime = target;
+    }
+    syncPlayer();
   };
   let onlineVolume, apiPromise;
   function widgetAPI() {
@@ -1249,7 +1391,10 @@ export function installWorkspace(ctx) {
     online = item;
     onlineQueue = ctx.onlineItems().filter((j) => j.service === item.service);
     ab = { a: null, b: null, on: false };
-    if (item.service === 'soundcloud') $('#player-art').replaceChildren(ctx.cover(item));
+    if (item.service === 'soundcloud') {
+      $('#player-art').replaceChildren(ctx.cover(item));
+      syncPlayer();
+    }
     if (item.service !== 'soundcloud') return;
     const controls = el('div', undefined, 'online-volume'),
       label = el('label', 'Громкость SoundCloud'),
@@ -1284,6 +1429,7 @@ export function installWorkspace(ctx) {
         w.setVolume(+onlineVolume.value * 100);
         value.textContent = Math.round(+onlineVolume.value * 100) + '%';
         w.getDuration((ms) => {
+          if (token !== onlineToken) return;
           onlineDuration = ms / 1000;
           syncPlayer();
         });
@@ -1334,7 +1480,8 @@ export function installWorkspace(ctx) {
     const j = job(ctx.playing());
     if (j) ctx.playerInfo(j);
     else ctx.clearPlaying();
-    $('#player-favorite').disabled = false;
+    $('#player-favorite').disabled = !j;
+    $('#player-trim').disabled = !j;
     $('#volume').value = ctx.audio.volume;
     $('#seek').max = Number.isFinite(ctx.audio.duration) ? ctx.audio.duration : 100;
     $('#seek').value = ctx.audio.currentTime || 0;
@@ -1355,23 +1502,24 @@ export function installWorkspace(ctx) {
   resize.setAttribute('aria-label', 'Ширина правой панели');
   resize.setAttribute('aria-orientation', 'vertical');
   panel.before(resize);
-  function setWidth(width) {
-    const max = Math.min(
-        500,
-        innerWidth -
-          Number.parseFloat(
-            getComputedStyle(document.documentElement).getPropertyValue('--sidebar'),
-          ) -
-          320,
-      ),
-      v = Math.max(240, Math.min(max, width));
+  let savedPanelWidth = read('panel-width', 310);
+  function setWidth(width, persist = true) {
+    const sidebarWidth =
+      Number.parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--sidebar')) ||
+      216;
+    const max = Math.min(500, innerWidth - sidebarWidth - 320),
+      v = Math.max(240, Math.min(Math.max(240, max), width));
     document.documentElement.style.setProperty('--panel', v + 'px');
-    write('panel-width', v);
+    if (persist) {
+      savedPanelWidth = v;
+      write('panel-width', v);
+    }
     resize.setAttribute('aria-valuenow', v);
     resize.setAttribute('aria-valuemin', 240);
     resize.setAttribute('aria-valuemax', Math.max(240, max));
   }
-  setWidth(read('panel-width', 310));
+  setWidth(savedPanelWidth, false);
+  window.addEventListener('resize', () => setWidth(savedPanelWidth, false));
   let resizing = false;
   resize.onpointerdown = (e) => {
     resizing = true;
@@ -1379,27 +1527,45 @@ export function installWorkspace(ctx) {
     document.body.classList.add('panel-resizing');
   };
   resize.onpointermove = (e) => {
-    if (resizing) setWidth(innerWidth - e.clientX);
+    if (resizing) setWidth(innerWidth - e.clientX, false);
   };
-  resize.onpointerup = resize.onpointercancel = () => {
+  resize.onpointerup = resize.onpointercancel = (e) => {
+    if (!resizing) return;
     resizing = false;
     document.body.classList.remove('panel-resizing');
+    if (resize.hasPointerCapture(e.pointerId)) resize.releasePointerCapture(e.pointerId);
+    setWidth(panel.clientWidth, true);
   };
-  resize.ondblclick = () => setWidth(310);
+  resize.ondblclick = () => setWidth(310, true);
   resize.onkeydown = (e) => {
     if (['ArrowLeft', 'ArrowRight'].includes(e.key)) {
       e.preventDefault();
-      setWidth(panel.clientWidth + (e.key === 'ArrowLeft' ? 20 : -20));
+      setWidth(panel.clientWidth + (e.key === 'ArrowLeft' ? 20 : -20), true);
     }
+  };
+  const syncPanelInert = () => {
+    const narrow = innerWidth <= 820;
+    const wide = document.body.classList.contains('wide-workspace');
+    const collapsed = document.body.classList.contains('panel-collapsed');
+    const drawerOpen = document.body.classList.contains('inspector-drawer');
+    panel.inert = narrow ? !drawerOpen : wide || collapsed;
+    collapse.tabIndex = wide ? -1 : 0;
   };
   const collapse = iconButton('arrow', 'Свернуть правую панель', () => {
     document.body.classList.toggle('panel-collapsed');
     write('panel-collapsed', document.body.classList.contains('panel-collapsed'));
+    syncPanelInert();
   });
   collapse.classList.add('panel-collapse');
   collapse.prepend(el('span', 'Панель'));
   $('.titlebar').append(collapse);
   document.body.classList.toggle('panel-collapsed', read('panel-collapsed', false));
+  new MutationObserver(syncPanelInert).observe(document.body, {
+    attributes: true,
+    attributeFilter: ['class'],
+  });
+  window.addEventListener('resize', syncPanelInert);
+  syncPanelInert();
   const helpButton = button('Как пользоваться', showIntro, 'text-button', 'help');
   $('.sidebar-bottom').prepend(helpButton);
   function showIntro() {
@@ -1560,7 +1726,8 @@ export function installWorkspace(ctx) {
           );
           d.append(row);
         }
-        d.append(
+        const trashActions = el('div', undefined, 'dialog-actions');
+        trashActions.append(
           button(
             'Очистить корзину',
             guard(async () => {
@@ -1580,6 +1747,7 @@ export function installWorkspace(ctx) {
           ),
           button('Закрыть', () => d.close()),
         );
+        d.append(trashActions);
         d.addEventListener('close', () => d.remove(), { once: true });
         document.body.append(d);
         d.showModal();
@@ -1595,7 +1763,10 @@ export function installWorkspace(ctx) {
   stepSelect.setAttribute('aria-label', 'Шаг перемотки');
   for (const n of [5, 10, 15, 30]) stepSelect.append(new Option(n + ' секунд', n));
   stepSelect.value = read('seek-step', 5);
-  stepSelect.onchange = () => write('seek-step', +stepSelect.value);
+  stepSelect.onchange = () => {
+    write('seek-step', +stepSelect.value);
+    syncSeekStepLabels();
+  };
   stepLabel.append(stepSelect);
   stepLabel.className = 'setting-field';
   const playerSettingsActions = el('div', undefined, 'settings-actions');
@@ -1622,7 +1793,9 @@ export function installWorkspace(ctx) {
       row.append(el('kbd', key), el('span', label));
       d.append(row);
     }
-    d.append(button('Закрыть', () => d.close(), 'primary'));
+    const shortcutActions = el('div', undefined, 'dialog-actions');
+    shortcutActions.append(button('Закрыть', () => d.close(), 'primary'));
+    d.append(shortcutActions);
     d.addEventListener('close', () => d.remove(), { once: true });
     document.body.append(d);
     d.showModal();
@@ -1640,16 +1813,23 @@ export function installWorkspace(ctx) {
         return;
       const editing = e.target.matches('input,textarea,select') || e.target.isContentEditable;
       if ((e.ctrlKey || e.metaKey) && e.code === 'KeyF') {
-        e.preventDefault();
-        (ctx.pageName() === 'discover' ? $('#discover-query') : $('#search')).focus();
+        const currentPage = ctx.pageName();
+        if (currentPage === 'discover') {
+          e.preventDefault();
+          $('#discover-query').focus();
+        } else if (currentPage === 'library' || currentPage === 'favorites') {
+          e.preventDefault();
+          $('#search').focus();
+        }
         return;
       }
-      if (!ctx.playing() && !online && e.key !== '?') return;
+      if (!ctx.playing() && !isSoundCloud() && e.key !== '?') return;
       if (editing || e.ctrlKey || e.metaKey || e.altKey) return;
       let handled = true;
       switch (e.code) {
         case 'Space':
-          if (e.target.closest('button,summary,a')) return;
+          if (e.target.closest('button,summary,a,[role=button]')) return;
+          if (online && !isSoundCloud()) return;
           toggle();
           break;
         case 'ArrowLeft':
@@ -1659,10 +1839,10 @@ export function installWorkspace(ctx) {
           seek(e.shiftKey ? 15 : read('seek-step', 5));
           break;
         case 'ArrowUp':
-          setVolume((online ? read('online-volume', 0.65) : ctx.audio.volume) + 0.05);
+          setVolume((isSoundCloud() ? read('online-volume', 0.65) : ctx.audio.volume) + 0.05);
           break;
         case 'ArrowDown':
-          setVolume((online ? read('online-volume', 0.65) : ctx.audio.volume) - 0.05);
+          setVolume((isSoundCloud() ? read('online-volume', 0.65) : ctx.audio.volume) - 0.05);
           break;
         case 'KeyM':
           $('#mute').click();
@@ -1751,6 +1931,8 @@ export function installWorkspace(ctx) {
         );
         notice.querySelector('.primary').disabled = s.status === 'downloading';
         notice.hidden = false;
+      } else if (!['available', 'downloading', 'ready'].includes(s.status)) {
+        notice.hidden = true;
       }
     } catch {
       $('#update-status').textContent = 'Не удалось получить состояние обновления.';
@@ -1815,7 +1997,7 @@ export function installWorkspace(ctx) {
   window.addEventListener('yoump3-preferences-error', () =>
     toast('Не удалось сохранить настройки. Проверьте свободное место; запись будет повторена.'),
   );
-  window.addEventListener('pagehide', () => {
+  window.addEventListener('yoump3-before-pagehide', () => {
     saveTrackPosition();
     savePreferences();
   });
@@ -1832,5 +2014,6 @@ export function installWorkspace(ctx) {
     showIntro,
     importFiles,
     savePreferences,
+    saveTrackPosition,
   };
 }
