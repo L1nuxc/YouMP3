@@ -8,6 +8,8 @@ import { MusicPlayer } from './ym-player-engine.js';
 import { serializePlayback, parsePlayback } from './playback-session.js';
 import { createYaMusicPlayerUI } from './ym-player-ui.js';
 import { mountFloatingSidebar } from './ym-sidebar.js';
+import { mountJellySlider } from './ym-jelly-slider.js';
+import { mountPillGroups, selectPillButton, syncTabPill } from './ym-tab-pill.js';
 import { createMusicPlatformController, jobToMusicTrack } from './music-views.js';
 const $ = (s) => document.querySelector(s);
 mountWindowControls($('.titlebar'));
@@ -1480,10 +1482,25 @@ let activePage = 'discover',
 const miniRanges = new Map(),
   studioWaves = new Map();
 function toast(message) {
-  $('#toast').textContent = message;
-  $('#toast').hidden = false;
+  const el = $('#toast');
+  if (!el) return;
+  el.textContent = message;
+  el.hidden = false;
+  if (el.hasAttribute('popover')) {
+    try {
+      if (el.matches(':popover-open')) el.hidePopover();
+      el.showPopover();
+    } catch {}
+  }
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => ($('#toast').hidden = true), 4200);
+  toastTimer = setTimeout(() => {
+    if (el.hasAttribute('popover') && el.matches(':popover-open')) {
+      try {
+        el.hidePopover();
+      } catch {}
+    }
+    el.hidden = true;
+  }, 4200);
 }
 function report(error) {
   toast(error.message || String(error));
@@ -2773,6 +2790,9 @@ scheduleRefresh();
       void musicPlatform.refreshMusicLibrary();
     }
     if (name === 'settings') void refreshCacheStats();
+    requestAnimationFrame(() => {
+      document.querySelectorAll('.tab-pill-group').forEach((g) => syncTabPill(g));
+    });
   };
 
   // Re-bind sidebar nav clicks to the wrapped page() function
@@ -2782,10 +2802,14 @@ scheduleRefresh();
 
   function setStudioView(view) {
     document.body.dataset.studioView = view;
-    for (const btn of document.querySelectorAll('button[data-studio-view]')) {
-      const active = btn.dataset.studioView === view;
-      btn.classList.toggle('active', active);
-      btn.setAttribute('aria-pressed', String(active));
+    const group = document.querySelector('.studio-library-switch');
+    if (group) selectPillButton(group, 'data-studio-view', view);
+    else {
+      for (const btn of document.querySelectorAll('button[data-studio-view]')) {
+        const active = btn.dataset.studioView === view;
+        btn.classList.toggle('active', active);
+        btn.setAttribute('aria-pressed', String(active));
+      }
     }
     if (view === 'catalog') {
       musicPlatform.setLibraryTab(activePage === 'favorites' ? 'favorites' : 'tracks');
@@ -2889,6 +2913,24 @@ scheduleRefresh();
         musicPlatform.createPlaylistWithTrack(title, track),
       onOpenArtist: (artistId) => musicPlatform.openArtist(artistId),
       onOpenAlbum: (albumId) => musicPlatform.openAlbum(albumId),
+      onOpenTrackAlbum: async (track) => {
+        if (track?.album_id > 0) {
+          void musicPlatform.openAlbum(track.album_id);
+          return;
+        }
+        if (track?.id && /^dz:\d+$/.test(track.id)) {
+          try {
+            const full = await api('/api/catalog/track/' + encodeURIComponent(track.id));
+            if (full?.album_id > 0) {
+              track.album_id = full.album_id;
+              track.album = full.album || track.album;
+              void musicPlatform.openAlbum(full.album_id);
+              return;
+            }
+          } catch {}
+        }
+        toast('Альбом недоступен для этого трека');
+      },
       onDownloadTrack: (track) => downloadCatalogTrack(track),
       onAnalyzeTrack: async (track) => {
         const jobId = track?.job_id || (track?.source === 'local' ? track.id : null);
@@ -3055,30 +3097,16 @@ scheduleRefresh();
   $('#set-mode-studio')?.addEventListener('click', () => musicPlatform.setMode('studio'));
 
   const cfInput = $('#crossfade-setting');
-  const cfLabel = $('#crossfade-label');
-  const updateCfLabel = (val) => {
-    const label = val > 0 ? val.toLocaleString('ru-RU') + ' с' : 'Выкл.';
-    if (cfLabel) cfLabel.textContent = label;
-    cfInput.style.setProperty('--fade-fill', (val / Number(cfInput.max)) * 100 + '%');
-    cfInput.setAttribute('aria-valuetext', val ? label : 'Выключен');
-  };
   if (cfInput) {
     cfInput.value = String(savedCrossfade);
-    updateCfLabel(savedCrossfade);
-    for (const btn of document.querySelectorAll('[data-fade-step]')) {
-      btn.onclick = () => {
-        if (btn.dataset.fadeStep === 'up') cfInput.stepUp();
-        else cfInput.stepDown();
-        cfInput.dispatchEvent(new Event('input'));
-      };
-    }
+    mountJellySlider(cfInput);
     cfInput.addEventListener('input', () => {
       const val = Number(cfInput.value) || 0;
       musicEngine.setCrossfade(val);
       localStorage.setItem('music-crossfade', String(val));
-      updateCfLabel(val);
     });
   }
+  mountPillGroups();
 
   async function refreshCacheStats() {
     const info = $('#audio-cache-info');

@@ -153,10 +153,13 @@
           <div id="recent" class="recent-list"></div>
         </section>
         <section id="library-page" hidden>
-          <div class="studio-library-switch studio-only" aria-label="Раздел библиотеки">
+          <div
+            class="studio-library-switch studio-only tab-pill-group"
+            aria-label="Раздел библиотеки"
+          >
             <button
               type="button"
-              class="pill-chip active"
+              class="pill-chip active selected"
               data-studio-view="files"
               aria-pressed="true"
             >
@@ -171,14 +174,36 @@
               <h1>Библиотека</h1>
             </div>
             <div class="music-library-toolbar">
-              <div class="music-library-tabs" role="tablist" aria-label="Разделы библиотеки">
-                <button type="button" class="pill-chip active" data-lib-tab="tracks">
+              <div
+                class="music-library-tabs tab-pill-group"
+                role="tablist"
+                aria-label="Разделы библиотеки"
+              >
+                <button
+                  type="button"
+                  class="pill-chip active selected"
+                  data-lib-tab="tracks"
+                  aria-pressed="true"
+                >
                   Сохранённые
                 </button>
-                <button type="button" class="pill-chip" data-lib-tab="playlists">Плейлисты</button>
-                <button type="button" class="pill-chip" data-lib-tab="albums">Альбомы</button>
-                <button type="button" class="pill-chip" data-lib-tab="artists">Артисты</button>
-                <button type="button" class="pill-chip" data-lib-tab="history">История</button>
+                <button
+                  type="button"
+                  class="pill-chip"
+                  data-lib-tab="playlists"
+                  aria-pressed="false"
+                >
+                  Плейлисты
+                </button>
+                <button type="button" class="pill-chip" data-lib-tab="albums" aria-pressed="false">
+                  Альбомы
+                </button>
+                <button type="button" class="pill-chip" data-lib-tab="artists" aria-pressed="false">
+                  Артисты
+                </button>
+                <button type="button" class="pill-chip" data-lib-tab="history" aria-pressed="false">
+                  История
+                </button>
               </div>
               <div class="music-library-filters">
                 <div class="music-inline-search">
@@ -298,29 +323,56 @@
               <div class="settings-section-icon" data-icon="hard-drive"></div>
               <h2>Воспроизведение</h2>
               <div class="fade-control">
-                <label for="crossfade-setting">Плавный переход</label>
-                <output id="crossfade-label" for="crossfade-setting">Выкл.</output>
-                <p id="fade-hint">
-                  Выберите, сколько секунд будет длиться переход между треками. На нуле треки играют
-                  по очереди.
-                </p>
-                <div class="fade-slider">
-                  <button type="button" aria-label="Уменьшить переход" data-fade-step="down">
-                    −
-                  </button>
-                  <input
-                    type="range"
-                    id="crossfade-setting"
-                    min="0"
-                    max="8"
-                    step="0.5"
-                    value="0"
-                    aria-describedby="fade-hint"
-                  />
-                  <button type="button" aria-label="Увеличить переход" data-fade-step="up">
-                    +
-                  </button>
+                <div class="fade-control-info">
+                  <label id="crossfade-title" for="crossfade-setting">Плавный переход</label>
+                  <p id="fade-hint">
+                    Выберите, сколько секунд будет длиться переход между треками. На нуле треки
+                    играют по очереди.
+                  </p>
                 </div>
+                <span class="crossfade-value">
+                  <span class="jelly-slider" style="--jelly-position: 0">
+                    <span class="jelly-rail" aria-hidden="true"></span>
+                    <svg class="jelly-filter" width="0" height="0" aria-hidden="true">
+                      <defs>
+                        <filter
+                          id="crossfade-goo"
+                          x="-50%"
+                          y="-100%"
+                          width="200%"
+                          height="300%"
+                          color-interpolation-filters="sRGB"
+                        >
+                          <feGaussianBlur stdDeviation="5" result="blur" />
+                          <feColorMatrix
+                            in="blur"
+                            type="matrix"
+                            values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 22 -10"
+                            result="goo"
+                          />
+                          <feComposite in="SourceGraphic" in2="goo" operator="atop" />
+                        </filter>
+                      </defs>
+                    </svg>
+                    <span class="jelly-shapes" aria-hidden="true">
+                      <span class="jelly-thumb"></span>
+                      <span class="jelly-drop"></span>
+                    </span>
+                    <span class="jelly-label" aria-hidden="true">Выкл.</span>
+                    <input
+                      type="range"
+                      id="crossfade-setting"
+                      min="0"
+                      max="8"
+                      step="0.5"
+                      value="0"
+                      aria-labelledby="crossfade-title"
+                      aria-describedby="fade-hint"
+                      aria-valuetext="Выключен"
+                    />
+                  </span>
+                  <output id="crossfade-label" for="crossfade-setting">Выкл.</output>
+                </span>
               </div>
               <p id="audio-cache-info" class="hint">Кеш аудио: подсчёт…</p>
               <button type="button" id="clear-audio-cache">Очистить кеш аудио</button>
@@ -375,23 +427,68 @@
                   <span data-icon="close"></span>
                 </button>
               </div>
-              <div class="source-switcher studio-only" role="tablist" aria-label="Источник поиска">
-                <button type="button" class="active" data-search-source="catalog">Каталог</button>
-                <button type="button" data-search-source="youtube">
+              <div
+                class="source-switcher studio-only tab-pill-group"
+                role="tablist"
+                aria-label="Источник поиска"
+              >
+                <button
+                  type="button"
+                  class="active selected"
+                  data-search-source="catalog"
+                  aria-pressed="true"
+                >
+                  Каталог
+                </button>
+                <button type="button" data-search-source="youtube" aria-pressed="false">
                   <span class="source-symbol youtube">▶</span>YouTube
                 </button>
-                <button type="button" data-search-source="soundcloud">
+                <button type="button" data-search-source="soundcloud" aria-pressed="false">
                   <span class="source-symbol soundcloud">☁</span>SoundCloud
                 </button>
               </div>
             </div>
 
             <div id="catalog-mode-box">
-              <div class="catalog-filter-chips" style="margin-bottom: 14px">
-                <button type="button" class="pill-chip active" data-catalog-type="all">Всё</button>
-                <button type="button" class="pill-chip" data-catalog-type="tracks">Треки</button>
-                <button type="button" class="pill-chip" data-catalog-type="artists">Артисты</button>
-                <button type="button" class="pill-chip" data-catalog-type="albums">Альбомы</button>
+              <div class="filter-row" style="margin-bottom: 14px">
+                <div
+                  class="catalog-filter-chips tab-pill-group"
+                  role="tablist"
+                  aria-label="Категории поиска"
+                >
+                  <button
+                    type="button"
+                    class="pill-chip active selected"
+                    data-catalog-type="all"
+                    aria-pressed="true"
+                  >
+                    Всё
+                  </button>
+                  <button
+                    type="button"
+                    class="pill-chip"
+                    data-catalog-type="tracks"
+                    aria-pressed="false"
+                  >
+                    Треки
+                  </button>
+                  <button
+                    type="button"
+                    class="pill-chip"
+                    data-catalog-type="artists"
+                    aria-pressed="false"
+                  >
+                    Артисты
+                  </button>
+                  <button
+                    type="button"
+                    class="pill-chip"
+                    data-catalog-type="albums"
+                    aria-pressed="false"
+                  >
+                    Альбомы
+                  </button>
+                </div>
               </div>
               <div id="catalog-results-body" class="catalog-search-shell"></div>
             </div>
@@ -670,7 +767,7 @@
       class="full-player-dialog"
       aria-label="Полноэкранный плеер"
     ></dialog>
-    <div id="toast" role="status" hidden></div>
+    <div id="toast" role="status" popover="manual" hidden></div>
     <script src="/app.js" type="module"></script>
   </body>
 </html>

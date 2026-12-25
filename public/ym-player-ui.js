@@ -422,7 +422,7 @@ export function createYaMusicPlayerUI({
         <div class="player-track-name">
           ${
             t
-              ? `<button type="button" class="player-name-link" data-action="expand"><span class="moving-title-text">${escapeHtml(t.title)}</span></button>
+              ? `<button type="button" class="player-name-link" data-action="open-current-album" title="${escapeHtml(t.album ? `Открыть альбом «${t.album}»` : 'Открыть альбом')}"><span class="moving-title-text">${escapeHtml(t.title)}</span></button>
                <span class="mobile-track-artist">${escapeHtml(artistsText)}</span>
                ${artistLinksMarkup(t, 'player-artist-link')}`
               : '<strong>С чего начнём?</strong><span>Выберите трек в библиотеке или поиске</span>'
@@ -1347,9 +1347,34 @@ export function createYaMusicPlayerUI({
       } else if (action === 'previous') {
         engine.previous();
       } else if (action === 'shuffle') {
-        engine.toggleShuffle();
+        if (engine.context) {
+          toast('Моя волна сама выбирает порядок треков');
+        } else {
+          engine.toggleShuffle();
+          toast(engine.shuffle ? 'Перемешивание включено' : 'Перемешивание выключено');
+        }
       } else if (action === 'repeat') {
         engine.toggleRepeat();
+        toast(
+          engine.repeat === 'one'
+            ? 'Повтор трека включён'
+            : engine.repeat === 'all'
+              ? 'Повтор очереди включён'
+              : 'Повтор выключен',
+        );
+      } else if (action === 'open-current-album') {
+        event.stopPropagation();
+        const t = engine.current;
+        if (!t) return;
+        if (t.album_id > 0 && callbacks.onOpenAlbum) {
+          if (dialogEl.open) dialogEl.close();
+          callbacks.onOpenAlbum(t.album_id);
+        } else if (callbacks.onOpenTrackAlbum) {
+          if (dialogEl.open) dialogEl.close();
+          await callbacks.onOpenTrackAlbum(t);
+        } else {
+          toast('Альбом недоступен для этого трека');
+        }
       } else if (action === 'mute') {
         if (engine.volume > 0) {
           lastVolume = engine.volume;

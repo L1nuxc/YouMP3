@@ -1,6 +1,7 @@
 import { artistKey } from './artist-search.js';
 import { createIcon as icon } from './icons.js';
 import { renderLibrary } from './library-view.js';
+import { closeActiveSpringSelect, mountNativeSpringSelect } from './ym-spring-controls.js';
 const $ = (s) => document.querySelector(s),
   all = (s) => [...document.querySelectorAll(s)];
 const el = (tag, text, cls) => {
@@ -79,6 +80,7 @@ export function ask(title, message, options = {}) {
 }
 let popup = null;
 function closePopup(focus = false) {
+  closeActiveSpringSelect();
   if (!popup) return;
   const current = popup;
   popup = null;
@@ -86,23 +88,6 @@ function closePopup(focus = false) {
   current.owner?.setAttribute('aria-expanded', 'false');
   if (focus) current.owner?.focus();
   setTimeout(() => current.node.remove(), 130);
-}
-function positionPopup(node, anchor) {
-  const r = anchor.getBoundingClientRect(),
-    height = Math.min(node.scrollHeight, 280, innerHeight - 30),
-    width = Math.max(r.width, 190);
-  node.style.width = Math.min(width, innerWidth - 20) + 'px';
-  node.style.maxHeight = height + 'px';
-  let left = Math.max(10, Math.min(innerWidth - width - 10, r.left));
-  let top = r.bottom + height + 10 < innerHeight ? r.bottom + 7 : Math.max(10, r.top - height - 7);
-  const hostDialog = node.parentElement?.tagName === 'DIALOG' ? node.parentElement : null;
-  if (hostDialog && getComputedStyle(hostDialog).transform !== 'none') {
-    const dr = hostDialog.getBoundingClientRect();
-    left -= dr.left + hostDialog.clientLeft;
-    top -= dr.top + hostDialog.clientTop;
-  }
-  node.style.left = left + 'px';
-  node.style.top = top + 'px';
 }
 function cleanLabelText(select) {
   const label = select.closest('label');
@@ -115,88 +100,7 @@ function cleanLabelText(select) {
 }
 export function enhanceSelects() {
   for (const select of all('select:not([data-enhanced])').filter((s) => !s.hidden)) {
-    select.dataset.enhanced = 'true';
-    const wrap = el('span', undefined, 'custom-select'),
-      trigger = button('', () => open(), 'select-trigger');
-    select.before(wrap);
-    wrap.append(select, trigger);
-    select.hidden = true;
-    select.tabIndex = -1;
-    trigger.setAttribute('role', 'combobox');
-    trigger.setAttribute('aria-haspopup', 'listbox');
-    trigger.setAttribute('aria-expanded', 'false');
-    const sync = () => {
-      trigger.replaceChildren(
-        el('span', select.selectedOptions[0]?.textContent || 'Выбрать'),
-        icon('chevron'),
-      );
-      trigger.disabled = select.disabled;
-      trigger.setAttribute(
-        'aria-label',
-        select.getAttribute('aria-label') || cleanLabelText(select) || select.id,
-      );
-    };
-    sync();
-    select.addEventListener('change', sync);
-    select.addEventListener('sync-select', sync);
-    const observer = new MutationObserver(sync);
-    observer.observe(select, { attributes: true, childList: true, subtree: true });
-    function open() {
-      if (popup?.owner === trigger) return closePopup(true);
-      closePopup();
-      const list = el('div', undefined, 'select-popup');
-      list.id = 'select-' + select.id + '-' + Math.random().toString(36).slice(2);
-      list.setAttribute('role', 'listbox');
-      trigger.setAttribute('aria-controls', list.id);
-      trigger.setAttribute('aria-expanded', 'true');
-      for (const option of select.options) {
-        const b = button(
-          option.textContent,
-          () => {
-            select.value = option.value;
-            select.dispatchEvent(new Event('change', { bubbles: true }));
-            closePopup(true);
-          },
-          'select-option',
-        );
-        b.setAttribute('role', 'option');
-        b.setAttribute('aria-selected', String(option.selected));
-        b.disabled = option.disabled;
-        b.dataset.value = option.value;
-        if (option.selected) b.append(icon('check'));
-        list.append(b);
-      }
-      (select.closest('dialog') || document.body).append(list);
-      positionPopup(list, trigger);
-      popup = { node: list, owner: trigger };
-      const selected =
-        list.querySelector('[aria-selected=true]') || list.querySelector('button:not(:disabled)');
-      selected?.focus();
-      selected?.scrollIntoView({ block: 'nearest' });
-      list.onkeydown = (e) => {
-        const options = [...list.querySelectorAll('button:not(:disabled)')],
-          i = options.indexOf(document.activeElement);
-        if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) {
-          e.preventDefault();
-          options[
-            e.key === 'Home'
-              ? 0
-              : e.key === 'End'
-                ? options.length - 1
-                : (i + (e.key === 'ArrowDown' ? 1 : -1) + options.length) % options.length
-          ]?.focus();
-        } else if (e.key === 'Escape') {
-          e.preventDefault();
-          closePopup(true);
-        } else if (e.key === 'Tab') closePopup();
-      };
-    }
-    trigger.onkeydown = (e) => {
-      if (['ArrowDown', 'ArrowUp'].includes(e.key)) {
-        e.preventDefault();
-        open();
-      }
-    };
+    mountNativeSpringSelect(select, cleanLabelText);
   }
 }
 document.addEventListener('pointerdown', (e) => {

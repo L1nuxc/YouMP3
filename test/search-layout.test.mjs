@@ -1,7 +1,13 @@
 import test from 'node:test';
 import { searchCatalog } from '../src/catalog.mjs';
 import assert from 'node:assert/strict';
-import { alternateLayout, libraryMatcher } from '../public/artist-search.js';
+import {
+  alternateLayout,
+  editDistance,
+  libraryMatcher,
+  resolveAlias,
+  searchTerms,
+} from '../public/artist-search.js';
 
 test('layout correction preserves original input and recognizes either keyboard direction', () => {
   assert.equal(alternateLayout('rbyj'), 'кино');
@@ -12,10 +18,59 @@ test('layout correction preserves original input and recognizes either keyboard 
   assert.ok(libraryMatcher('rbyj')('Группа Кино'));
   assert.ok(libraryMatcher('ьфвлшв')('madk1d'));
   assert.ok(libraryMatcher('мэдкид')('Песня', 'Madk1d'));
+  assert.ok(libraryMatcher('биг бейби тейп')('Gimme The Loot', 'Big Baby Tape'));
+  assert.ok(libraryMatcher('елка')('Ёлка'));
   assert.ok(libraryMatcher('lo-fi')('Lo Fi'));
   assert.ok(!libraryMatcher('!!!')('Песня'));
   assert.ok(libraryMatcher('!!!')('Песня!!!'));
   assert.ok(!libraryMatcher('rbyj')('Кипелов'));
+  assert.equal(resolveAlias('биг бейби тейп'), 'Big Baby Tape');
+  assert.equal(resolveAlias('фараон'), 'PHARAOH');
+  assert.equal(resolveAlias('киш'), 'Король и Шут');
+  assert.ok(searchTerms('биг бейби тейп').includes('Big Baby Tape'));
+  assert.equal(editDistance('скриптонит', 'скриптонкт', 2), 1);
+});
+
+test('smart Russian search ranks official tracks above karaoke/noise and resolves Russian aliases', async (t) => {
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    const u = new URL(url);
+    const q = u.searchParams.get('q') || '';
+    if (u.pathname === '/search/artist') {
+      if (/pharaoh/i.test(q)) {
+        return Response.json({
+          data: [
+            { id: 66981722, name: 'Pharaoh', nb_fan: 27 },
+            { id: 10216612, name: 'Pharaoh', nb_fan: 90256 },
+          ],
+        });
+      }
+      return Response.json({ data: [] });
+    }
+    if (u.pathname === '/search/track') {
+      return Response.json({
+        data: [
+          {
+            id: 10,
+            title: 'Дико, например (Karaoke Version)',
+            artist: { id: 999, name: 'Karaoke Band' },
+            rank: 50000,
+          },
+          {
+            id: 11,
+            title: 'Дико, например',
+            artist: { id: 10216612, name: 'Pharaoh' },
+            rank: 450000,
+          },
+        ],
+      });
+    }
+    return Response.json({ data: [] });
+  });
+
+  const res = await searchCatalog('фараон');
+  assert.equal(res.topResult?.kind, 'artist');
+  assert.equal(res.topResult?.item?.id, 10216612);
+  assert.equal(res.tracks[0]?.id, 'dz:11');
 });
 
 test('catalogue switches layouts only with a corroborated result and no direct match', async (t) => {

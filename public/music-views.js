@@ -1,5 +1,6 @@
 import { artworkSize, getTrackArtists } from './ym-player-engine.js';
 import { libraryMatcher } from './artist-search.js';
+import { selectPillButton, syncTabPill } from './ym-tab-pill.js';
 // Redesigned Catalog Search, Artist/Album/Playlist Detail Views, Listener Library, Mode Picker & Source Switcher.
 import { iconMarkup } from './icons.js';
 
@@ -322,6 +323,7 @@ export function createMusicPlatformController({
       if (liked) {
         await api('/api/music/favorites/' + encodeURIComponent(track.id), { method: 'DELETE' });
         if (state.mode !== mode) return;
+        libraryRequest++;
         state.library.favorites = state.library.favorites.filter((t) => t.id !== track.id);
         onToast?.('Убрано из любимого');
       } else {
@@ -331,6 +333,7 @@ export function createMusicPlatformController({
           body: JSON.stringify({ track }),
         });
         if (state.mode !== mode) return;
+        libraryRequest++;
         state.library.favorites = [
           track,
           ...state.library.favorites.filter((t) => t.id !== track.id),
@@ -683,7 +686,7 @@ export function createMusicPlatformController({
       const catPlBtn = event.target.closest('[data-open-catalog-playlist]');
       if (catPlBtn) {
         event.stopPropagation();
-        void openCatalogPlaylist(Number(catPlBtn.dataset.openCatalogPlaylist));
+        void openCatalogPlaylist(catPlBtn.dataset.openCatalogPlaylist);
         return;
       }
     };
@@ -867,7 +870,7 @@ export function createMusicPlatformController({
     const sub = [pl.nb_tracks ? pluralTracks(pl.nb_tracks) : '', pl.creator || '']
       .filter(Boolean)
       .join(' · ');
-    return `<button type="button" class="catalog-card" data-open-catalog-playlist="${pl.id}">
+    return `<button type="button" class="catalog-card" data-open-catalog-playlist="${esc(pl.id)}">
       <span class="catalog-card-art">${pl.cover_url ? `<img src="${esc(artworkSize(pl.cover_url, 250))}" alt="" loading="lazy" referrerpolicy="no-referrer" />` : iconMarkup('list-music')}</span>
       <strong>${esc(pl.title)}</strong>
       <span>${esc(sub || 'Подборка')}</span>
@@ -918,7 +921,7 @@ export function createMusicPlatformController({
     }
     const req = ++homeFeedRequest;
     try {
-      const data = await api(`/api/catalog/home?genre=${gid}`);
+      const data = await api(`/api/catalog/home?genre=${gid}${force ? '&refresh=1' : ''}`);
       if (req !== homeFeedRequest && gid === state.homeGenre) return data;
       state.homeFeeds.set(gid, data);
       registerTracks(data.tracks || []);
@@ -969,7 +972,7 @@ export function createMusicPlatformController({
   async function renderHomePage({ forceRefresh = false } = {}) {
     if (!homeRoot) return;
     if (forceRefresh) {
-      state.homeFeeds.delete(state.homeGenre);
+      state.homeFeeds.clear();
       state.homeMixKey = '';
     }
 
@@ -983,13 +986,13 @@ export function createMusicPlatformController({
 
     const genres = feed?.genres || [
       { id: 0, name: 'Всё' },
-      { id: 132, name: 'Поп' },
       { id: 116, name: 'Хип-хоп' },
+      { id: 132, name: 'Поп' },
       { id: 152, name: 'Рок' },
+      { id: 85, name: 'Альтернатива' },
       { id: 106, name: 'Электроника' },
       { id: 113, name: 'Танцевальная' },
       { id: 165, name: 'R&B' },
-      { id: 85, name: 'Альтернатива' },
       { id: 129, name: 'Джаз' },
       { id: 98, name: 'Классика' },
     ];
@@ -999,7 +1002,7 @@ export function createMusicPlatformController({
     const artists = feed?.artists || [];
     const favs = getAllFavoriteTracks();
 
-    // Quick Access tiles (always starts with Любимое, then user playlists, filled with top curated playlists)
+    // Quick Access tiles (always starts with Любимое, then user playlists, filled with Russian curated playlists)
     const quickTiles = [];
     quickTiles.push({
       kind: 'favorites',
@@ -1045,58 +1048,38 @@ export function createMusicPlatformController({
     const visibleTracks = state.homeShowAllTracks ? tracks : tracks.slice(0, 8);
     const mix = state.homeGenre === 0 ? state.homeMix : null;
 
-    homeRoot.innerHTML = `<div class="home-shell">
-      <div class="home-header">
-        <div>
-          <h1>${timeGreeting()}</h1>
-          <p class="home-subtitle">Чарты, готовые плейлисты и быстрый доступ к вашей музыке</p>
-        </div>
-        <div class="home-header-actions">
-          <button type="button" class="home-search-trigger" id="home-go-search">
-            ${iconMarkup('search')}<span>Поиск треков, артистов…</span><kbd>Ctrl+K</kbd>
-          </button>
-          <button type="button" class="music-row-btn" id="home-refresh-btn" aria-label="Обновить главную" title="Обновить главную">${iconMarkup('refresh')}</button>
-        </div>
-      </div>
+    const genreSig = genres.map((g) => g.id).join(',');
+    const existingShell = homeRoot.querySelector('.home-shell');
+    const existingGenres = homeRoot.querySelector('.home-genres-bar');
+    const needsShellRebuild =
+      !existingShell || !existingGenres || existingGenres.dataset.genreSig !== genreSig;
 
-      <section class="home-quick-grid" aria-label="Быстрый доступ">
-        ${quickTiles
-          .map((tile) => {
-            if (tile.kind === 'favorites') {
-              return `<div class="home-quick-card is-favorites" data-quick-open="favorites" role="button" tabindex="0">
-                <span class="home-quick-art">${iconMarkup('heart')}</span>
-                <span class="home-quick-info"><strong>${esc(tile.title)}</strong><small>${esc(tile.sub)}</small></span>
-                ${tile.count ? `<button type="button" class="home-quick-play" data-quick-play="favorites" aria-label="Слушать любимое">${iconMarkup('play')}</button>` : ''}
-              </div>`;
-            }
-            if (tile.kind === 'user-playlist') {
-              return `<div class="home-quick-card" data-open-playlist="${esc(tile.id)}" role="button" tabindex="0">
-                <span class="home-quick-art">${tile.cover ? `<img src="${esc(artworkSize(tile.cover, 56))}" alt="" referrerpolicy="no-referrer" />` : iconMarkup('list-music')}</span>
-                <span class="home-quick-info"><strong>${esc(tile.title)}</strong><small>${esc(tile.sub)}</small></span>
-                ${tile.tracks.length ? `<button type="button" class="home-quick-play" data-quick-play-pl="${esc(tile.id)}" aria-label="Слушать ${esc(tile.title)}">${iconMarkup('play')}</button>` : ''}
-              </div>`;
-            }
-            return `<div class="home-quick-card" data-open-catalog-playlist="${tile.id}" role="button" tabindex="0">
-              <span class="home-quick-art">${tile.cover ? `<img src="${esc(artworkSize(tile.cover, 56))}" alt="" referrerpolicy="no-referrer" />` : iconMarkup('list-music')}</span>
-              <span class="home-quick-info"><strong>${esc(tile.title)}</strong><small>${esc(tile.sub)}</small></span>
-            </div>`;
-          })
-          .join('')}
-      </section>
+    const quickHtml = quickTiles
+      .map((tile) => {
+        if (tile.kind === 'favorites') {
+          return `<div class="home-quick-card is-favorites" data-quick-open="favorites" role="button" tabindex="0">
+            <span class="home-quick-art">${iconMarkup('heart')}</span>
+            <span class="home-quick-info"><strong>${esc(tile.title)}</strong><small>${esc(tile.sub)}</small></span>
+            ${tile.count ? `<button type="button" class="home-quick-play" data-quick-play="favorites" aria-label="Слушать любимое">${iconMarkup('play')}</button>` : ''}
+          </div>`;
+        }
+        if (tile.kind === 'user-playlist') {
+          return `<div class="home-quick-card" data-open-playlist="${esc(tile.id)}" role="button" tabindex="0">
+            <span class="home-quick-art">${tile.cover ? `<img src="${esc(artworkSize(tile.cover, 56))}" alt="" referrerpolicy="no-referrer" />` : iconMarkup('list-music')}</span>
+            <span class="home-quick-info"><strong>${esc(tile.title)}</strong><small>${esc(tile.sub)}</small></span>
+            ${tile.tracks.length ? `<button type="button" class="home-quick-play" data-quick-play-pl="${esc(tile.id)}" aria-label="Слушать ${esc(tile.title)}">${iconMarkup('play')}</button>` : ''}
+          </div>`;
+        }
+        return `<div class="home-quick-card" data-open-catalog-playlist="${esc(tile.id)}" role="button" tabindex="0">
+          <span class="home-quick-art">${tile.cover ? `<img src="${esc(artworkSize(tile.cover, 56))}" alt="" referrerpolicy="no-referrer" />` : iconMarkup('list-music')}</span>
+          <span class="home-quick-info"><strong>${esc(tile.title)}</strong><small>${esc(tile.sub)}</small></span>
+        </div>`;
+      })
+      .join('');
 
-      <div class="home-genres-bar" role="tablist" aria-label="Жанры и настроения">
-        ${genres
-          .map(
-            (g) =>
-              `<button type="button" class="pill-chip${g.id === state.homeGenre ? ' active' : ''}" data-home-genre="${g.id}" aria-pressed="${g.id === state.homeGenre}">${esc(g.name)}</button>`,
-          )
-          .join('')}
-      </div>
-
-      ${
-        !feed
-          ? `<div class="music-empty-box">${iconMarkup('circle-alert')}<h3>Не удалось загрузить подборки</h3><p>Проверьте подключение к интернету или откройте сохранённые треки в библиотеке.</p><button type="button" class="music-btn-secondary" id="home-retry-btn">Повторить</button></div>`
-          : `
+    const feedBodyHtml = !feed
+      ? `<div class="music-empty-box">${iconMarkup('circle-alert')}<h3>Не удалось загрузить подборки</h3><p>Проверьте подключение к интернету или откройте сохранённые треки в библиотеке.</p><button type="button" class="music-btn-secondary" id="home-retry-btn">Повторить</button></div>`
+      : `
         ${
           recentUnique.length
             ? `<section class="home-section">
@@ -1172,24 +1155,75 @@ export function createMusicPlatformController({
               </section>`
             : ''
         }
-      `
+      `;
+
+    if (needsShellRebuild) {
+      homeRoot.innerHTML = `<div class="home-shell">
+        <div class="home-header">
+          <div>
+            <h1 id="home-greeting">${timeGreeting()}</h1>
+            <p class="home-subtitle">Персональные подборки, русские хиты и быстрый доступ к вашей музыке</p>
+          </div>
+          <div class="home-header-actions">
+            <button type="button" class="home-search-trigger" id="home-go-search">
+              ${iconMarkup('search')}<span>Поиск треков, артистов…</span><kbd>Ctrl+K</kbd>
+            </button>
+            <button type="button" class="music-row-btn home-refresh-btn" id="home-refresh-btn" aria-label="Обновить главную" title="Обновить главную">${iconMarkup('refresh')}</button>
+          </div>
+        </div>
+
+        <section class="home-quick-grid" id="home-quick-grid" aria-label="Быстрый доступ">${quickHtml}</section>
+
+        <div class="filter-row home-genres-wrap">
+          <div class="home-genres-bar tab-pill-group" data-genre-sig="${esc(genreSig)}" role="tablist" aria-label="Жанры и настроения">
+            ${genres
+              .map(
+                (g) =>
+                  `<button type="button" class="pill-chip${g.id === state.homeGenre ? ' active selected' : ''}${g.preferred ? ' is-preferred' : ''}" data-home-genre="${g.id}" aria-pressed="${g.id === state.homeGenre}">${esc(g.name)}</button>`,
+              )
+              .join('')}
+          </div>
+        </div>
+
+        <div id="home-feed-body" class="home-feed-body">${feedBodyHtml}</div>
+      </div>`;
+
+      homeRoot.querySelector('#home-go-search')?.addEventListener('click', () => {
+        onShowPage?.('discover');
+        setTimeout(() => document.querySelector('#catalog-search-input')?.focus(), 30);
+      });
+      homeRoot.querySelector('#home-refresh-btn')?.addEventListener('click', () => {
+        void renderHomePage({ forceRefresh: true });
+      });
+      const genresBar = homeRoot.querySelector('.home-genres-bar');
+      for (const btn of genresBar.querySelectorAll('[data-home-genre]')) {
+        btn.addEventListener('click', () => {
+          const next = Number(btn.dataset.homeGenre) || 0;
+          if (next === state.homeGenre) return;
+          state.homeGenre = next;
+          state.homeShowAllTracks = false;
+          selectPillButton(genresBar, 'data-home-genre', next);
+          void renderHomePage();
+        });
       }
-    </div>`;
+      requestAnimationFrame(() => syncTabPill(genresBar, false));
+    } else {
+      const greeting = homeRoot.querySelector('#home-greeting');
+      if (greeting) greeting.textContent = timeGreeting();
+      const quickGrid = homeRoot.querySelector('#home-quick-grid');
+      if (quickGrid) quickGrid.innerHTML = quickHtml;
+      const bodyEl = homeRoot.querySelector('#home-feed-body');
+      if (bodyEl) bodyEl.innerHTML = feedBodyHtml;
+      const genresBar = homeRoot.querySelector('.home-genres-bar');
+      if (genresBar) syncTabPill(genresBar, false);
+    }
 
     wireTrackContainer(homeRoot, tracks);
-    // Wire dedicated queues for Recent & Mix sections (event.stopPropagation prevents double fire).
     const recentBox = homeRoot.querySelector('#home-recent-rail');
     if (recentBox && recentUnique.length) wireTrackContainer(recentBox, recentUnique);
     const mixBox = homeRoot.querySelector('#home-mix-tracks');
     if (mixBox && mix?.tracks?.length) wireTrackContainer(mixBox, mix.tracks);
 
-    homeRoot.querySelector('#home-go-search')?.addEventListener('click', () => {
-      onShowPage?.('discover');
-      setTimeout(() => document.querySelector('#catalog-search-input')?.focus(), 30);
-    });
-    homeRoot.querySelector('#home-refresh-btn')?.addEventListener('click', () => {
-      void renderHomePage({ forceRefresh: true });
-    });
     homeRoot.querySelector('#home-retry-btn')?.addEventListener('click', () => {
       void renderHomePage({ forceRefresh: true });
     });
@@ -1203,15 +1237,6 @@ export function createMusicPlatformController({
     homeRoot.querySelector('#home-play-mix')?.addEventListener('click', () => {
       if (mix?.tracks?.[0]) onPlayTrack?.(mix.tracks[0], mix.tracks);
     });
-    for (const btn of homeRoot.querySelectorAll('[data-home-genre]')) {
-      btn.addEventListener('click', () => {
-        const next = Number(btn.dataset.homeGenre) || 0;
-        if (next === state.homeGenre) return;
-        state.homeGenre = next;
-        state.homeShowAllTracks = false;
-        void renderHomePage();
-      });
-    }
     homeRoot.querySelector('[data-quick-open="favorites"]')?.addEventListener('click', (e) => {
       if (e.target.closest('[data-quick-play]')) return;
       onShowPage?.('favorites');
@@ -1556,27 +1581,41 @@ export function createMusicPlatformController({
   }
 
   async function openCatalogPlaylist(playlistId) {
-    if (!playlistId) return;
+    const id = String(playlistId || '').trim();
+    if (!id) return;
     rememberDetail();
     state.activePlaylistId = '';
     onSidebarPlaylistsChanged?.(state.library.playlists, '');
-    state.detail = { kind: 'catalog-playlist', id: playlistId, data: null };
+    state.detail = { kind: 'catalog-playlist', id, data: null };
     onShowPage?.('detail');
     renderDetailLoading();
     try {
-      const data = await api(`/api/catalog/playlist/${playlistId}`);
-      if (state.detail?.kind !== 'catalog-playlist' || state.detail.id !== playlistId) return;
+      const data = await api(`/api/catalog/playlist/${encodeURIComponent(id)}`);
+      if (state.detail?.kind !== 'catalog-playlist' || state.detail.id !== id) return;
       state.detail = {
         kind: 'catalog-playlist',
-        id: playlistId,
+        id,
         data: { ...data.playlist, tracks: data.tracks },
       };
       registerTracks(data.tracks || []);
       renderDetail();
     } catch (err) {
-      if (state.detail?.kind === 'catalog-playlist' && state.detail.id === playlistId)
+      if (state.detail?.kind === 'catalog-playlist' && state.detail.id === id)
         renderDetailError(err.message);
     }
+  }
+
+  function openArtistAllTracks(artistData) {
+    if (!artistData) return;
+    rememberDetail();
+    state.detail = {
+      kind: 'artist-tracks',
+      id: artistData.id,
+      data: artistData,
+      query: '',
+    };
+    onShowPage?.('detail');
+    renderDetail();
   }
 
   function openPlaylist(playlistId) {
@@ -1613,7 +1652,7 @@ export function createMusicPlatformController({
     let count = 0;
     try {
       for (let i = start; i < end; i += 3) {
-        if (state.detail?.data !== data || !data.showAll || detailRoot.hidden) break;
+        if (state.detail?.data !== data || detailRoot.hidden) break;
         const batch = albums.slice(i, Math.min(end, i + 3));
         const releases = await Promise.all(
           batch.map((a) => api('/api/catalog/album/' + a.id).catch(() => null)),
@@ -1634,7 +1673,7 @@ export function createMusicPlatformController({
       }
     } finally {
       data.loadingReleases = false;
-      if (state.detail?.data === data && data.showAll) {
+      if (state.detail?.data === data && state.detail?.kind === 'artist-tracks') {
         renderDetail();
         if (!count && data.releaseIndex >= albums.length)
           onToast?.('Все найденные треки уже в списке');
@@ -1813,69 +1852,137 @@ export function createMusicPlatformController({
     const { kind, data } = state.detail;
 
     if (kind === 'artist') {
-      const following = state.library.followedArtists.some((a) => a.artist_id === data.id);
+      const following = state.library.followedArtists.some(
+        (a) => Number(a.artist_id) === Number(data.id),
+      );
       const tracks = data.topTracks || [];
-      const shown = data.showAll ? tracks : tracks.slice(0, 8);
-      const hasReleases = (data.releaseIndex || 0) < (data.albums?.length || 0);
-      const moreReleases = hasReleases && (data.showAll || tracks.length <= 8);
+      const topFive = tracks.slice(0, 5);
+      const canOpenAll = tracks.length > 5 || (data.albums?.length || 0) > 0;
       detailRoot.innerHTML = `<div class="detail-back-bar"><button type="button" class="detail-back-btn" id="detail-back">${iconMarkup('chevron-left')}Назад</button></div>
         <div class="detail-hero is-artist">
           <div class="detail-cover">${data.picture_url ? `<img src="${esc(artworkSize(data.picture_url, 250))}" alt="" referrerpolicy="no-referrer" />` : iconMarkup('circle-user-round')}</div>
           <div class="detail-meta">
             <span class="kind-badge" style="width:fit-content">Исполнитель</span>
             <h1>${esc(data.name)}</h1>
-            <div class="detail-sub">${data.nb_fan ? `${Number(data.nb_fan).toLocaleString('ru-RU')} слушателей` : ''}</div>
+            <div class="detail-sub" title="Количество подписчиков исполнителя в каталоге Deezer">${data.nb_fan ? `${Number(data.nb_fan).toLocaleString('ru-RU')} слушателей · каталог Deezer` : ''}</div>
             <div class="detail-actions">
               <button type="button" class="music-btn-primary" id="detail-play-all">${iconMarkup('play')}Слушать</button>
-              <button type="button" class="music-btn-secondary" id="detail-follow">${iconMarkup(following ? 'check' : 'plus')}${following ? 'В медиатеке' : 'Подписаться'}</button>
+              <button type="button" class="music-btn-secondary${following ? ' is-saved' : ''}" id="detail-follow">${iconMarkup(following ? 'check' : 'plus')}${following ? 'В медиатеке' : 'Подписаться'}</button>
             </div>
           </div>
         </div>
-        ${tracks.length ? `<div class="music-section-head"><h2>Треки <span class="track-total">${tracks.length}</span></h2>${tracks.length > 8 ? '<button type="button" class="pill-chip" id="artist-more">' + (data.showAll ? 'Свернуть' : 'Все треки') + '</button>' : ''}</div><div class="music-track-list" id="detail-tracks">${shown.map((t, i) => renderTrackRow(t, i)).join('')}</div>` : '<p class="hint">Треки не найдены. Проверьте релизы ниже.</p>'}
-        ${moreReleases ? '<button type="button" class="pill-chip release-tracks" id="release-tracks" ' + (data.loadingReleases ? 'disabled' : '') + '>' + (data.loadingReleases ? 'Ищем треки в релизах…' : 'Показать ещё из релизов') + '</button>' : ''}
+        ${tracks.length ? `<div class="music-section-head"><h2>Популярные треки <span class="track-total">${tracks.length}</span></h2>${canOpenAll ? '<button type="button" class="pill-chip" id="artist-more">Все треки</button>' : ''}</div><div class="music-track-list" id="detail-tracks">${topFive.map((t, i) => renderTrackRow(t, i)).join('')}</div>` : '<p class="hint">Треки не найдены. Проверьте релизы ниже.</p>'}
         ${data.albums?.length ? `<div style="margin-top:24px"><div class="music-section-head"><h2>Дискография</h2></div><div class="music-rail">${data.albums.map(renderAlbumCard).join('')}</div></div>` : ''}
         ${data.related?.length ? `<div style="margin-top:24px"><div class="music-section-head"><h2>Похожие исполнители</h2></div><div class="music-rail">${data.related.map(renderArtistCard).join('')}</div></div>` : ''}`;
 
-      detailRoot.querySelector('#release-tracks')?.addEventListener('click', (e) => {
-        data.showAll = true;
-        e.currentTarget.disabled = true;
-        e.currentTarget.textContent = 'Ищем треки в релизах…';
-        void loadReleaseTracks(data);
-      });
       const playAll = detailRoot.querySelector('#detail-play-all');
       playAll.disabled = !tracks.length;
       detailRoot.querySelector('#artist-more')?.addEventListener('click', () => {
-        data.showAll = !data.showAll;
-        renderDetail();
-        detailRoot.querySelector('#artist-more')?.focus({ preventScroll: true });
+        openArtistAllTracks(data);
       });
       detailRoot.querySelector('#detail-back')?.addEventListener('click', backFromDetail);
       detailRoot.querySelector('#detail-play-all')?.addEventListener('click', () => {
         if (tracks[0]) onPlayTrack?.(tracks[0], tracks);
       });
-      detailRoot.querySelector('#detail-follow')?.addEventListener('click', async () => {
-        if (following) {
-          await api(`/api/music/artists/${data.id}`, { method: 'DELETE' });
-          onToast?.('Исполнитель убран из медиатеки');
-        } else {
-          await api(`/api/music/artists/${data.id}`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              artist: { id: data.id, name: data.name, picture_url: data.picture_url },
-            }),
-          });
-          onToast?.('Исполнитель добавлен в медиатеку');
+      detailRoot.querySelector('#detail-follow')?.addEventListener('click', async (ev) => {
+        const btn = ev.currentTarget;
+        btn.disabled = true;
+        try {
+          if (following) {
+            await api(`/api/music/artists/${data.id}`, { method: 'DELETE' });
+            onToast?.('Исполнитель убран из медиатеки');
+          } else {
+            await api(`/api/music/artists/${data.id}`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                artist: { id: data.id, name: data.name, picture_url: data.picture_url },
+              }),
+            });
+            onToast?.('Исполнитель добавлен в медиатеку');
+          }
+          await refreshMusicLibrary();
+          renderDetail();
+        } catch (err) {
+          btn.disabled = false;
+          onToast?.(err?.message || 'Не удалось обновить подписку');
         }
-        await refreshMusicLibrary();
-        renderDetail();
       });
       wireTrackContainer(detailRoot, tracks);
       return;
     }
 
+    if (kind === 'artist-tracks') {
+      const tracks = data.topTracks || [];
+      const query = String(state.detail.query || '').trim();
+      const matcher = libraryMatcher(query);
+      const filtered = query
+        ? tracks.filter((t) =>
+            matcher(t.title, t.artist, t.album, ...getTrackArtists(t).map((a) => a.name)),
+          )
+        : tracks;
+      const hasReleases = (data.releaseIndex || 0) < (data.albums?.length || 0);
+      const prevInput = detailRoot.querySelector('#artist-tracks-filter');
+      const keepFocus = prevInput && document.activeElement === prevInput;
+      const selStart = keepFocus ? prevInput.selectionStart : null;
+      const selEnd = keepFocus ? prevInput.selectionEnd : null;
+
+      detailRoot.innerHTML = `<div class="detail-back-bar"><button type="button" class="detail-back-btn" id="detail-back">${iconMarkup('chevron-left')}Назад к исполнителю</button></div>
+        <div class="detail-hero is-artist artist-tracks-hero">
+          <div class="detail-cover">${data.picture_url ? `<img src="${esc(artworkSize(data.picture_url, 250))}" alt="" referrerpolicy="no-referrer" />` : iconMarkup('circle-user-round')}</div>
+          <div class="detail-meta">
+            <span class="kind-badge" style="width:fit-content">Все треки</span>
+            <h1>${esc(data.name)}</h1>
+            <div class="detail-sub">${pluralTracks(tracks.length)}${collectionDuration(tracks)}</div>
+            <div class="detail-actions">
+              <button type="button" class="music-btn-primary" id="detail-play-all"${filtered.length ? '' : ' disabled'}>${iconMarkup('play')}Слушать</button>
+              <button type="button" class="music-btn-secondary" id="detail-shuffle-all"${filtered.length > 1 ? '' : ' disabled'}>${iconMarkup('shuffle')}Перемешать</button>
+            </div>
+          </div>
+        </div>
+        <div class="favorites-toolbar" style="margin-bottom:14px">
+          <div class="music-inline-search">
+            ${iconMarkup('search')}
+            <input id="artist-tracks-filter" spellcheck="false" type="search" placeholder="Найти трек у ${esc(data.name)}…" aria-label="Фильтр треков исполнителя" value="${esc(state.detail.query || '')}" />
+          </div>
+        </div>
+        <div class="music-track-list" id="detail-tracks">
+          ${filtered.length ? filtered.map((t, i) => renderTrackRow(t, i)).join('') : `<div class="music-empty-box">${iconMarkup('music-2')}<h3>Совпадений нет</h3><p>Попробуйте изменить запрос.</p></div>`}
+        </div>
+        ${hasReleases ? `<button type="button" class="pill-chip release-tracks" id="release-tracks"${data.loadingReleases ? ' disabled' : ''}>${data.loadingReleases ? 'Ищем треки в релизах…' : 'Загрузить ещё из релизов'}</button>` : ''}`;
+
+      detailRoot.querySelector('#detail-back')?.addEventListener('click', backFromDetail);
+      detailRoot.querySelector('#detail-play-all')?.addEventListener('click', () => {
+        if (filtered[0]) onPlayTrack?.(filtered[0], filtered);
+      });
+      detailRoot.querySelector('#detail-shuffle-all')?.addEventListener('click', () => {
+        const copy = [...filtered];
+        for (let i = copy.length - 1; i > 0; i--) {
+          const j = Math.floor(Math.random() * (i + 1));
+          [copy[i], copy[j]] = [copy[j], copy[i]];
+        }
+        if (copy[0]) onPlayTrack?.(copy[0], copy);
+      });
+      detailRoot.querySelector('#release-tracks')?.addEventListener('click', (e) => {
+        e.currentTarget.disabled = true;
+        e.currentTarget.textContent = 'Ищем треки в релизах…';
+        void loadReleaseTracks(data);
+      });
+      const filterEl = detailRoot.querySelector('#artist-tracks-filter');
+      filterEl?.addEventListener('input', () => {
+        state.detail.query = filterEl.value;
+        renderDetail();
+      });
+      if (keepFocus && filterEl) {
+        filterEl.focus({ preventScroll: true });
+        if (selStart !== null && selEnd !== null) filterEl.setSelectionRange(selStart, selEnd);
+      }
+      wireTrackContainer(detailRoot, filtered);
+      return;
+    }
+
     if (kind === 'album') {
-      const saved = state.library.savedAlbums.some((a) => a.album_id === data.id);
+      const saved = state.library.savedAlbums.some((a) => Number(a.album_id) === Number(data.id));
       const tracks = data.tracks || [];
       detailRoot.innerHTML = `<div class="detail-back-bar"><button type="button" class="detail-back-btn" id="detail-back">${iconMarkup('chevron-left')}Назад</button></div>
         <div class="detail-hero">
@@ -1885,8 +1992,8 @@ export function createMusicPlatformController({
             <h1>${esc(data.title)}</h1>
             <div class="detail-sub">${data.artist_id ? `<button type="button" class="music-track-album" data-open-artist="${data.artist_id}">${esc(data.artist)}</button>` : esc(data.artist)}${data.release_date ? ' · ' + esc(data.release_date.slice(0, 4)) : ''} · ${pluralTracks(tracks.length)}${collectionDuration(tracks)}</div>
             <div class="detail-actions">
-              <button type="button" class="music-btn-primary" id="detail-play-all">${iconMarkup('play')}Слушать</button>
-              <button type="button" class="music-btn-secondary" id="detail-save-album">${iconMarkup(saved ? 'check' : 'plus')}${saved ? 'В медиатеке' : 'Сохранить альбом'}</button>
+              <button type="button" class="music-btn-primary" id="detail-play-all"${tracks.length ? '' : ' disabled'}>${iconMarkup('play')}Слушать</button>
+              <button type="button" class="music-btn-secondary${saved ? ' is-saved' : ''}" id="detail-save-album" aria-pressed="${saved}">${iconMarkup(saved ? 'check' : 'plus')}${saved ? 'В библиотеке' : 'Сохранить альбом'}</button>
               <button type="button" class="music-btn-secondary" id="detail-download-album"${tracks.length ? '' : ' disabled'}>${iconMarkup('download')}Скачать альбом</button>
             </div>
             <div class="detail-sub" id="album-download-status" role="status" hidden></div>
@@ -1898,29 +2005,49 @@ export function createMusicPlatformController({
       detailRoot.querySelector('#detail-play-all')?.addEventListener('click', () => {
         if (tracks[0]) onPlayTrack?.(tracks[0], tracks);
       });
-      detailRoot.querySelector('#detail-save-album')?.addEventListener('click', async () => {
-        if (saved) {
-          await api(`/api/music/albums/${data.id}`, { method: 'DELETE' });
-          onToast?.('Альбом убран из медиатеки');
-        } else {
-          await api(`/api/music/albums/${data.id}`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              album: {
-                id: data.id,
-                title: data.title,
-                artist: data.artist,
-                artist_id: data.artist_id,
-                cover_url: data.cover_url,
-                release_date: data.release_date,
-              },
-            }),
-          });
-          onToast?.('Альбом сохранён в медиатеке');
+      detailRoot.querySelector('#detail-save-album')?.addEventListener('click', async (ev) => {
+        const btn = ev.currentTarget;
+        btn.disabled = true;
+        const currentlySaved = state.library.savedAlbums.some(
+          (a) => Number(a.album_id) === Number(data.id),
+        );
+        try {
+          if (currentlySaved) {
+            await api(`/api/music/albums/${data.id}`, { method: 'DELETE' });
+            state.library.savedAlbums = state.library.savedAlbums.filter(
+              (a) => Number(a.album_id) !== Number(data.id),
+            );
+            onToast?.('Альбом убран из библиотеки');
+          } else {
+            const savedRecord = await api(`/api/music/albums/${data.id}`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                album: {
+                  id: data.id,
+                  title: data.title,
+                  artist: data.artist,
+                  artist_id: data.artist_id,
+                  cover_url: data.cover_url,
+                  release_date: data.release_date,
+                },
+                tracks,
+              }),
+            });
+            state.library.savedAlbums = [
+              savedRecord,
+              ...state.library.savedAlbums.filter((a) => Number(a.album_id) !== Number(data.id)),
+            ];
+            onToast?.('Альбом сохранён в библиотеке → Альбомы');
+          }
+          await refreshMusicLibrary();
+          if (state.detail?.kind === 'album' && Number(state.detail.id) === Number(data.id)) {
+            renderDetail();
+          }
+        } catch (err) {
+          btn.disabled = false;
+          onToast?.(err?.message || 'Не удалось сохранить альбом');
         }
-        await refreshMusicLibrary();
-        renderDetail();
       });
       const batch = albumBatches.get(data.id);
       if (batch) updateAlbumProgress(batch);
@@ -2008,7 +2135,7 @@ export function createMusicPlatformController({
         </div>
         <section class="playlist-finder" id="playlist-finder"${tracks.length ? ' hidden' : ''}>
           <div class="finder-head"><h3>Добавить в плейлист</h3><button type="button" class="music-row-btn" data-close-finder aria-label="Свернуть поиск">${iconMarkup('close')}</button></div>
-          <div class="catalog-input-wrap" style="max-width:460px;height:40px">
+          <div class="catalog-input-wrap playlist-finder-input">
             ${iconMarkup('search')}
             <input type="search" id="playlist-quick-find" placeholder="На устройстве и в каталоге…" aria-label="Найти трек для плейлиста" />
           </div>
@@ -2344,8 +2471,15 @@ export function createMusicPlatformController({
     const filterTracks = (list) =>
       list.filter((t) => matchText(t) && (!state.offlineOnly || isTrackOffline(t)));
 
-    for (const btn of listenerLibraryRoot.querySelectorAll('[data-lib-tab]')) {
-      btn.classList.toggle('active', btn.dataset.libTab === state.libraryTab);
+    const tabsGroup = listenerLibraryRoot.querySelector('.music-library-tabs');
+    if (tabsGroup) {
+      for (const btn of tabsGroup.querySelectorAll('[data-lib-tab]')) {
+        const active = btn.dataset.libTab === state.libraryTab;
+        btn.classList.toggle('active', active);
+        btn.classList.toggle('selected', active);
+        btn.setAttribute('aria-pressed', String(active));
+      }
+      syncTabPill(tabsGroup, false);
     }
 
     if (
@@ -2412,13 +2546,15 @@ export function createMusicPlatformController({
               renderAlbumCard({
                 id: a.album_id,
                 title: a.title,
-                artist: a.artist,
+                artist: [a.artist, a.release_date ? a.release_date.slice(0, 4) : '']
+                  .filter(Boolean)
+                  .join(' · '),
                 cover_url: a.cover_url,
                 release_date: a.release_date,
               }),
             )
             .join('')}</div>`
-        : `<div class="music-empty-box">${iconMarkup('disc-3')}<h3>Нет сохранённых альбомов</h3><p>Откройте любой альбом в поиске и нажмите «Сохранить альбом».</p></div>`;
+        : `<div class="music-empty-box">${iconMarkup('disc-3')}<h3>Нет сохранённых альбомов</h3><p>Откройте любой альбом и нажмите «Сохранить альбом».</p></div>`;
       wireTrackContainer(body, []);
       return;
     }
@@ -2768,9 +2904,8 @@ export function createMusicPlatformController({
         const next = btn.dataset.searchSource;
         if (next === 'catalog' && state.searchSource !== next) onCloseRawSource?.();
         state.searchSource = next;
-        for (const b of root.querySelectorAll('[data-search-source]')) {
-          b.classList.toggle('active', b.dataset.searchSource === next);
-        }
+        const srcGroup = root.querySelector('.source-switcher');
+        if (srcGroup) selectPillButton(srcGroup, 'data-search-source', next);
         const isCat = next === 'catalog';
         const rawQuery = root.querySelector('#discover-query');
         const query = root.querySelector('#raw-search-box').hidden ? input.value : rawQuery.value;
@@ -2791,9 +2926,8 @@ export function createMusicPlatformController({
         clearTimeout(searchTimer);
         state.query = input.value.trim();
         state.catalogType = btn.dataset.catalogType;
-        for (const b of root.querySelectorAll('[data-catalog-type]')) {
-          b.classList.toggle('active', b.dataset.catalogType === state.catalogType);
-        }
+        const typeGroup = root.querySelector('.catalog-filter-chips');
+        if (typeGroup) selectPillButton(typeGroup, 'data-catalog-type', state.catalogType);
         if (state.query) void runCatalogSearch(state.query, { record: false });
         else void renderCatalogSearch();
       });
@@ -2824,6 +2958,8 @@ export function createMusicPlatformController({
     for (const btn of root.querySelectorAll('[data-lib-tab]')) {
       btn.addEventListener('click', () => {
         state.libraryTab = btn.dataset.libTab;
+        const tabsGroup = root.querySelector('.music-library-tabs');
+        if (tabsGroup) selectPillButton(tabsGroup, 'data-lib-tab', state.libraryTab);
         renderListenerLibrary();
       });
     }

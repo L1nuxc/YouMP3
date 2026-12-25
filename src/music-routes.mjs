@@ -112,6 +112,58 @@ export function createMusicRouter({
     return null;
   }
 
+  function buildUserProfile() {
+    const artistMap = new Map();
+    const addArtist = (id, name, weight) => {
+      const aid = Number(id || 0);
+      if (aid <= 0) return;
+      const prev = artistMap.get(aid);
+      if (prev) {
+        prev.weight += weight;
+        if (!prev.name && name) prev.name = name;
+      } else {
+        artistMap.set(aid, { id: aid, name: String(name || ''), weight });
+      }
+    };
+    const albumIds = [];
+    const seenAlb = new Set();
+    const addAlbumId = (id) => {
+      const aid = Number(id || 0);
+      if (aid > 0 && !seenAlb.has(aid)) {
+        seenAlb.add(aid);
+        albumIds.push(aid);
+      }
+    };
+
+    const favorites = db.getFavorites();
+    const followed = db.getFollowedArtists();
+    const savedAlbums = db.getSavedAlbums();
+    const history = db.getHistory(40);
+
+    for (const a of followed) addArtist(a.artist_id, a.name, 4);
+    for (const t of favorites) {
+      addArtist(t.artist_id, t.artist, 3.5);
+      addAlbumId(t.album_id);
+    }
+    for (const alb of savedAlbums) {
+      addArtist(alb.artist_id, alb.artist, 2.5);
+      addAlbumId(alb.album_id);
+    }
+    for (let i = 0; i < history.length; i++) {
+      const t = history[i];
+      addArtist(t.artist_id, t.artist, Math.max(0.6, 2 - i * 0.05));
+      if (i < 12) addAlbumId(t.album_id);
+    }
+
+    const seedArtists = [...artistMap.values()].sort((a, b) => b.weight - a.weight).slice(0, 10);
+    return {
+      seedArtists,
+      seedAlbumIds: albumIds.slice(0, 6),
+      likedTrackIds: favorites.map((t) => t.id),
+      recentTrackIds: history.map((t) => t.id),
+    };
+  }
+
   return async function handleMusicRequest(req, res, u) {
     const pathname = u.pathname;
     if (!pathname.startsWith('/api/catalog/') && !pathname.startsWith('/api/music/')) {
@@ -132,7 +184,7 @@ export function createMusicRouter({
 
     if (pathname === '/api/catalog/charts') {
       if (req.method !== 'GET') return (json(res, 405, { error: 'Метод не поддерживается' }), true);
-      const result = await catalog.getCharts();
+      const result = await catalog.getCharts(buildUserProfile());
       json(res, 200, result);
       return true;
     }
@@ -140,7 +192,11 @@ export function createMusicRouter({
     if (pathname === '/api/catalog/home') {
       if (req.method !== 'GET') return (json(res, 405, { error: 'Метод не поддерживается' }), true);
       const genreId = Number(u.searchParams.get('genre') || 0);
-      const result = await catalog.getHomeFeed(genreId);
+      const refresh = u.searchParams.get('refresh') === '1';
+      const result = await catalog.getHomeFeed(genreId, {
+        userProfile: buildUserProfile(),
+        refresh,
+      });
       json(res, 200, result);
       return true;
     }
@@ -160,7 +216,7 @@ export function createMusicRouter({
     if (playlistCatalogMatch) {
       if (req.method !== 'GET') return (json(res, 405, { error: 'Метод не поддерживается' }), true);
       const playlistId = decodeSegment(playlistCatalogMatch[1]);
-      const result = await catalog.getCatalogPlaylist(playlistId);
+      const result = await catalog.getCatalogPlaylist(playlistId, buildUserProfile());
       json(res, 200, result);
       return true;
     }
@@ -178,8 +234,18 @@ export function createMusicRouter({
     if (albumCatalogMatch) {
       if (req.method !== 'GET') return (json(res, 405, { error: 'Метод не поддерживается' }), true);
       const albumId = decodeSegment(albumCatalogMatch[1]);
-      const result = await catalog.getAlbum(albumId);
-      json(res, 200, result);
+      try {
+        const result = await catalog.getAlbum(albumId);
+        json(res, 200, result);
+      } catch (err) {
+        const saved = db.getSavedAlbum?.(Number(albumId));
+        if (saved) {
+          const tracks = db.getAlbumTracks?.(Number(albumId)) || [];
+          json(res, 200, { album: saved, tracks, offline: true });
+          return true;
+        }
+        throw err;
+      }
       return true;
     }
 
@@ -505,12 +571,27 @@ export function createMusicRouter({
       if (req.method === 'POST') {
         const body = await bodyJSON(req, 262144, { optional: true });
         let albumData = body.album;
-        if (!albumData && catalog?.getAlbum) {
+        let albumTracks = Array.isArray(body.tracks) ? body.tracks : [];
+        if ((!albumData || !albumTracks.length) && catalog?.getAlbum) {
           try {
-            albumData = (await catalog.getAlbum(albumId))?.album;
+            const fetched = await catalog.getAlbum(albumId);
+            if (!albumData && fetched?.album) albumData = fetched.album;
+            if (!albumTracks.length && Array.isArray(fetched?.tracks)) albumTracks = fetched.tracks;
           } catch {}
         }
         const saved = db.saveAlbum({ ...(albumData || {}), album_id: albumId });
+        if (albumTracks.length) {
+          db.upsertTracks(
+            albumTracks
+              .filter((t) => t && (t.id || t.deezer_id))
+              .map((t) => ({
+                ...t,
+                album_id: Number(t.album_id || albumId),
+                album: t.album || saved.title,
+                cover_url: t.cover_url || saved.cover_url,
+              })),
+          );
+        }
         json(res, 200, saved);
         return true;
       }

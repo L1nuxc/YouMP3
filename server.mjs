@@ -196,6 +196,7 @@ async function enqueueCatalogDownload({
   title,
   artist,
   album,
+  coverUrl,
 }) {
   const options = validate({ url, service, format, quality });
   const duplicate = [...jobs.values()].find(
@@ -209,6 +210,15 @@ async function enqueueCatalogDownload({
       !['error', 'canceled'].includes(j.status),
   );
   if (duplicate) return { id: duplicate.id, duplicate: true };
+  const catalogMeta =
+    title || artist || album || coverUrl
+      ? {
+          title: String(title || '').slice(0, 500),
+          artist: String(artist || '').slice(0, 200),
+          album: String(album || '').slice(0, 200),
+          coverUrl: String(coverUrl || '').slice(0, 1000),
+        }
+      : undefined;
   const job = {
     ...options,
     libraryMode: mode,
@@ -217,6 +227,7 @@ async function enqueueCatalogDownload({
     track: title || undefined,
     artist: artist || undefined,
     album: album || undefined,
+    catalogMeta,
     status: 'queued',
     progress: 0,
     created: Date.now(),
@@ -519,10 +530,14 @@ async function processJob(job) {
       throw new Error('Этот трек уже есть в библиотеке (распознана короткая ссылка).');
     job.description = String(info.description || '').slice(0, 60000);
     job.descriptionAnalysis = descriptionMusic(job.description);
-    job.title = String(info.track || info.title || 'Без названия').slice(0, 500);
+    const meta = job.catalogMeta;
+    job.title = String(meta?.title || info.track || info.title || 'Без названия').slice(0, 500);
     job.track = job.title;
-    job.artist = String(info.artist || info.creator || info.uploader || '').slice(0, 200);
-    job.album = String(info.album || '').slice(0, 200);
+    job.artist = String(meta?.artist || info.artist || info.creator || info.uploader || '').slice(
+      0,
+      200,
+    );
+    job.album = String(meta?.album || info.album || '').slice(0, 200);
     job.sourceId = info.id;
     job.duration = info.duration;
     job.status = 'downloading';
@@ -555,10 +570,19 @@ async function processJob(job) {
     job.progress = 99;
     job.file = 'audio.' + job.format;
     invalidateJobsCache();
-    if (info.thumbnail && job.settings.cover) {
+    const preferredCover = job.catalogMeta?.coverUrl || info.thumbnail;
+    if (preferredCover && job.settings.cover) {
       let thumb = null;
       try {
-        thumb = await fetchCover(info.thumbnail, dir);
+        try {
+          thumb = await fetchCover(preferredCover, dir);
+        } catch {
+          if (info.thumbnail && info.thumbnail !== preferredCover) {
+            thumb = await fetchCover(info.thumbnail, dir);
+          } else {
+            throw new Error('cover unavailable');
+          }
+        }
         await run(
           ffmpeg,
           [
@@ -1389,6 +1413,9 @@ export const server = http.createServer(async (req, res) => {
       '/ym-player.css': 'ym-player.css',
       '/music-platform.css': 'music-platform.css',
       '/ym-springs.js': 'ym-springs.js',
+      '/ym-tab-pill.js': 'ym-tab-pill.js',
+      '/ym-jelly-slider.js': 'ym-jelly-slider.js',
+      '/ym-spring-controls.js': 'ym-spring-controls.js',
       '/ym-palette.js': 'ym-palette.js',
       '/ym-lyrics.js': 'ym-lyrics.js',
       '/ym-player-motion.js': 'ym-player-motion.js',

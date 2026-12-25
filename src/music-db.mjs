@@ -300,6 +300,16 @@ export function createMusicDb(downloadsDir, mode = 'listener') {
   const stmtGetSavedAlbums = sqlite.prepare(`
     SELECT * FROM saved_albums ORDER BY saved_at DESC
   `);
+  const stmtGetSavedAlbumById = sqlite.prepare(`
+    SELECT * FROM saved_albums WHERE album_id = ?
+  `);
+  const stmtGetAlbumTracks = sqlite.prepare(`
+    SELECT t.*, CASE WHEN ac.track_id IS NOT NULL THEN 1 ELSE 0 END AS is_cached
+    FROM tracks t
+    LEFT JOIN audio_cache ac ON ac.track_id = t.id
+    WHERE t.album_id = ?
+    ORDER BY t.added_at ASC, t.rowid ASC
+  `);
   const stmtUpsertSavedAlbum = sqlite.prepare(`
     INSERT INTO saved_albums (album_id, title, artist, artist_id, cover_url, release_date, saved_at)
     VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -696,6 +706,25 @@ export function createMusicDb(downloadsDir, mode = 'listener') {
     };
   }
 
+  function getSavedAlbum(albumId) {
+    const r = stmtGetSavedAlbumById.get(Number(albumId));
+    if (!r) return null;
+    return {
+      album_id: Number(r.album_id),
+      id: Number(r.album_id),
+      title: r.title,
+      artist: r.artist || '',
+      artist_id: Number(r.artist_id || 0),
+      cover_url: r.cover_url || '',
+      release_date: r.release_date || '',
+      saved_at: Number(r.saved_at),
+    };
+  }
+
+  function getAlbumTracks(albumId) {
+    return stmtGetAlbumTracks.all(Number(albumId)).map(hydrateTrack);
+  }
+
   function unsaveAlbum(albumId) {
     const info = stmtDeleteSavedAlbum.run(Number(albumId));
     return info.changes > 0;
@@ -996,6 +1025,8 @@ export function createMusicDb(downloadsDir, mode = 'listener') {
     followArtist,
     unfollowArtist,
     getSavedAlbums,
+    getSavedAlbum,
+    getAlbumTracks,
     saveAlbum,
     unsaveAlbum,
     recordPlay,

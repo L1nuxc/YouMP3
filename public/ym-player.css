@@ -83,10 +83,12 @@
   border-radius: 0;
   gap: 0;
 }
-:where(.player-bar, .full-player-dialog, .queue-panel, .playlist-menu, .song-actions) button:hover {
+:is(.player-bar, .full-player-dialog, .queue-panel, .playlist-menu, .song-actions)
+  :where(button):hover:not(:disabled) {
   background: none;
   border-color: transparent;
   color: inherit;
+  box-shadow: none;
 }
 :where(.player-bar, .full-player-dialog, .queue-panel, .playlist-menu, .song-actions)
   button:disabled {
@@ -583,7 +585,11 @@
   color: var(--ym-muted);
 }
 .player-name-link:hover,
+.player-name-link:hover:not(:disabled),
 .expanded-metadata h1 a:hover {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
   text-decoration: underline;
   text-underline-offset: 3px;
   color: var(--ym-text);

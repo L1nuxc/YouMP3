@@ -616,3 +616,122 @@ test('getHomeFeed, getCatalogPlaylist, and getArtistMix return populated discove
   assert.equal(mix.artists[0].name, 'Echo');
   assert.equal(mix.tracks[0].id, 'dz:502');
 });
+
+test('personalized Russian home feed orders user preferred genres first and serves Russian curated playlists', async (t) => {
+  const bbtTrack = {
+    id: 8001,
+    title: 'Gimme The Loot',
+    duration: 185,
+    artist: { id: 14277587, name: 'Big Baby Tape' },
+    album: {
+      id: 9001,
+      title: 'Dragonborn',
+      cover_big: 'https://cdn-images.dzcdn.net/images/cover/b/500x500-000000-80-0-0.jpg',
+    },
+  };
+  const kizaruTrack = {
+    id: 8002,
+    title: 'Дежавю',
+    duration: 190,
+    artist: { id: 8687202, name: 'Kizaru' },
+    album: {
+      id: 9002,
+      title: 'Karmageddon',
+      cover_big: 'https://cdn-images.dzcdn.net/images/cover/c/500x500-000000-80-0-0.jpg',
+    },
+  };
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    const p = new URL(url).pathname;
+    if (p === '/artist/14277587/top') return Response.json({ data: [bbtTrack] });
+    if (p === '/artist/8687202/top') return Response.json({ data: [kizaruTrack] });
+    if (p === '/artist/14277587/related')
+      return Response.json({ data: [{ id: 8687202, name: 'Kizaru', nb_fan: 120000 }] });
+    if (p === '/artist/14277587/albums')
+      return Response.json({
+        data: [{ id: 9001, title: 'Dragonborn', release_date: '2018-11-16', record_type: 'album' }],
+      });
+    return Response.json({ data: [] });
+  });
+
+  const home = await getHomeFeed(0, {
+    userProfile: {
+      seedArtists: [{ id: 14277587, name: 'Big Baby Tape', weight: 5 }],
+      seedAlbumIds: [],
+      likedTrackIds: ['dz:8001'],
+    },
+  });
+  assert.equal(home.genres[0].id, 0);
+  assert.equal(home.genres[1].id, 116);
+  assert.equal(home.genres[1].preferred, true);
+  assert.ok(home.playlists.some((p) => p.title === 'Микс дня'));
+  assert.ok(home.playlists.some((p) => p.title === 'В стиле Big Baby Tape'));
+  assert.equal(home.albums[0].artist, 'Big Baby Tape');
+
+  const wave = await getCatalogPlaylist('ru:artist-wave:14277587');
+  assert.equal(wave.playlist.title, 'В стиле Big Baby Tape');
+  assert.ok(wave.tracks.length >= 1);
+});
+
+test('saving an album caches its tracks for offline opening', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'yoump3-album-offline-'));
+  const db = createMusicDb(dir);
+  const resolver = createAudioResolver({ db, cacheDir: path.join(dir, 'cache') });
+  try {
+    const handle = createMusicRouter({
+      db,
+      catalog: {
+        async getAlbum() {
+          throw new Error('Offline');
+        },
+      },
+      resolver,
+      lyrics: { getLyrics, updateLyricsOffset },
+    });
+
+    function runMockReq(method, urlStr, bodyObj) {
+      return new Promise((resolve, reject) => {
+        let status = 200;
+        const chunks = [];
+        const raw = bodyObj ? Buffer.from(JSON.stringify(bodyObj)) : null;
+        const req = {
+          method,
+          headers: {},
+          async *[Symbol.asyncIterator]() {
+            if (raw) yield raw;
+          },
+        };
+        const res = {
+          destroyed: false,
+          writeHead(s) {
+            status = s;
+          },
+          end(chunk) {
+            if (chunk) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+            resolve({ status, body: Buffer.concat(chunks).toString('utf8') });
+          },
+        };
+        handle(req, res, new URL(urlStr, 'http://localhost')).then((handled) => {
+          if (!handled) resolve({ handled: false });
+        }, reject);
+      });
+    }
+
+    const saveRes = await runMockReq('POST', '/api/music/albums/9001', {
+      album: { id: 9001, title: 'Dragonborn', artist: 'Big Baby Tape', artist_id: 14277587 },
+      tracks: [
+        { id: 'dz:8001', title: 'Gimme The Loot', artist: 'Big Baby Tape', artist_id: 14277587 },
+      ],
+    });
+    assert.equal(saveRes.status, 200);
+
+    const openRes = await runMockReq('GET', '/api/catalog/album/9001');
+    assert.equal(openRes.status, 200);
+    const opened = JSON.parse(openRes.body);
+    assert.equal(opened.offline, true);
+    assert.equal(opened.album.title, 'Dragonborn');
+    assert.equal(opened.tracks[0].id, 'dz:8001');
+  } finally {
+    db.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
