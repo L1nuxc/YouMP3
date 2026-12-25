@@ -33,13 +33,20 @@ const names = {
   help: 'circle-help',
   chevron: 'chevron-down',
 };
+export function resolveIconId(name) {
+  return names[name] || name || 'play';
+}
+export function iconMarkup(name) {
+  const id = resolveIconId(name);
+  return `<svg class="icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><use href="/lucide.svg#${id}"></use></svg>`;
+}
 export function createIcon(name) {
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
   svg.setAttribute('viewBox', '0 0 24 24');
   svg.setAttribute('aria-hidden', 'true');
   svg.classList.add('icon');
   const use = document.createElementNS(svg.namespaceURI, 'use');
-  use.setAttribute('href', '/lucide.svg#' + (names[name] || names.play));
+  use.setAttribute('href', '/lucide.svg#' + resolveIconId(name));
   svg.append(use);
   return svg;
 }

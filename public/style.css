@@ -2159,9 +2159,9 @@ footer {
     padding: 12px;
     gap: 0;
   }
-  .sidebar button > span:not([data-icon]),
-  .sidebar #count,
-  .sidebar #engine {
+  body:not(.music-platform) .sidebar button > span:not([data-icon]),
+  body:not(.music-platform) .sidebar #count,
+  body:not(.music-platform) .sidebar #engine {
     display: none;
   }
   .nav-divider {

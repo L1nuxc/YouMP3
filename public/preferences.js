@@ -8,6 +8,10 @@ const keys = new Set([
   'library-view',
   'collections',
   'play-queue',
+  'playback-listener',
+  'playback-studio',
+  'history-paused-listener',
+  'history-paused-studio',
   'repeat',
   'shuffle',
   'track-positions',
@@ -22,6 +26,10 @@ const keys = new Set([
   'discover-service',
   'download-format',
   'discover-format',
+  'app-mode',
+  'mode-chosen',
+  'sidebar-collapsed',
+  'music-crossfade',
 ]);
 const original = Storage.prototype.setItem;
 let snapshot = {},
@@ -29,6 +37,7 @@ let snapshot = {},
   chain = Promise.resolve(),
   loaded = false,
   warned = false;
+let restoring = false;
 async function remotePreferences() {
   const response = await fetch('/api/preferences');
   if (!response.ok) throw Error('Preferences unavailable');
@@ -49,8 +58,16 @@ window.yoump3ReloadPreferences = async () => {
 try {
   await window.yoump3ReloadPreferences();
 } catch {}
+// During a desktop restore the server replaces the preferences file. The old
+// renderer must not send its stale player position over the restored session.
+window.yoump3Restoring = (active) => {
+  restoring = active;
+  clearTimeout(timer);
+  if (!active) timer = setTimeout(flush, 1200);
+};
 function flush() {
   clearTimeout(timer);
+  if (restoring) return chain;
   chain = chain
     .catch(() => {})
     .then(async () => {
@@ -88,6 +105,10 @@ Storage.prototype.setItem = function (key, value) {
 };
 window.yoump3FlushPreferences = flush;
 window.addEventListener('pagehide', () => {
+  if (restoring) {
+    for (const key of keys) localStorage.removeItem(key);
+    return;
+  }
   window.dispatchEvent(new Event('yoump3-before-pagehide'));
   if (loaded)
     navigator.sendBeacon(

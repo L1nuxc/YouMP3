@@ -63,7 +63,7 @@ function animateLiquidBox(pill, from, to, axis = 'y') {
 }
 
 function measureRelative(container, el) {
-  if (!container || !el || container.offsetParent === null) return null;
+  if (!container || !el || !container.getClientRects().length) return null;
   const cr = container.getBoundingClientRect();
   const er = el.getBoundingClientRect();
   if (!er.width || !er.height) return null;
@@ -88,7 +88,7 @@ function createLiquidTracker(container, activeSelector, pillClass, axis, hostCla
   let pendingInstant = true;
 
   const measure = () => {
-    if (container.offsetParent === null) return { hidden: true };
+    if (!container.getClientRects().length) return { hidden: true };
     const active = container.querySelector(activeSelector);
     if (!active) return { missing: true };
     const next = measureRelative(container, active);

@@ -1,3 +1,4 @@
+import { artistKey } from './artist-search.js';
 import { createIcon as icon } from './icons.js';
 import { renderLibrary } from './library-view.js';
 const $ = (s) => document.querySelector(s),
@@ -71,6 +72,7 @@ export function ask(title, message, options = {}) {
       },
       { once: true },
     );
+    d.setAttribute('closedby', 'any');
     d.showModal();
     input?.focus();
   });
@@ -483,13 +485,14 @@ export function installWorkspace(ctx) {
     $('#import').value = '';
   };
   async function importFiles(files) {
+    const mode = document.body.dataset.mode;
     let good = 0;
     for (const f of files) {
       try {
         if (f.size > 200 * 1048576) throw Error(f.name + ': максимум 200 МБ');
         await api('/api/import?name=' + encodeURIComponent(f.name), {
           method: 'POST',
-          headers: { 'Content-Type': 'application/octet-stream' },
+          headers: { 'Content-Type': 'application/octet-stream', 'X-YouMP3-Mode': mode },
           body: f,
         });
         good++;
@@ -537,6 +540,7 @@ export function installWorkspace(ctx) {
     chip.classList.toggle('active', chip.dataset.filter === $('#filter').value);
   function getList() {
     const q = $('#search').value.toLocaleLowerCase(),
+      queryKey = artistKey(q),
       source = $('#filter').value;
     const list = live().filter((j) => {
       const m = ctx.music(j),
@@ -548,11 +552,12 @@ export function installWorkspace(ctx) {
         (!source || j.service === source) &&
         (!$('#favorites').checked || j.favorite) &&
         (!collection.value || colItems.includes(j.id)) &&
-        [j.title, j.artist, j.url, ...(j.tags || [])]
-          .filter(Boolean)
-          .join(' ')
-          .toLocaleLowerCase()
-          .includes(q) &&
+        ((queryKey && artistKey(j.artist || '').includes(queryKey)) ||
+          [j.title, j.artist, j.url, ...(j.tags || [])]
+            .filter(Boolean)
+            .join(' ')
+            .toLocaleLowerCase()
+            .includes(q)) &&
         (!filters.bpmMin || m.bpm >= +filters.bpmMin) &&
         (!filters.bpmMax || (m.bpm && m.bpm <= +filters.bpmMax)) &&
         (!filters.key || key.toLowerCase().includes(filters.key.toLowerCase())) &&
@@ -780,6 +785,7 @@ export function installWorkspace(ctx) {
   function renderQueue() {
     const pending = live().filter((j) => !['done', 'canceled'].includes(j.status));
     const activeCount = pending.filter((j) => j.status !== 'error').length;
+    document.body.classList.toggle('has-downloads', pending.length > 0);
     const nextQueueSig = JSON.stringify([
       activeCount,
       pending.map((j) => [j.id, j.status, Math.round(j.progress || 0), j.title, j.url, j.error]),
@@ -790,7 +796,7 @@ export function installWorkspace(ctx) {
     const fragment = document.createDocumentFragment();
     if (!pending.length)
       fragment.append(
-        el('p', 'Очередь свободна. Найдите трек или вставьте ссылку.', 'queue-empty'),
+        el('p', 'Загрузок пока нет. Добавьте ссылку в разделе «Скачать».', 'queue-empty'),
       );
     for (const j of pending) {
       const row = el('div', undefined, 'queue-item'),
@@ -961,7 +967,7 @@ export function installWorkspace(ctx) {
       const id = read('last-track', null),
         j = job(id);
       if (j) ctx.restore(j, positionByTrack[id] || 0);
-      if (!read('intro-complete', false))
+      if (!document.body.classList.contains('music-platform') && !read('intro-complete', false))
         setTimeout(() => {
           if (!read('intro-complete', false)) showIntro();
         }, 400);
@@ -970,6 +976,7 @@ export function installWorkspace(ctx) {
   }
   function enqueue(j) {
     if (j.status !== 'done') return;
+    if (ctx.enqueueTrack?.(j)) return;
     const current = ctx.playing();
     if (j.id === current) {
       toast('Этот трек уже играет');
@@ -1001,7 +1008,8 @@ export function installWorkspace(ctx) {
     }
     ab = { a: null, b: null, on: false };
     write('last-track', j.id);
-    await ctx.play(j);
+    const byId = new Map(live().map((item) => [item.id, item]));
+    await ctx.play(j, queue.map((id) => byId.get(id)).filter(Boolean));
     syncPlayer();
   }
   function adjacent(direction, ended = false) {
@@ -1468,7 +1476,8 @@ export function installWorkspace(ctx) {
     }
   }
   function clearOnline() {
-    if (online) ab = { a: null, b: null, on: false };
+    if (!online) return;
+    ab = { a: null, b: null, on: false };
     onlineToken++;
     widget?.pause();
     widget = null;
@@ -1479,7 +1488,11 @@ export function installWorkspace(ctx) {
     $('.online-volume')?.remove();
     const j = job(ctx.playing());
     if (j) ctx.playerInfo(j);
-    else ctx.clearPlaying();
+    else {
+      // Reset only the embed labels. A catalog stream may own the audio element.
+      $('#player-title').textContent = 'Выберите трек';
+      $('#player-artist').textContent = '';
+    }
     $('#player-favorite').disabled = !j;
     $('#player-trim').disabled = !j;
     $('#volume').value = ctx.audio.volume;
@@ -1507,7 +1520,7 @@ export function installWorkspace(ctx) {
     const sidebarWidth =
       Number.parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--sidebar')) ||
       216;
-    const max = Math.min(500, innerWidth - sidebarWidth - 320),
+    const max = Math.min(500, innerWidth - sidebarWidth - 620),
       v = Math.max(240, Math.min(Math.max(240, max), width));
     document.documentElement.style.setProperty('--panel', v + 'px');
     if (persist) {
@@ -1543,26 +1556,39 @@ export function installWorkspace(ctx) {
       setWidth(panel.clientWidth + (e.key === 'ArrowLeft' ? 20 : -20), true);
     }
   };
+  const collapse = $('#toggle-context-panel');
   const syncPanelInert = () => {
-    const narrow = innerWidth <= 820;
-    const wide = document.body.classList.contains('wide-workspace');
-    const collapsed = document.body.classList.contains('panel-collapsed');
-    const drawerOpen = document.body.classList.contains('inspector-drawer');
-    panel.inert = narrow ? !drawerOpen : wide || collapsed;
-    collapse.tabIndex = wide ? -1 : 0;
+    const narrow = innerWidth <= 1110;
+    const { mode, page, studioView } = document.body.dataset;
+    const library = page === 'library' || page === 'favorites';
+    const wide =
+      mode === 'listener' ||
+      page === 'settings' ||
+      (library && studioView === 'catalog') ||
+      (!library && page !== 'download' && !document.body.classList.contains('has-downloads'));
+    panel.hidden = wide;
+    resize.hidden = wide;
+    const visible =
+      !wide &&
+      (narrow
+        ? document.body.classList.contains('inspector-drawer')
+        : !document.body.classList.contains('panel-hidden'));
+    panel.inert = !visible;
+    collapse.hidden = wide;
+    collapse.classList.toggle('active', visible);
+    collapse.setAttribute('aria-expanded', String(visible));
   };
-  const collapse = iconButton('arrow', 'Свернуть правую панель', () => {
-    document.body.classList.toggle('panel-collapsed');
-    write('panel-collapsed', document.body.classList.contains('panel-collapsed'));
-    syncPanelInert();
+  document.addEventListener('pointerdown', (e) => {
+    if (!e.target.closest('#context-panel,#toggle-context-panel,dialog,[popover],.panel-resizer'))
+      document.body.classList.remove('inspector-drawer');
   });
-  collapse.classList.add('panel-collapse');
-  collapse.prepend(el('span', 'Панель'));
-  $('.titlebar').append(collapse);
-  document.body.classList.toggle('panel-collapsed', read('panel-collapsed', false));
+  collapse.onclick = () => {
+    document.body.classList.toggle(innerWidth <= 1110 ? 'inspector-drawer' : 'panel-hidden');
+    syncPanelInert();
+  };
   new MutationObserver(syncPanelInert).observe(document.body, {
     attributes: true,
-    attributeFilter: ['class'],
+    attributeFilter: ['class', 'data-mode', 'data-page', 'data-studio-view'],
   });
   window.addEventListener('resize', syncPanelInert);
   syncPanelInert();
@@ -1634,6 +1660,7 @@ export function installWorkspace(ctx) {
     d.addEventListener('close', () => d.remove(), { once: true });
     document.body.append(d);
     draw();
+    d.setAttribute('closedby', 'any');
     d.showModal();
   }
   const settings = $('.settings-card'),
@@ -1642,7 +1669,7 @@ export function installWorkspace(ctx) {
     el('h2', 'Библиотека и резервная копия'),
     el(
       'p',
-      'Копия включает аудио, теги, избранное и анализ. Восстановление добавляет отсутствующие треки.',
+      'Копия сохраняет музыку и настройки обоих режимов, плейлисты, избранное, альбомы и подписки. При восстановлении настройки заменяются. Существующие плейлисты сохраняются. История и кеш не копируются.',
     ),
   );
   const storageInfo = el(
@@ -1665,6 +1692,16 @@ export function installWorkspace(ctx) {
     await ctx.refresh();
     if (r.warnings.length) toast(r.warnings.join('. '));
   }
+  const restoredNotice = sessionStorage.getItem('yoump3-restore-notice');
+  if (restoredNotice) {
+    sessionStorage.removeItem('yoump3-restore-notice');
+    try {
+      const result = JSON.parse(restoredNotice);
+      toast(
+        `Восстановлено файлов — ${result.files}. Добавлено записей в коллекции — ${result.collections}.`,
+      );
+    } catch {}
+  }
   const storageActions = el('div', undefined, 'settings-actions');
   storageActions.append(
     button(
@@ -1684,14 +1721,23 @@ export function installWorkspace(ctx) {
       guard(async () => {
         if (!window.desktop?.restoreBackup)
           return toast('Восстановление доступно в приложении Windows.');
+        ctx.pausePlayback?.();
         ctx.audio.pause();
         clearOnline();
         window.dispatchEvent(new CustomEvent('yoump3-audio-start', { detail: 'backup' }));
         await window.yoump3FlushPreferences?.();
-        const r = await window.desktop.restoreBackup();
+        window.yoump3Restoring?.(true);
+        let r;
+        try {
+          r = await window.desktop.restoreBackup();
+        } finally {
+          if (!r) window.yoump3Restoring?.(false);
+        }
         if (r) {
-          toast('Восстановлено треков: ' + r.count);
-          await window.yoump3ReloadPreferences?.();
+          sessionStorage.setItem(
+            'yoump3-restore-notice',
+            JSON.stringify({ files: r.count, collections: r.collections || 0 }),
+          );
           location.reload();
         }
       }),
@@ -1750,6 +1796,7 @@ export function installWorkspace(ctx) {
         d.append(trashActions);
         d.addEventListener('close', () => d.remove(), { once: true });
         document.body.append(d);
+        d.setAttribute('closedby', 'any');
         d.showModal();
       }),
     ),
@@ -1780,7 +1827,8 @@ export function installWorkspace(ctx) {
     const d = el('dialog', undefined, 'shortcuts-dialog');
     d.append(el('h2', 'Горячие клавиши'));
     for (const [key, label] of [
-      ['Пробел', 'Воспроизведение / пауза'],
+      ['Пробел или K', 'Воспроизведение / пауза'],
+      ['Ctrl + K', 'Перейти к поиску музыки'],
       ['← →', 'Перемотка (шаг задаётся в настройках)'],
       ['Shift + ← →', 'Перемотка на 15 секунд'],
       ['↑ ↓', 'Громкость ±5%'],
@@ -1798,6 +1846,7 @@ export function installWorkspace(ctx) {
     d.append(shortcutActions);
     d.addEventListener('close', () => d.remove(), { once: true });
     document.body.append(d);
+    d.setAttribute('closedby', 'any');
     d.showModal();
   }
   document.addEventListener(
@@ -1812,19 +1861,38 @@ export function installWorkspace(ctx) {
       )
         return;
       const editing = e.target.matches('input,textarea,select') || e.target.isContentEditable;
+      if ((e.ctrlKey || e.metaKey) && e.code === 'KeyK' && !e.altKey) {
+        e.preventDefault();
+        ctx.openCatalog();
+        if ($('#catalog-mode-box').hidden) $('[data-search-source=catalog]').click();
+        const input = $('#catalog-search-input');
+        input.focus();
+        input.select();
+        return;
+      }
       if ((e.ctrlKey || e.metaKey) && e.code === 'KeyF') {
         const currentPage = ctx.pageName();
         if (currentPage === 'discover') {
           e.preventDefault();
-          $('#discover-query').focus();
+          $($('#catalog-mode-box').hidden ? '#discover-query' : '#catalog-search-input').focus();
         } else if (currentPage === 'library' || currentPage === 'favorites') {
           e.preventDefault();
-          $('#search').focus();
+          $(
+            document.body.dataset.mode === 'listener' ||
+              document.body.dataset.studioView === 'catalog'
+              ? '#listener-library-search'
+              : '#search',
+          ).focus();
         }
         return;
       }
-      if (!ctx.playing() && !isSoundCloud() && e.key !== '?') return;
       if (editing || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (!online && ctx.handlePlayerKey?.(e, read('seek-step', 5))) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        return;
+      }
+      if (!ctx.playing() && !isSoundCloud() && e.key !== '?') return;
       let handled = true;
       switch (e.code) {
         case 'Space':

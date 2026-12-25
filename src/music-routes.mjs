@@ -1,0 +1,622 @@
+import { Readable } from 'node:stream';
+
+const COVER_ALLOWLIST = [
+  'https://e-cdns-images.dzcdn.net/',
+  'https://cdns-images.dzcdn.net/',
+  'https://cdn-images.dzcdn.net/',
+  'https://api.deezer.com/',
+  'https://i.ytimg.com/',
+  'https://lh3.googleusercontent.com/',
+  'https://i1.sndcdn.com/',
+];
+
+function json(res, status, data) {
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+  res.end(JSON.stringify(data));
+}
+
+async function bodyJSON(req, limit = 262144, { optional = false } = {}) {
+  let size = 0;
+  const chunks = [];
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > limit) throw Object.assign(new Error('Слишком большой запрос'), { status: 413 });
+    chunks.push(chunk);
+  }
+  const raw = Buffer.concat(chunks);
+  if (!raw.length && optional) return {};
+  try {
+    const b = JSON.parse(raw);
+    if (!b || typeof b !== 'object' || Array.isArray(b)) throw new Error();
+    return b;
+  } catch {
+    throw Object.assign(new Error('Ожидается объект JSON'), { status: 400 });
+  }
+}
+
+function decodeSegment(raw) {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    throw Object.assign(new Error('Некорректный идентификатор'), { status: 400 });
+  }
+}
+
+function isAllowedCoverUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string') return false;
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.port) {
+    return false;
+  }
+  return COVER_ALLOWLIST.some((prefix) => parsed.href.startsWith(prefix));
+}
+
+export function createMusicRouter({
+  db,
+  catalog,
+  resolver,
+  lyrics,
+  jobs,
+  downloads,
+  enqueueDownload,
+  settings,
+}) {
+  async function resolveTrackRecord(id, bodyTrack = null, searchParams = null) {
+    if (bodyTrack && typeof bodyTrack === 'object') {
+      const normalized = { ...bodyTrack, id: bodyTrack.id || id };
+      return db.upsertTrack(normalized);
+    }
+    const existing = db.getTrack(id);
+    if (existing) return existing;
+
+    if (searchParams) {
+      const title = searchParams.get('title') || '';
+      const artist = searchParams.get('artist') || '';
+      const album = searchParams.get('album') || '';
+      const duration = Number(searchParams.get('duration') || 0);
+      const sourceUrl = searchParams.get('source_url') || '';
+      if (title || sourceUrl) {
+        const source = id.startsWith('dz:')
+          ? 'deezer'
+          : id.startsWith('sc:')
+            ? 'soundcloud'
+            : id.startsWith('yt:')
+              ? 'youtube'
+              : sourceUrl.includes('soundcloud.com')
+                ? 'soundcloud'
+                : 'youtube';
+        return db.upsertTrack({
+          id,
+          source,
+          deezer_id: id.startsWith('dz:') ? Number(id.slice(3)) || 0 : 0,
+          title: title || 'Без названия',
+          artist,
+          album,
+          duration_sec: Number.isFinite(duration) ? duration : 0,
+          source_url: sourceUrl,
+        });
+      }
+    }
+
+    if (id.startsWith('dz:') && catalog?.getTrack) {
+      try {
+        const fetched = await catalog.getTrack(id.slice(3));
+        if (fetched) return db.upsertTrack(fetched);
+      } catch {}
+    }
+    return null;
+  }
+
+  return async function handleMusicRequest(req, res, u) {
+    const pathname = u.pathname;
+    if (!pathname.startsWith('/api/catalog/') && !pathname.startsWith('/api/music/')) {
+      return false;
+    }
+
+    if (pathname === '/api/catalog/search') {
+      if (req.method !== 'GET') return (json(res, 405, { error: 'Метод не поддерживается' }), true);
+      const q = (u.searchParams.get('q') || '').trim();
+      const type = u.searchParams.get('type') || 'all';
+      if (q.length >= 2 && u.searchParams.get('record') !== '0') {
+        db.recordSearch(q);
+      }
+      const result = await catalog.searchCatalog(q, type);
+      json(res, 200, result);
+      return true;
+    }
+
+    if (pathname === '/api/catalog/charts') {
+      if (req.method !== 'GET') return (json(res, 405, { error: 'Метод не поддерживается' }), true);
+      const result = await catalog.getCharts();
+      json(res, 200, result);
+      return true;
+    }
+
+    const artistCatalogMatch = pathname.match(/^\/api\/catalog\/artist\/([^/]+)$/);
+    if (artistCatalogMatch) {
+      if (req.method !== 'GET') return (json(res, 405, { error: 'Метод не поддерживается' }), true);
+      const artistId = decodeSegment(artistCatalogMatch[1]);
+      const result = await catalog.getArtist(artistId);
+      json(res, 200, result);
+      return true;
+    }
+
+    const albumCatalogMatch = pathname.match(/^\/api\/catalog\/album\/([^/]+)$/);
+    if (albumCatalogMatch) {
+      if (req.method !== 'GET') return (json(res, 405, { error: 'Метод не поддерживается' }), true);
+      const albumId = decodeSegment(albumCatalogMatch[1]);
+      const result = await catalog.getAlbum(albumId);
+      json(res, 200, result);
+      return true;
+    }
+
+    const trackCatalogMatch = pathname.match(/^\/api\/catalog\/track\/([^/]+)$/);
+    if (trackCatalogMatch) {
+      if (req.method !== 'GET') return (json(res, 405, { error: 'Метод не поддерживается' }), true);
+      const trackId = decodeSegment(trackCatalogMatch[1]);
+      const result = await catalog.getTrack(trackId);
+      json(res, 200, result);
+      return true;
+    }
+
+    if (pathname === '/api/music/prepare') {
+      if (req.method !== 'POST')
+        return (json(res, 405, { error: 'Метод не поддерживается' }), true);
+      const body = await bodyJSON(req);
+      if (!Array.isArray(body.tracks)) {
+        json(res, 400, { error: 'Ожидается массив tracks' });
+        return true;
+      }
+      resolver.prepareTracks(body.tracks);
+      json(res, 202, { ok: true });
+      return true;
+    }
+
+    const streamMatch = pathname.match(/^\/api\/music\/stream\/([^/]+)$/);
+    if (streamMatch) {
+      if (!['GET', 'HEAD'].includes(req.method)) {
+        json(res, 405, { error: 'Метод не поддерживается' });
+        return true;
+      }
+      const id = decodeSegment(streamMatch[1]);
+      const track = await resolveTrackRecord(id, null, u.searchParams);
+      if (!track) {
+        json(res, 404, { error: 'Трек не найден' });
+        return true;
+      }
+      await resolver.streamTrack(req, res, track, {
+        refresh: u.searchParams.get('refresh') === '1',
+      });
+      return true;
+    }
+
+    const sourcesMatch = pathname.match(/^\/api\/music\/sources\/([^/]+)$/);
+    if (sourcesMatch) {
+      const id = decodeSegment(sourcesMatch[1]);
+      if (req.method === 'GET') {
+        const track = await resolveTrackRecord(id, null, u.searchParams);
+        if (!track) {
+          json(res, 404, { error: 'Трек не найден' });
+          return true;
+        }
+        const candidates = await resolver.listCandidates(track);
+        json(res, 200, { candidates });
+        return true;
+      }
+      if (req.method === 'POST') {
+        const body = await bodyJSON(req);
+        const track = await resolveTrackRecord(id, body.track, u.searchParams);
+        if (!track) {
+          json(res, 404, { error: 'Трек не найден' });
+          return true;
+        }
+        await resolver.setOverride(track, body);
+        json(res, 200, { ok: true });
+        return true;
+      }
+      json(res, 405, { error: 'Метод не поддерживается' });
+      return true;
+    }
+
+    const downloadMatch = pathname.match(/^\/api\/music\/download\/([^/]+)$/);
+    if (downloadMatch) {
+      if (req.method !== 'POST')
+        return (json(res, 405, { error: 'Метод не поддерживается' }), true);
+      const id = decodeSegment(downloadMatch[1]);
+      const body = await bodyJSON(req, 262144, { optional: true });
+      const track = await resolveTrackRecord(id, body.track, u.searchParams);
+      if (!track) {
+        json(res, 404, { error: 'Трек не найден' });
+        return true;
+      }
+      if (typeof enqueueDownload !== 'function') {
+        json(res, 501, { error: 'Загрузка недоступна' });
+        return true;
+      }
+
+      let pageUrl = '';
+      let service = 'youtube';
+      if (
+        track.source === 'soundcloud' ||
+        String(track.source_url || '')
+          .toLowerCase()
+          .includes('soundcloud.com')
+      ) {
+        pageUrl = track.source_url;
+        service = 'soundcloud';
+      } else if (
+        track.source === 'youtube' &&
+        /^https:\/\/(?:www\.|m\.|music\.)?youtube\.com\/watch\?v=/.test(track.source_url || '')
+      ) {
+        pageUrl = track.source_url;
+        service = 'youtube';
+      } else {
+        const mapping = (await resolver.resolveTrack(track)) || db.getMapping(track.id);
+        pageUrl = mapping?.page_url || track.source_url || '';
+        service = mapping?.provider === 'soundcloud' ? 'soundcloud' : 'youtube';
+      }
+
+      if (!pageUrl) {
+        json(res, 404, { error: 'Не удалось найти источник для скачивания' });
+        return true;
+      }
+
+      const enqueued = await enqueueDownload({
+        url: pageUrl,
+        service,
+        format: body.format || 'mp3',
+        quality: String(body.quality || '320'),
+        title: track.title,
+        artist: track.artist,
+        album: track.album,
+        coverUrl: track.cover_url,
+        catalogTrackId: track.id,
+      });
+      const jobId = typeof enqueued === 'string' ? enqueued : enqueued?.id;
+      if (jobId) db.setTrackJobId(track.id, jobId);
+      json(res, 202, { id: jobId, duplicate: Boolean(enqueued?.duplicate) });
+      return true;
+    }
+
+    const lyricsMatch = pathname.match(/^\/api\/music\/lyrics\/([^/]+)$/);
+    if (lyricsMatch) {
+      const id = decodeSegment(lyricsMatch[1]);
+      if (req.method === 'GET') {
+        const track = await resolveTrackRecord(id, null, u.searchParams);
+        if (!track) {
+          json(res, 404, { error: 'Трек не найден' });
+          return true;
+        }
+        const result = await lyrics.getLyrics(db, track, {
+          force: u.searchParams.get('force') === '1',
+        });
+        json(res, 200, result);
+        return true;
+      }
+      if (req.method === 'PATCH') {
+        const body = await bodyJSON(req);
+        const updated = lyrics.updateLyricsOffset(db, id, body.offset_ms);
+        json(res, 200, updated);
+        return true;
+      }
+      json(res, 405, { error: 'Метод не поддерживается' });
+      return true;
+    }
+
+    if (pathname === '/api/music/library') {
+      if (req.method !== 'GET') return (json(res, 405, { error: 'Метод не поддерживается' }), true);
+      json(res, 200, {
+        favorites: db.getFavorites(),
+        savedTracks: db.getSavedTracks(),
+        playlists: db.getPlaylists(),
+        savedAlbums: db.getSavedAlbums(),
+        followedArtists: db.getFollowedArtists(),
+        history: db.getHistory(),
+        searchHistory: db.getSearchHistory(),
+        cachedIds: db.getCachedTrackIds(),
+      });
+      return true;
+    }
+
+    const savedMatch = pathname.match(/^\/api\/music\/saved\/([^/]+)$/);
+    if (savedMatch && ['POST', 'DELETE'].includes(req.method)) {
+      const id = decodeSegment(savedMatch[1]);
+      const saving = req.method === 'POST';
+      const track = saving ? (await bodyJSON(req)).track : { id };
+      if (!id || track?.id !== id || (saving && !track.title)) {
+        json(res, 400, { error: 'Не удалось определить трек' });
+        return true;
+      }
+      db.setSavedTrack(track, saving);
+      json(res, 200, { ok: true });
+      return true;
+    }
+
+    const favMatch = pathname.match(/^\/api\/music\/favorites\/([^/]+)$/);
+    if (favMatch) {
+      const id = decodeSegment(favMatch[1]);
+      if (req.method === 'POST') {
+        const body = await bodyJSON(req, 262144, { optional: true });
+        const track = await resolveTrackRecord(id, body.track, u.searchParams);
+        if (!track) {
+          json(res, 404, { error: 'Трек не найден' });
+          return true;
+        }
+        const updated = db.setFavorite(track.id, true);
+        json(res, 200, updated);
+        return true;
+      }
+      if (req.method === 'DELETE') {
+        const updated = db.setFavorite(id, false);
+        json(res, 200, updated || { ok: true, id, is_favorite: false });
+        return true;
+      }
+      json(res, 405, { error: 'Метод не поддерживается' });
+      return true;
+    }
+
+    if (pathname === '/api/music/playlists') {
+      if (req.method === 'GET') {
+        json(res, 200, db.getPlaylists());
+        return true;
+      }
+      if (req.method === 'POST') {
+        const body = await bodyJSON(req);
+        if (!String(body.title || '').trim()) {
+          json(res, 400, { error: 'Укажите название плейлиста' });
+          return true;
+        }
+        const created = db.createPlaylist({
+          title: body.title,
+          description: body.description || '',
+          cover_url: body.cover_url || '',
+          tracks: Array.isArray(body.tracks) ? body.tracks : [],
+          trackIds: Array.isArray(body.trackIds) ? body.trackIds : [],
+        });
+        json(res, 201, created);
+        return true;
+      }
+      json(res, 405, { error: 'Метод не поддерживается' });
+      return true;
+    }
+
+    const playlistItemMatch = pathname.match(/^\/api\/music\/playlists\/([^/]+)$/);
+    if (playlistItemMatch) {
+      const playlistId = decodeSegment(playlistItemMatch[1]);
+      if (req.method === 'PATCH') {
+        const body = await bodyJSON(req);
+        const updated = db.updatePlaylist(playlistId, body);
+        if (!updated) {
+          json(res, 404, { error: 'Плейлист не найден' });
+          return true;
+        }
+        json(res, 200, updated);
+        return true;
+      }
+      if (req.method === 'DELETE') {
+        const deleted = db.deletePlaylist(playlistId);
+        if (!deleted) {
+          json(res, 404, { error: 'Плейлист не найден' });
+          return true;
+        }
+        json(res, 200, { ok: true });
+        return true;
+      }
+      json(res, 405, { error: 'Метод не поддерживается' });
+      return true;
+    }
+
+    const playlistTracksAddMatch = pathname.match(/^\/api\/music\/playlists\/([^/]+)\/tracks$/);
+    if (playlistTracksAddMatch) {
+      if (req.method === 'PATCH') {
+        const { trackId, targetId } = await bodyJSON(req);
+        if (typeof trackId !== 'string' || typeof targetId !== 'string')
+          return (json(res, 400, { error: 'Укажите трек и новое место в списке.' }), true);
+        const updated = db.movePlaylistTrack(
+          decodeSegment(playlistTracksAddMatch[1]),
+          trackId,
+          targetId,
+        );
+        if (!updated)
+          return (
+            json(res, 409, { error: 'Состав плейлиста изменился. Повторите перемещение.' }),
+            true
+          );
+        json(res, 200, updated);
+        return true;
+      }
+      if (req.method !== 'POST')
+        return (json(res, 405, { error: 'Метод не поддерживается' }), true);
+      const playlistId = decodeSegment(playlistTracksAddMatch[1]);
+      const body = await bodyJSON(req);
+      const trackInput = body.track || body.trackId;
+      if (!trackInput) {
+        json(res, 400, { error: 'Укажите трек для добавления' });
+        return true;
+      }
+      const updated = db.addTrackToPlaylist(playlistId, trackInput);
+      if (!updated) {
+        json(res, 404, { error: 'Плейлист не найден' });
+        return true;
+      }
+      json(res, 200, updated);
+      return true;
+    }
+
+    const playlistTrackDelMatch = pathname.match(
+      /^\/api\/music\/playlists\/([^/]+)\/tracks\/([^/]+)$/,
+    );
+    if (playlistTrackDelMatch) {
+      if (req.method !== 'DELETE') {
+        json(res, 405, { error: 'Метод не поддерживается' });
+        return true;
+      }
+      const playlistId = decodeSegment(playlistTrackDelMatch[1]);
+      const trackId = decodeSegment(playlistTrackDelMatch[2]);
+      const updated = db.removeTrackFromPlaylist(playlistId, trackId);
+      if (!updated) {
+        json(res, 404, { error: 'Плейлист не найден' });
+        return true;
+      }
+      json(res, 200, updated);
+      return true;
+    }
+
+    const albumSaveMatch = pathname.match(/^\/api\/music\/albums\/([^/]+)$/);
+    if (albumSaveMatch) {
+      const albumId = Number(decodeSegment(albumSaveMatch[1]));
+      if (!Number.isFinite(albumId) || albumId <= 0) {
+        json(res, 400, { error: 'Некорректный ID альбома' });
+        return true;
+      }
+      if (req.method === 'POST') {
+        const body = await bodyJSON(req, 262144, { optional: true });
+        let albumData = body.album;
+        if (!albumData && catalog?.getAlbum) {
+          try {
+            albumData = (await catalog.getAlbum(albumId))?.album;
+          } catch {}
+        }
+        const saved = db.saveAlbum({ ...(albumData || {}), album_id: albumId });
+        json(res, 200, saved);
+        return true;
+      }
+      if (req.method === 'DELETE') {
+        db.unsaveAlbum(albumId);
+        json(res, 200, { ok: true });
+        return true;
+      }
+      json(res, 405, { error: 'Метод не поддерживается' });
+      return true;
+    }
+
+    const artistFollowMatch = pathname.match(/^\/api\/music\/artists\/([^/]+)$/);
+    if (artistFollowMatch) {
+      const artistId = Number(decodeSegment(artistFollowMatch[1]));
+      if (!Number.isFinite(artistId) || artistId <= 0) {
+        json(res, 400, { error: 'Некорректный ID исполнителя' });
+        return true;
+      }
+      if (req.method === 'POST') {
+        const body = await bodyJSON(req, 262144, { optional: true });
+        let artistData = body.artist;
+        if (!artistData && catalog?.getArtist) {
+          try {
+            artistData = (await catalog.getArtist(artistId))?.artist;
+          } catch {}
+        }
+        const followed = db.followArtist({ ...(artistData || {}), artist_id: artistId });
+        json(res, 200, followed);
+        return true;
+      }
+      if (req.method === 'DELETE') {
+        db.unfollowArtist(artistId);
+        json(res, 200, { ok: true });
+        return true;
+      }
+      json(res, 405, { error: 'Метод не поддерживается' });
+      return true;
+    }
+
+    if (pathname === '/api/music/history') {
+      if (req.method === 'POST') {
+        const body = await bodyJSON(req);
+        const trackInput = body.track || body.trackId;
+        if (!trackInput) {
+          json(res, 400, { error: 'Укажите трек' });
+          return true;
+        }
+        const recorded = db.recordPlay(trackInput);
+        json(res, 200, recorded);
+        return true;
+      }
+      if (req.method === 'DELETE') {
+        db.clearHistory();
+        json(res, 200, { ok: true });
+        return true;
+      }
+      json(res, 405, { error: 'Метод не поддерживается' });
+      return true;
+    }
+
+    if (pathname === '/api/music/search-history') {
+      if (req.method !== 'DELETE')
+        return (json(res, 405, { error: 'Метод не поддерживается' }), true);
+      const q = u.searchParams.get('q');
+      if (q !== null) db.removeSearchHistory(q);
+      else db.clearSearchHistory();
+      json(res, 200, { ok: true });
+      return true;
+    }
+
+    if (pathname === '/api/music/cache') {
+      if (req.method !== 'GET') return (json(res, 405, { error: 'Метод не поддерживается' }), true);
+      json(res, 200, resolver.cacheStats());
+      return true;
+    }
+
+    if (pathname === '/api/music/cache/clear') {
+      if (req.method !== 'POST')
+        return (json(res, 405, { error: 'Метод не поддерживается' }), true);
+      const result = await resolver.clearCache();
+      json(res, 200, result);
+      return true;
+    }
+
+    if (pathname === '/api/music/cover-proxy') {
+      if (!['GET', 'HEAD'].includes(req.method)) {
+        json(res, 405, { error: 'Метод не поддерживается' });
+        return true;
+      }
+      const target = u.searchParams.get('url') || '';
+      if (!isAllowedCoverUrl(target)) {
+        json(res, 400, { error: 'Недопустимый URL обложки' });
+        return true;
+      }
+      const upstream = await fetch(target, {
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!isAllowedCoverUrl(upstream.url || target)) {
+        await upstream.body?.cancel().catch(() => {});
+        json(res, 403, { error: 'Недопустимый редирект обложки' });
+        return true;
+      }
+      if (!upstream.ok) {
+        await upstream.body?.cancel().catch(() => {});
+        json(res, upstream.status === 404 ? 404 : 502, { error: 'Не удалось загрузить обложку' });
+        return true;
+      }
+      const contentType = upstream.headers.get('content-type') || 'image/jpeg';
+      if (!contentType.toLowerCase().startsWith('image/')) {
+        await upstream.body?.cancel().catch(() => {});
+        json(res, 415, { error: 'Ответ не является изображением' });
+        return true;
+      }
+      const headers = {
+        'Content-Type': contentType,
+        'Cache-Control': 'public, max-age=86400',
+      };
+      const contentLength = upstream.headers.get('content-length');
+      if (contentLength) headers['Content-Length'] = contentLength;
+      res.writeHead(200, headers);
+      if (req.method === 'HEAD' || !upstream.body) {
+        res.end();
+        return true;
+      }
+      const stream = Readable.fromWeb(upstream.body);
+      stream.on('error', () => {
+        if (!res.destroyed) res.destroy();
+      });
+      res.on('close', () => stream.destroy());
+      stream.pipe(res);
+      return true;
+    }
+
+    return false;
+  };
+}

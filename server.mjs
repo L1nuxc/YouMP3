@@ -30,15 +30,24 @@ import { safeName, rangeHeader } from './src/media.mjs';
 import { searchOptions, startSearch } from './src/search.mjs';
 import { waveform } from './src/waveform.mjs';
 import { Worker } from 'node:worker_threads';
-import { createReadStream, constants as fsConstants } from 'node:fs';
+import { createReadStream, existsSync, constants as fsConstants } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { validate, conversionArgs, encodeArgs } from './src/options.mjs';
+import { createMusicDb } from './src/music-db.mjs';
+import { exportCollections, importCollections } from './src/music-backup.mjs';
+import * as catalog from './src/catalog.mjs';
+import { createAudioResolver } from './src/fast-resolver.mjs';
+import * as lyrics from './src/lyrics.mjs';
+import { createMusicRouter } from './src/music-routes.mjs';
 const root = path.dirname(fileURLToPath(import.meta.url)),
   downloads = process.env.YOUMP3_DOWNLOADS || path.join(root, 'downloads');
 await mkdir(downloads, { recursive: true });
 const ytdlp = process.env.YTDLP_PATH || path.join(root, 'tools', 'yt-dlp.exe');
-const ffmpeg = process.env.FFMPEG_PATH || 'ffmpeg';
+const bundledFfmpeg = path.join(root, 'tools', 'ffmpeg.exe');
+const ffmpeg =
+  process.env.FFMPEG_PATH ||
+  (process.platform === 'win32' && existsSync(bundledFfmpeg) ? bundledFfmpeg : 'ffmpeg');
 const settingsPath = path.join(downloads, 'settings.json');
 const preferencesPath = path.join(downloads, 'preferences.json');
 const indexPath = path.join(downloads, 'library.json');
@@ -74,8 +83,12 @@ function stopWorker(worker) {
   worker.terminate().catch(() => {});
 }
 export function stopWorkers() {
+  for (const profile of Object.values(profiles)) profile.resolver.close();
   for (const child of children) terminateProcess(child);
   for (const worker of workers) stopWorker(worker);
+  try {
+    for (const profile of Object.values(profiles)) profile.db.close();
+  } catch {}
 }
 let preferences = loadedPreferences;
 let startupDirty = false;
@@ -141,6 +154,79 @@ if (orphanDirs.length) {
   );
 }
 if (startupDirty) await persist();
+// Keep the pre-existing music database for listeners. Studio files retain their paths.
+function createProfile(mode, dir) {
+  const db = createMusicDb(dir, mode);
+  const resolver = createAudioResolver({
+    db,
+    cacheDir: path.join(dir, mode === 'studio' ? 'audio-cache-studio' : 'audio-cache'),
+    ffmpeg,
+    ytdlp,
+    nodeBin: process.env.YOUMP3_NODE || 'node',
+  });
+  const handle = createMusicRouter({
+    db,
+    catalog,
+    resolver,
+    lyrics,
+    jobs,
+    downloads,
+    settings,
+    enqueueDownload: (options) => enqueueCatalogDownload({ ...options, mode }),
+  });
+  return { db, resolver, handle };
+}
+const profiles = {
+  listener: createProfile('listener', downloads),
+  studio: createProfile('studio', downloads),
+};
+if (process.env.YOUMP3_SEARCH_PLUGINS)
+  profiles[preferences['app-mode'] === 'studio' ? 'studio' : 'listener'].resolver.warmup();
+
+const legacyListenerJobs = profiles.listener.db.linkedJobIds();
+function jobMode(job) {
+  return job.libraryMode || (legacyListenerJobs.has(job.id) ? 'listener' : 'studio');
+}
+async function enqueueCatalogDownload({
+  mode,
+  url,
+  service,
+  format = 'mp3',
+  quality = '320',
+  title,
+  artist,
+  album,
+}) {
+  const options = validate({ url, service, format, quality });
+  const duplicate = [...jobs.values()].find(
+    (j) =>
+      jobMode(j) === mode &&
+      j.url === options.url &&
+      j.format === options.format &&
+      String(j.quality) === String(options.quality) &&
+      !j.missing &&
+      !j.deletedAt &&
+      !['error', 'canceled'].includes(j.status),
+  );
+  if (duplicate) return { id: duplicate.id, duplicate: true };
+  const job = {
+    ...options,
+    libraryMode: mode,
+    id: randomUUID(),
+    title: title || 'Ожидает загрузки',
+    track: title || undefined,
+    artist: artist || undefined,
+    album: album || undefined,
+    status: 'queued',
+    progress: 0,
+    created: Date.now(),
+    settings: { ...settings },
+  };
+  jobs.set(job.id, job);
+  await persist();
+  pump();
+  return job.id;
+}
 let analyzing = false;
 async function analyze(job) {
   analyzing = true;
@@ -422,6 +508,7 @@ async function processJob(job) {
       [...jobs.values()].some(
         (j) =>
           j.id !== job.id &&
+          jobMode(j) === jobMode(job) &&
           !j.deletedAt &&
           j.status === 'done' &&
           j.sourceId === info.id &&
@@ -607,12 +694,20 @@ export const server = http.createServer(async (req, res) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     const u = new URL(req.url, 'http://localhost');
+    const requestedMode = req.headers['x-yoump3-mode'] || u.searchParams.get('mode');
+    const mode = requestedMode === 'studio' ? 'studio' : 'listener';
+    const jobScope = requestedMode === 'listener' || requestedMode === 'studio' ? mode : null;
     if (maintenanceTask && req.method === 'POST' && u.pathname !== '/api/search')
       return json(res, 409, { error: 'Дождитесь завершения резервного копирования.' });
     res.setHeader(
       'Content-Security-Policy',
-      "default-src 'self'; script-src 'self' https://w.soundcloud.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://*.ytimg.com https://*.sndcdn.com; media-src 'self' blob:; frame-src https://www.youtube-nocookie.com https://w.soundcloud.com; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+      "default-src 'self'; script-src 'self' https://w.soundcloud.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://*.ytimg.com https://*.sndcdn.com https://*.dzcdn.net https://*.googleusercontent.com https://api.deezer.com; media-src 'self' blob:; frame-src https://www.youtube-nocookie.com https://w.soundcloud.com; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
     );
+    if (
+      (u.pathname.startsWith('/api/catalog/') || u.pathname.startsWith('/api/music/')) &&
+      (await profiles[mode].handle(req, res, u))
+    )
+      return;
     if (u.pathname === '/api/preferences') {
       if (req.method === 'GET') return json(res, 200, preferences);
       if (req.method !== 'POST') return json(res, 405, { error: 'Метод не поддерживается' });
@@ -650,8 +745,9 @@ export const server = http.createServer(async (req, res) => {
       pump();
       return json(res, 200, { ok: true });
     }
+    const scopedJobs = () => [...jobs.values()].filter((j) => !jobScope || jobMode(j) === jobScope);
     if (u.pathname === '/api/storage' && req.method === 'GET') {
-      const report = await storageReport(downloads, [...jobs.values()]);
+      const report = await storageReport(downloads, scopedJobs());
       invalidateJobsCache();
       return json(res, 200, { ...report, warnings });
     }
@@ -659,7 +755,7 @@ export const server = http.createServer(async (req, res) => {
       const b = await bodyJSON(req);
       if (isBusy()) return json(res, 409, { error: 'Дождитесь завершения задач.' });
       await withMaintenance(async () => {
-        const snapshot = [...jobs.values()];
+        const snapshot = scopedJobs();
         const purgeIds =
           b.purge === true ? snapshot.filter((j) => j.deletedAt).map((j) => j.id) : [];
         await cleanStorage(downloads, snapshot, b.purge === true);
@@ -992,6 +1088,7 @@ export const server = http.createServer(async (req, res) => {
         return json(res, 400, { error: 'Укажите корректное начало и конец фрагмента.' });
       const job = {
         id: randomUUID(),
+        libraryMode: jobMode(j),
         parentId: j.id,
         kind: 'trim',
         trim: { start, end },
@@ -1087,6 +1184,7 @@ export const server = http.createServer(async (req, res) => {
         artist,
         album,
         duration: seconds,
+        libraryMode: jobScope || 'studio',
         service: 'import',
         format: ext,
         file,
@@ -1127,11 +1225,16 @@ export const server = http.createServer(async (req, res) => {
       }
       const trash = u.searchParams.has('trash');
       const compact = u.searchParams.has('compact');
-      const cacheKey = (trash ? 2 : 0) | (compact ? 1 : 0);
+      const cacheKey =
+        (jobScope === 'listener' ? 4 : jobScope === 'studio' ? 8 : 0) |
+        (trash ? 2 : 0) |
+        (compact ? 1 : 0);
       let cached = jobsCache.get(cacheKey);
       if (!cached) {
         const payload = [...jobs.values()]
-          .filter((j) => (trash ? j.deletedAt : !j.deletedAt))
+          .filter(
+            (j) => (!jobScope || jobMode(j) === jobScope) && (trash ? j.deletedAt : !j.deletedAt),
+          )
           .map(({ file, description, ...j }) => (compact ? j : { ...j, description }));
         const text = JSON.stringify(payload);
         const tag = '"' + createHash('sha256').update(text).digest('hex') + '"';
@@ -1158,7 +1261,11 @@ export const server = http.createServer(async (req, res) => {
         return json(res, 400, { error: e.message });
       }
       const duplicate = [...jobs.values()].find(
-        (j) => j.url === options.url && !j.deletedAt && !['error', 'canceled'].includes(j.status),
+        (j) =>
+          jobMode(j) === (jobScope || 'studio') &&
+          j.url === options.url &&
+          !j.deletedAt &&
+          !['error', 'canceled'].includes(j.status),
       );
       if (duplicate && input.force !== true)
         return json(res, 409, {
@@ -1167,6 +1274,7 @@ export const server = http.createServer(async (req, res) => {
         });
       const job = {
         ...options,
+        libraryMode: jobScope || 'studio',
         id: randomUUID(),
         title: 'Ожидает загрузки',
         status: 'queued',
@@ -1278,6 +1386,21 @@ export const server = http.createServer(async (req, res) => {
       '/workspace.js': 'workspace.js',
       '/workspace.css': 'workspace.css',
       '/studio-redesign.css': 'studio-redesign.css',
+      '/ym-player.css': 'ym-player.css',
+      '/music-platform.css': 'music-platform.css',
+      '/ym-springs.js': 'ym-springs.js',
+      '/ym-palette.js': 'ym-palette.js',
+      '/ym-lyrics.js': 'ym-lyrics.js',
+      '/ym-player-motion.js': 'ym-player-motion.js',
+      '/ym-cover-parallax.js': 'ym-cover-parallax.js',
+      '/ym-player-range.js': 'ym-player-range.js',
+      '/ym-player-engine.js': 'ym-player-engine.js',
+      '/ym-player-ui.js': 'ym-player-ui.js',
+      '/window-controls.js': 'window-controls.js',
+      '/ym-sidebar.js': 'ym-sidebar.js',
+      '/artist-search.js': 'artist-search.js',
+      '/playback-session.js': 'playback-session.js',
+      '/music-views.js': 'music-views.js',
       '/motion.js': 'motion.js',
       '/icons.js': 'icons.js',
       '/lucide.svg': 'lucide.svg',
@@ -1334,6 +1457,7 @@ export function isBusy() {
   );
 }
 export const listening = new Promise((resolve, reject) => {
+  for (const profile of Object.values(profiles)) server.once('close', profile.resolver.close);
   server.once('error', reject);
   server.listen(
     process.env.PORT === undefined ? 3210 : Number(process.env.PORT),
@@ -1365,7 +1489,17 @@ export const waitForMaintenance = () => maintenanceTask?.catch(() => {});
 export function backupTo(folder) {
   return withMaintenance(async () => {
     await saving;
-    return backupLibrary(downloads, folder, structuredClone([...jobs.values()]), {}, preferences);
+    const files = structuredClone(
+      [...jobs.values()].map((job) => ({ ...job, libraryMode: jobMode(job) })),
+    );
+    return backupLibrary(
+      downloads,
+      folder,
+      files,
+      {},
+      structuredClone(preferences),
+      exportCollections(profiles),
+    );
   });
 }
 export function restoreFrom(folder) {
@@ -1387,7 +1521,13 @@ export function restoreFrom(folder) {
       await atomicJSON(path.join(downloads, 'preferences.json'), preferences);
     }
     await persist();
-    return { count: result.jobs.length + (result.repaired?.length || 0) };
+    const collections = importCollections(result.music, profiles, (id, mode) => {
+      const job = jobs.get(id);
+      return (
+        job && jobMode(job) === mode && job.status === 'done' && !job.deletedAt && !job.missing
+      );
+    });
+    return { count: result.jobs.length + (result.repaired?.length || 0), collections };
   });
 }
 export async function exportTo(ids, folder) {

@@ -71,7 +71,7 @@ else {
         backgroundColor: '#0b0b0b',
         icon: path.join(__dirname, 'icon.png'),
         titleBarStyle: 'hidden',
-        titleBarOverlay: { color: '#0e0e0e', symbolColor: '#b0b0b0', height: 44 },
+        frame: false,
         autoHideMenuBar: true,
         webPreferences: {
           preload: path.join(__dirname, 'preload.cjs'),
@@ -106,6 +106,7 @@ else {
         }
         if (frameOrigin !== origin) throw new Error('Недопустимый источник');
       };
+      require('./window-controls.cjs')(window, ipcMain, trusted);
       let closing = false,
         closeRequested = false;
       const flushBeforeExit = async () => {
@@ -235,6 +236,8 @@ else {
             'youtu.be',
             'music.youtube.com',
             'm.youtube.com',
+            'www.deezer.com',
+            'deezer.com',
           ].includes(u.hostname) ||
           u.username ||
           u.password ||

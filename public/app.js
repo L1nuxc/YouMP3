@@ -1,9 +1,18 @@
 import './preferences.js';
+import { mountWindowControls } from './window-controls.js';
 import { installWorkspace } from './workspace.js';
 import { installLiquidMotion } from './motion.js';
 import { createIcon } from './icons.js';
 import { resolvedMusic, descriptionMusic } from '/description-music.mjs';
+import { MusicPlayer } from './ym-player-engine.js';
+import { serializePlayback, parsePlayback } from './playback-session.js';
+import { createYaMusicPlayerUI } from './ym-player-ui.js';
+import { mountFloatingSidebar } from './ym-sidebar.js';
+import { createMusicPlatformController, jobToMusicTrack } from './music-views.js';
 const $ = (s) => document.querySelector(s);
+mountWindowControls($('.titlebar'));
+document.body.dataset.mode = localStorage.getItem('app-mode') === 'studio' ? 'studio' : 'listener';
+document.querySelectorAll('dialog').forEach((d) => d.setAttribute('closedby', 'any'));
 const formats = {
   mp3: ['128', '192', '256', '320'],
   wav: ['16', '24'],
@@ -21,6 +30,7 @@ function page(name) {
   $('#library-page').hidden = name !== 'library';
   $('#settings-page').hidden = name !== 'settings';
   $('#discover-page').hidden = name !== 'discover';
+  if ($('#detail-page')) $('#detail-page').hidden = name !== 'detail';
   document.body.dataset.service = name === 'discover' ? discoverService : service;
   for (const b of document.querySelectorAll('button[data-page]'))
     b.classList.toggle('active', b.dataset.page === name);
@@ -82,7 +92,9 @@ function choose(f) {
 }
 choose(selected);
 async function api(url, options) {
-  const res = await fetch(url, options),
+  const headers = new Headers(options?.headers);
+  if (!headers.has('X-YouMP3-Mode')) headers.set('X-YouMP3-Mode', document.body.dataset.mode);
+  const res = await fetch(url, { ...options, headers }),
     data = await res.json();
   if (!res.ok) {
     const e = new Error(data.error || 'Ошибка запроса');
@@ -349,7 +361,10 @@ async function refresh() {
   let nextJobs;
   try {
     const res = await fetch('/api/jobs?compact=1', {
-      headers: jobsTag ? { 'If-None-Match': jobsTag } : {},
+      headers: {
+        'X-YouMP3-Mode': document.body.dataset.mode,
+        ...(jobsTag ? { 'If-None-Match': jobsTag } : {}),
+      },
     });
     if (seq !== refreshSeq) return;
     if (res.status === 304) {
@@ -729,7 +744,9 @@ function closeOnline() {
   onlineItem = null;
   if (hadItem) renderDiscover();
 }
-audio.addEventListener('play', () => closeOnline());
+audio.addEventListener('play', () => {
+  if (onlineItem) closeOnline();
+});
 function discoverSource(value) {
   cancelSearch();
   discoverService = value;
@@ -2312,6 +2329,12 @@ audio.addEventListener('error', () => {
     toast('Не удалось воспроизвести файл. Сохраните его и откройте во внешнем плеере.');
 });
 
+let playLocalJob,
+  restoreLocalJob,
+  pendingLocalRestore,
+  enqueueLocalJob,
+  handlePlayerKey,
+  pausePlayback;
 const basePlay = playTrack;
 const workspace = installWorkspace({
   api,
@@ -2332,6 +2355,9 @@ const workspace = installWorkspace({
   playing: () => playingId,
   inspected: () => inspectedId,
   pageName: () => activePage,
+  openCatalog: () => page('discover'),
+  handlePlayerKey: (event, step) => handlePlayerKey?.(event, step),
+  pausePlayback: () => pausePlayback?.(),
   audio,
   clearPlaying: () => {
     playingId = null;
@@ -2355,7 +2381,8 @@ const workspace = installWorkspace({
     $('#seek').style.setProperty('--range-fill', '0%');
     syncPlayback();
   },
-  play: (j) => basePlay(j),
+  enqueueTrack: (j) => enqueueLocalJob?.(j),
+  play: (j, queue) => (playLocalJob ? playLocalJob(j, queue) : basePlay(j)),
   trim: (j) => openTrim(j),
   action: (j, label) => rowAction(j, label)?.click(),
   refresh: () => refresh(),
@@ -2364,20 +2391,8 @@ const workspace = installWorkspace({
   openOnline: (item) => openOnline(item),
   playerInfo,
   restore: (j, position) => {
-    playingId = j.id;
-    audio.src = '/api/stream/' + j.id;
-    playerInfo(j);
-    audio.addEventListener(
-      'loadedmetadata',
-      () => {
-        if (playingId === j.id)
-          audio.currentTime =
-            position >= (audio.duration || 0) - 0.3
-              ? 0
-              : Math.max(0, Math.min(audio.duration || 0, position));
-      },
-      { once: true },
-    );
+    if (restoreLocalJob) restoreLocalJob(j, position);
+    else pendingLocalRestore = { j, position };
   },
   sync: () => syncPlayback(),
 });
@@ -2582,3 +2597,481 @@ document.addEventListener('visibilitychange', () => {
   }
 });
 scheduleRefresh();
+
+// --- Local Music Platform Integration (YaMusic 1:1 Player + Floating Sidebar + Dual Mode + Catalog) ---
+{
+  // Clear legacy auto-advance so MusicPlayer owns dual-audio 0ms transitions & crossfade
+  audio.onended = null;
+
+  let musicPlatform = null;
+  const rawVol = localStorage.getItem('volume');
+  const savedVol = rawVol === null ? 0.8 : Number(rawVol);
+  const savedCrossfade = Math.max(
+    0,
+    Math.min(8, Number(localStorage.getItem('music-crossfade')) || 0),
+  );
+
+  const musicEngine = new MusicPlayer({
+    audioEl: audio,
+    volume: Number.isFinite(savedVol) && savedVol >= 0 && savedVol <= 1 ? savedVol : 0.8,
+    crossfade: savedCrossfade,
+    onPrefetch: (tracks) => musicPlatform?.prepareTracks(tracks),
+  });
+
+  let playbackMode = document.body.dataset.mode;
+  let awaitingSession = true;
+  let saveTimer;
+  let lastSave = 0;
+  function savePlayback() {
+    clearTimeout(saveTimer);
+    if (!musicEngine.current) return;
+    lastSave = Date.now();
+    const value = serializePlayback(musicEngine);
+    if (value) {
+      try {
+        localStorage.setItem('playback-' + playbackMode, value);
+      } catch {
+        toast('Не удалось сохранить очередь на этом устройстве');
+      }
+    }
+  }
+  function restorePlayback() {
+    if (!awaitingSession || !jobsTag || document.body.dataset.mode !== playbackMode) return;
+    awaitingSession = false;
+    if (musicEngine.current) return;
+    const saved = parsePlayback(
+      localStorage.getItem('playback-' + playbackMode),
+      jobs,
+      jobToMusicTrack,
+    );
+    if (saved) musicEngine.restoreSession(saved);
+  }
+  const flushWithWorkspace = window.yoump3FlushPreferences;
+  window.yoump3FlushPreferences = async () => {
+    savePlayback();
+    await flushWithWorkspace();
+  };
+  window.addEventListener('yoump3-before-pagehide', savePlayback);
+  let previousState;
+  musicEngine.addEventListener('change', () => {
+    const { queue, index, shuffle, repeat, playing } = musicEngine;
+    if (
+      previousState?.queue === queue &&
+      previousState.index === index &&
+      previousState.shuffle === shuffle &&
+      previousState.repeat === repeat &&
+      previousState.playing === playing
+    )
+      return;
+    previousState = { queue, index, shuffle, repeat, playing };
+    clearTimeout(saveTimer);
+    if (musicEngine.current) saveTimer = setTimeout(savePlayback, 350);
+  });
+  musicEngine.addEventListener('resume-position', () => {
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(savePlayback, 350);
+  });
+  musicEngine.addEventListener('timeupdate', () => {
+    if (musicEngine.playing && Date.now() - lastSave > 15000) savePlayback();
+  });
+
+  musicEngine.isDownloaded = (id) =>
+    jobs.some((j) => j.id === id && j.status === 'done' && !j.deletedAt && !j.missing);
+  musicEngine.addEventListener('change', () => {
+    localStorage.setItem('volume', String(musicEngine.volume));
+  });
+  musicEngine.addEventListener('playererror', (ev) => {
+    if (ev.detail) toast(String(ev.detail));
+  });
+  musicEngine.addEventListener('playbacknotice', (ev) => {
+    if (ev.detail) toast(String(ev.detail));
+  });
+
+  function downloadOptions() {
+    return {
+      mode: document.body.dataset.mode,
+      format: selected || 'mp3',
+      quality: $('#quality')?.value || '320',
+    };
+  }
+
+  async function downloadCatalogTrack(track, { silent = false, options = downloadOptions() } = {}) {
+    if (!track || track.source === 'local') return { duplicate: true };
+    const { mode, format, quality } = options;
+    if (document.body.dataset.mode !== mode) return { error: 'Режим изменён' };
+    try {
+      const result = await api('/api/music/download/' + encodeURIComponent(track.id), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-YouMP3-Mode': mode },
+        body: JSON.stringify({ track, format, quality }),
+      });
+      if (!result.id) throw Error('Сервер не подтвердил загрузку');
+      if (document.body.dataset.mode === mode && !silent) {
+        toast(
+          result.duplicate
+            ? 'Трек уже скачан или стоит в очереди'
+            : 'Трек добавлен в очередь загрузки',
+        );
+        await refresh();
+      }
+      return result;
+    } catch (e) {
+      const error = e.message || 'Не удалось добавить в очередь';
+      if (!silent && document.body.dataset.mode === mode) toast(error);
+      return { error };
+    }
+  }
+
+  let floatingSidebar = null;
+  let ymPlayerUI = null;
+
+  musicEngine.addEventListener('trackchange', () => {
+    const t = musicEngine.current;
+    playingId = t?.source === 'local' ? t.job_id || t.id : null;
+    previewEnd = null;
+    if (playingId) {
+      const job = jobs.find((j) => j.id === playingId);
+      if (job) playerInfo(job);
+    }
+    syncPlayback();
+  });
+  const prevPageFn = page;
+  page = (name) => {
+    prevPageFn(name);
+    if (name === 'detail') $('#workspace').scrollTop = 0;
+    const catalogLibrary =
+      musicPlatform?.state.mode === 'listener' || document.body.dataset.studioView === 'catalog';
+    if (name === 'favorites' && catalogLibrary) musicPlatform.setLibraryTab('favorites');
+    if (name === 'library' && catalogLibrary) {
+      if (musicPlatform.state.libraryTab === 'favorites') musicPlatform.setLibraryTab('tracks');
+      void musicPlatform.refreshMusicLibrary();
+    }
+    if (name === 'settings') void refreshCacheStats();
+  };
+
+  // Re-bind sidebar nav clicks to the wrapped page() function
+  for (const b of document.querySelectorAll('.sidebar button[data-page]')) {
+    b.onclick = () => page(b.dataset.page);
+  }
+
+  function setStudioView(view) {
+    document.body.dataset.studioView = view;
+    for (const btn of document.querySelectorAll('button[data-studio-view]')) {
+      const active = btn.dataset.studioView === view;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    }
+    if (view === 'catalog') {
+      musicPlatform.setLibraryTab(activePage === 'favorites' ? 'favorites' : 'tracks');
+      void musicPlatform.refreshMusicLibrary();
+    } else render();
+  }
+  for (const btn of document.querySelectorAll('button[data-studio-view]'))
+    btn.onclick = () => setStudioView(btn.dataset.studioView);
+
+  function applyAppMode(mode) {
+    const isStudio = mode === 'studio';
+    document.body.dataset.mode = isStudio ? 'studio' : 'listener';
+    const pillLabel = $('#mode-pill-label');
+    if (pillLabel) pillLabel.textContent = isStudio ? 'Студия' : 'Слушатель';
+    const pillIcon = $('#mode-toggle-pill [data-icon]');
+    if (pillIcon)
+      pillIcon.replaceChildren(createIcon(isStudio ? 'sliders-horizontal' : 'headphones'));
+    if (isStudio) setStudioView('files');
+    else delete document.body.dataset.studioView;
+    $('#set-mode-listener').setAttribute('aria-pressed', String(!isStudio));
+    $('#set-mode-studio').setAttribute('aria-pressed', String(isStudio));
+    $('#set-mode-listener')?.classList.toggle('active', !isStudio);
+    $('#set-mode-studio')?.classList.toggle('active', isStudio);
+
+    // Context panel is hidden by default in Listener mode, open by default in Studio mode
+    const hidePanel = !isStudio;
+    document.body.classList.toggle('panel-hidden', hidePanel);
+    document.body.classList.remove('inspector-drawer');
+
+    // If user leaves Studio mode while on Download page, move cleanly to Search
+    if (!isStudio && !$('#download-page').hidden) {
+      page('discover');
+    }
+    musicPlatform?.renderListenerLibrary();
+  }
+
+  musicPlatform = createMusicPlatformController({
+    api,
+    engine: musicEngine,
+    getLocalJobs: () => jobs,
+    onPlayTrack: (track, queue, opts) => {
+      closeOnline();
+      playingId = track.source === 'local' ? track.job_id || track.id : null;
+      musicEngine.play(track, queue && queue.length ? queue : [track], opts);
+    },
+    onOpenPlaylistMenu: (trigger, track) => ymPlayerUI?.openPlaylistMenu(trigger, track),
+    onOpenSongActions: (trigger, track) => ymPlayerUI?.openSongActions(trigger, track),
+    onDownloadTrack: downloadCatalogTrack,
+    getDownloadOptions: downloadOptions,
+    onRefreshLocal: async () => {
+      await refresh();
+      ymPlayerUI?.updateLikes();
+    },
+    onToast: toast,
+    onSidebarPlaylistsChanged: (playlists, activeId) => {
+      floatingSidebar?.renderPlaylists(playlists, activeId);
+    },
+    onShowPage: (name) => page(name),
+    onModeChanged: (mode) => {
+      savePlayback();
+      playbackMode = mode;
+      awaitingSession = true;
+      closeOnline();
+      playingId = null;
+      musicEngine.reset();
+      jobsTag = '';
+      jobs = [];
+      signature = '';
+      render();
+      applyAppMode(mode);
+      if (activePage === 'detail') page('discover');
+      else if (activePage === 'favorites' || activePage === 'library') page(activePage);
+      void refresh();
+      void refreshCacheStats();
+    },
+  });
+
+  ymPlayerUI = createYaMusicPlayerUI({
+    barEl: $('#ym-player-bar'),
+    dialogEl: $('#ym-full-player'),
+    hostEl: document.body,
+    engine: musicEngine,
+    callbacks: {
+      isLiked: (track) => musicPlatform.isTrackLiked(track),
+      isSaved: (track) => musicPlatform.isSaved(track),
+      onToggleSaved: (track) => musicPlatform.toggleSaved(track),
+      onToggleLike: async (track) => {
+        await musicPlatform.toggleLike(track);
+        ymPlayerUI.updateLikes();
+      },
+      getPlaylists: () => musicPlatform.getPlaylists(),
+      onTogglePlaylistTrack: (playlistId, track) =>
+        musicPlatform.togglePlaylistTrack(playlistId, track),
+      onCreatePlaylistWithTrack: (title, track) =>
+        musicPlatform.createPlaylistWithTrack(title, track),
+      onOpenArtist: (artistId) => musicPlatform.openArtist(artistId),
+      onOpenAlbum: (albumId) => musicPlatform.openAlbum(albumId),
+      onDownloadTrack: (track) => downloadCatalogTrack(track),
+      onAnalyzeTrack: async (track) => {
+        const jobId = track?.job_id || (track?.source === 'local' ? track.id : null);
+        if (!jobId) {
+          toast('Сначала скачайте трек для анализа BPM и тональности');
+          return;
+        }
+        try {
+          await api('/api/analyze/' + jobId, { method: 'POST' });
+          toast('Анализ BPM и тональности запущен');
+          await refresh();
+        } catch (e) {
+          toast(e.message || 'Не удалось запустить анализ');
+        }
+      },
+      onTrimTrack: (track) => {
+        const jobId = track?.job_id || (track?.source === 'local' ? track.id : null);
+        const job = jobs.find((j) => j.id === jobId);
+        if (!job) {
+          toast('Обрезка доступна для скачанных треков');
+          return;
+        }
+        ymPlayerUI.collapseFullPlayer();
+        openTrim(job);
+      },
+      onSwitchSource: (track, anchor) => musicPlatform.openSourceSwitcher(track, anchor),
+      onEditMetadata: (track) => {
+        const jobId = track?.job_id || (track?.source === 'local' ? track.id : null);
+        const job = jobs.find((j) => j.id === jobId);
+        if (!job) return;
+        ymPlayerUI.collapseFullPlayer();
+        rowAction(job, 'Изменить данные')?.click();
+      },
+      fetchLyrics: async (track, signal) => {
+        const qs = new URLSearchParams({
+          title: track.title || '',
+          artist: track.artist || '',
+          album: track.album || '',
+          duration: String(Math.round(track.duration_sec || 0)),
+        });
+        const res = await fetch(
+          `/api/music/lyrics/${encodeURIComponent(track.id)}?${qs.toString()}`,
+          { signal, headers: { 'X-YouMP3-Mode': document.body.dataset.mode } },
+        );
+        if (!res.ok) throw new Error('Не удалось загрузить текст');
+        return res.json();
+      },
+      onToast: toast,
+      getMode: () => musicPlatform.state.mode,
+    },
+  });
+
+  // Bridge local YouMP3 playTrack() into the unified YaMusic player engine
+  pausePlayback = () => musicEngine.pause();
+  handlePlayerKey = (event, step) => {
+    if (!musicEngine.current) return false;
+    const direction = ['ArrowLeft', 'ArrowDown'].includes(event.code) ? -1 : 1;
+    switch (event.code) {
+      case 'Space':
+        if (event.target.closest('button,summary,a,[role=button]')) return false;
+        if (!event.repeat) musicEngine.toggle();
+        break;
+      case 'KeyK':
+        if (!event.repeat) musicEngine.toggle();
+        break;
+      case 'ArrowRight':
+      case 'ArrowLeft':
+        musicEngine.seek(
+          musicEngine.seekPosition + direction * (event.shiftKey ? 15 : Number(step) || 5),
+        );
+        break;
+      case 'ArrowUp':
+      case 'ArrowDown':
+        musicEngine.setVolume(Math.round((musicEngine.volume + direction * 0.05) * 100) / 100);
+        break;
+      case 'KeyM':
+        if (!event.repeat) $('#ym-player-bar .mute-button')?.click();
+        break;
+      default:
+        return false;
+    }
+    return true;
+  };
+  enqueueLocalJob = (job) => {
+    ymPlayerUI.enqueueTrack(jobToMusicTrack(job), true);
+    return true;
+  };
+  playLocalJob = (j, orderedJobs) => {
+    if (!j || j.status !== 'done') return;
+    closeOnline();
+    const queue = (orderedJobs || jobs)
+      .filter((x) => x.status === 'done' && !x.deletedAt)
+      .map(jobToMusicTrack);
+    musicEngine.play(queue.find((t) => t.id === j.id) || jobToMusicTrack(j), queue);
+    workspace.renderInspector?.();
+  };
+
+  restoreLocalJob = (job, position) => {
+    if (job.status !== 'done' || job.deletedAt || musicEngine.current) return;
+    const queue = jobs.filter((j) => j.status === 'done' && !j.deletedAt).map(jobToMusicTrack);
+    const track = jobToMusicTrack(job);
+    musicEngine.restore(track, queue, position >= track.duration_sec - 0.3 ? 0 : position);
+  };
+  restorePlayback();
+  if (pendingLocalRestore) {
+    restoreLocalJob(pendingLocalRestore.j, pendingLocalRestore.position);
+    pendingLocalRestore = null;
+  }
+
+  // Refresh Listener Library whenever local jobs update
+  const origRefresh = refresh;
+  refresh = async (...args) => {
+    const before = jobs;
+    const out = await origRefresh(...args);
+    restorePlayback();
+    if (jobs !== before) musicPlatform.renderListenerLibrary();
+    return out;
+  };
+
+  // Mount floating collapsible sidebar with playlists & drag-and-drop
+  floatingSidebar = mountFloatingSidebar({
+    sidebar: document.querySelector('.sidebar'),
+    shell: document.querySelector('.app-shell'),
+    onOpenPlaylist: (id) => musicPlatform.openPlaylist(id),
+    onCreatePlaylist: (anchor) => void musicPlatform.promptNewPlaylist(anchor),
+    onDropTrackToPlaylist: (id, track) =>
+      void musicPlatform.togglePlaylistTrack(id, track, 'add').catch(report),
+  });
+
+  // Mount Catalog Search, Detail View, and Listener Library
+  musicPlatform.mountCatalogSearch($('#discover-page'), {
+    onCloseRawSource: () => {
+      void cancelSearch();
+      closeOnline();
+    },
+    onSwitchRawSource: (svc, query) => {
+      discoverSource(svc);
+      if (query && $('#discover-query')) {
+        $('#discover-query').value = query;
+        searchOnline();
+      }
+    },
+  });
+  musicPlatform.mountDetailRoot($('#detail-page'));
+  musicPlatform.mountListenerLibrary($('#listener-library-view'));
+
+  // Titlebar Mode Pill & Context Panel Toggle
+  $('#mode-toggle-pill')?.addEventListener('click', () => void musicPlatform.openModePicker());
+  // Settings: Mode Switcher + Crossfade + Audio Cache
+  $('#set-mode-listener')?.addEventListener('click', () => musicPlatform.setMode('listener'));
+  $('#set-mode-studio')?.addEventListener('click', () => musicPlatform.setMode('studio'));
+
+  const cfInput = $('#crossfade-setting');
+  const cfLabel = $('#crossfade-label');
+  const updateCfLabel = (val) => {
+    const label = val > 0 ? val.toLocaleString('ru-RU') + ' с' : 'Выкл.';
+    if (cfLabel) cfLabel.textContent = label;
+    cfInput.style.setProperty('--fade-fill', (val / Number(cfInput.max)) * 100 + '%');
+    cfInput.setAttribute('aria-valuetext', val ? label : 'Выключен');
+  };
+  if (cfInput) {
+    cfInput.value = String(savedCrossfade);
+    updateCfLabel(savedCrossfade);
+    for (const btn of document.querySelectorAll('[data-fade-step]')) {
+      btn.onclick = () => {
+        if (btn.dataset.fadeStep === 'up') cfInput.stepUp();
+        else cfInput.stepDown();
+        cfInput.dispatchEvent(new Event('input'));
+      };
+    }
+    cfInput.addEventListener('input', () => {
+      const val = Number(cfInput.value) || 0;
+      musicEngine.setCrossfade(val);
+      localStorage.setItem('music-crossfade', String(val));
+      updateCfLabel(val);
+    });
+  }
+
+  async function refreshCacheStats() {
+    const info = $('#audio-cache-info');
+    if (!info) return;
+    try {
+      const st = await api('/api/music/cache');
+      const mb = ((st.bytes || 0) / 1048576).toLocaleString('ru-RU', { maximumFractionDigits: 1 });
+      info.textContent = `Кеш аудио · ${mb} МБ`;
+    } catch {
+      info.textContent = 'Кеш аудио недоступен';
+    }
+  }
+
+  $('#clear-audio-cache')?.addEventListener('click', async () => {
+    try {
+      await api('/api/music/cache/clear', { method: 'POST' });
+      toast('Кеш аудио очищен');
+      await refreshCacheStats();
+      await musicPlatform.refreshMusicLibrary();
+    } catch (e) {
+      toast(e.message || 'Не удалось очистить кеш');
+    }
+  });
+
+  // Hydrate newly added static data-icon placeholders in titlebar, sidebar, settings, discover
+  for (const holder of document.querySelectorAll('[data-icon]')) {
+    if (!holder.querySelector('svg')) holder.replaceChildren(createIcon(holder.dataset.icon));
+  }
+
+  // Apply saved mode & load music library
+  applyAppMode(musicPlatform.state.mode);
+  if (activePage === 'favorites' && musicPlatform.state.mode === 'listener')
+    musicPlatform.setLibraryTab('favorites');
+  void musicPlatform.refreshMusicLibrary();
+  void refreshCacheStats();
+
+  // First-run / post-update Mode Picker (shown once until user picks a mode)
+  if (localStorage.getItem('mode-chosen') !== 'true') {
+    setTimeout(() => void musicPlatform.openModePicker({ force: false }), 250);
+  }
+}

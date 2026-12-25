@@ -11,6 +11,7 @@ import {
 } from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { validateCollections } from './music-backup.mjs';
 const queues = new Map();
 export const warnings = [];
 export async function readJSON(file, fallback, valid = () => true) {
@@ -75,7 +76,8 @@ async function directory(dir) {
   if (!s.isDirectory() || s.isSymbolicLink())
     throw Error('Ссылки вместо папок библиотеки не поддерживаются.');
 }
-export async function backupLibrary(root, destination, jobs, games, preferences = {}) {
+export async function backupLibrary(root, destination, jobs, games, preferences = {}, music) {
+  validateCollections(music);
   const base = path.resolve(destination),
     source = path.resolve(root);
   const norm = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
@@ -88,9 +90,21 @@ export async function backupLibrary(root, destination, jobs, games, preferences 
       '-' +
       randomUUID().slice(0, 8),
   );
+  const entries = jobs
+    .filter((j) => j.status === 'done' && !j.deletedAt)
+    .map(({ exported, settings, editing, pendingCover, ...safe }) => safe);
+  const manifest = { schema: 1, created: Date.now(), jobs: entries, games, preferences, music };
+  if (entries.length > 20000 || Buffer.byteLength(JSON.stringify(manifest)) > 32 * 1024 * 1024)
+    throw Error('Слишком большой индекс резервной копии.');
+  for (const job of entries) {
+    if (!validJob(job)) throw Error('Некорректная запись в библиотеке.');
+    const dir = jobDirectory(root, job.id);
+    await directory(dir);
+    await regular(path.join(dir, job.file));
+    if (job.cover) await regular(path.join(dir, 'cover.jpg'));
+  }
   await mkdir(folder, { recursive: true });
-  const entries = [];
-  for (const job of jobs.filter((j) => j.status === 'done' && !j.deletedAt)) {
+  for (const job of entries) {
     const dir = jobDirectory(root, job.id);
     await directory(dir);
     await regular(path.join(dir, job.file));
@@ -101,16 +115,8 @@ export async function backupLibrary(root, destination, jobs, games, preferences 
       await regular(path.join(dir, 'cover.jpg'));
       await copyFile(path.join(dir, 'cover.jpg'), path.join(target, 'cover.jpg'));
     }
-    const { exported, settings, editing, pendingCover, ...safe } = job;
-    entries.push(safe);
   }
-  await atomicJSON(path.join(folder, 'backup.json'), {
-    schema: 1,
-    created: Date.now(),
-    jobs: entries,
-    games,
-    preferences,
-  });
+  await atomicJSON(path.join(folder, 'backup.json'), manifest);
   return folder;
 }
 export async function restoreLibrary(root, folder, existing) {
@@ -128,6 +134,7 @@ export async function restoreLibrary(root, folder, existing) {
     !manifest.jobs.every((j) => validJob(j) && j.file && j.status === 'done')
   )
     throw Error('Некорректная резервная копия.');
+  validateCollections(manifest.music);
   for (const j of manifest.jobs) {
     const dir = jobDirectory(folder, j.id);
     await directory(dir);
@@ -207,6 +214,7 @@ export async function restoreLibrary(root, folder, existing) {
   return {
     jobs: restored,
     repaired,
+    music: manifest.music,
     games: manifest.games,
     preferences: manifest.preferences,
   };

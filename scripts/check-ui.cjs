@@ -65,6 +65,8 @@ app.whenReady().then(async () => {
       path.join(root, 'preferences.json'),
       JSON.stringify({
         'intro-complete': 'true',
+        'app-mode': 'studio',
+        'mode-chosen': 'true',
         'library-view': '"grid"',
         volume: '0.65',
         'seek-step': '5',
@@ -212,16 +214,16 @@ app.whenReady().then(async () => {
           '/lucide.svg#shuffle',
         'official shuffle icon',
       );
-      const playRect = document.querySelector('#play-pause').getBoundingClientRect();
+      const playRect = document.querySelector('.transport-play').getBoundingClientRect();
       assert(
-        Math.abs(playRect.width - playRect.height) < 1 && playRect.width >= 36,
-        'play-pause button is circular 38x38',
+        Math.abs(playRect.width - playRect.height) < 1 && playRect.width >= 34,
+        'play-pause button is circular',
       );
       assert(
         document.querySelector('.view-switch button.active'),
         'active library view button highlighted',
       );
-      for (const selector of ['#player', '#context-panel']) {
+      for (const selector of ['#ym-player-bar', '#context-panel']) {
         const color = getComputedStyle(document.querySelector(selector))
           .backgroundColor.match(/\d+/g)
           .map(Number);
@@ -371,7 +373,7 @@ app.whenReady().then(async () => {
             ? new Response(JSON.stringify({ status: 'done', items }))
             : originalFetch(url, options);
       document.querySelector('[data-page=discover]').click();
-      document.querySelector('[data-discover=soundcloud]').click();
+      document.querySelector('[data-search-source=soundcloud]').click();
       document.querySelector('#discover-query').value = 'test';
       document.querySelector('#discover-form').requestSubmit();
       for (let n = 0; n < 80 && document.querySelectorAll('.result-visual').length !== 2; n++)
@@ -481,7 +483,7 @@ app.whenReady().then(async () => {
           const sb = document.querySelector('.sidebar').getBoundingClientRect();
           const ws = document.querySelector('#workspace').getBoundingClientRect();
           if (sb.width > 80) throw Error('Sidebar did not collapse at narrow width: ' + sb.width);
-          if (ws.width < innerWidth - 100)
+          if (ws.width < innerWidth - 120)
             throw Error('Workspace crushed at narrow width: ' + ws.width);
         }
       });
@@ -534,11 +536,11 @@ app.whenReady().then(async () => {
               'table scroll stays within library',
             );
           }
-          const player = document.querySelector('#player'),
+          const player = document.querySelector('#ym-player-bar'),
             sections = [...player.children]
               .filter((n) => n.tagName !== 'AUDIO')
               .map((n) => n.getBoundingClientRect());
-          assert(player.clientHeight <= 92, 'compact player');
+          assert(player.clientHeight >= 60 && player.clientHeight <= 92, 'compact player');
           assert(
             sections[0].right <= sections[1].left && sections[1].right <= sections[2].left,
             'player sections overlap',
@@ -584,13 +586,619 @@ app.whenReady().then(async () => {
         (await w.webContents.capturePage()).toPNG(),
       );
     }
+    phase = 'listener-playback';
+    await run(async () => {
+      const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+      const assert = (ok, message) => {
+        if (!ok) throw Error(message);
+      };
+      const get = (selector) => document.querySelector(selector);
+      const originalFetch = window.fetch;
+      const local = (await (await originalFetch('/api/jobs')).json()).find(
+        (job) => job.status === 'done' && !job.deletedAt,
+      );
+      const track = {
+        id: 'dz:999990001',
+        source: 'deezer',
+        title: 'Тест каталога',
+        artist: 'Исполнитель',
+        artist_id: 1,
+        contributors: [
+          { id: 1, name: 'Исполнитель' },
+          { id: 3, name: 'Участник' },
+        ],
+        album_id: 2,
+        album: 'Альбом',
+        duration_sec: 12,
+        cover_url: '/logo.svg',
+        stream_url: '/api/stream/' + local.id,
+      };
+      let offline = true;
+      const albumRequests = [];
+      let holdDownload;
+      let waiting = false;
+      window.fetch = async (url, opts) => {
+        if (offline && String(url).startsWith('/api/catalog/search?'))
+          return new Response('', { status: 503 });
+        if (String(url).startsWith('/api/catalog/search?'))
+          return Response.json({
+            tracks: [
+              track,
+              { ...track, id: 'dz:999990002', title: 'Второй' },
+              { ...track, id: 'dz:999990003', title: 'Третий' },
+            ],
+          });
+        if (String(url).startsWith('/api/music/sources/')) {
+          if (opts?.method === 'POST') return Response.json({ ok: true });
+          return Response.json({
+            candidates: [{ title: 'Другая запись', artist: 'Артист', duration_sec: 12 }],
+          });
+        }
+        if (url === '/api/catalog/artist/1')
+          return Response.json({ artist: { id: 1, name: track.artist }, topTracks: [track] });
+        if (url === '/api/catalog/album/2')
+          return Response.json({
+            album: { id: 2, title: track.album, artist: track.artist },
+            tracks: [
+              track,
+              { ...track, id: 'dz:999990002', title: 'Второй' },
+              { ...track, id: 'dz:999990003', title: 'Третий' },
+            ],
+          });
+        if (String(url).startsWith('/api/music/download/')) {
+          const { track: entry } = JSON.parse(opts.body);
+          albumRequests.push({ id: entry.id, mode: opts.headers.get('X-YouMP3-Mode') });
+          if (waiting)
+            await new Promise((resolve) => {
+              holdDownload = resolve;
+            });
+          if (albumRequests.length === 2)
+            return Response.json({ error: 'Нет источника' }, { status: 404 });
+          return Response.json({ id: entry.id, duplicate: albumRequests.length === 3 });
+        }
+        if (url === '/api/music/prepare') return Response.json({ ok: true });
+        return originalFetch(url, opts);
+      };
+      get('[data-page=discover]').click();
+      get('[data-search-source=catalog]').click();
+      const deviceInput = get('#catalog-search-input');
+      deviceInput.value = 'Тестовая запись';
+      deviceInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      await wait(150);
+      assert(
+        get('#device-matches [data-play-track]') && get('[data-retry-catalog]'),
+        'local tracks survive catalogue failure',
+      );
+      get('#sidebar-create-playlist').click();
+      const studioPanel = get('.playlist-name-panel');
+      const studioTitle = studioPanel.querySelector('input');
+      studioTitle.value = 'Офлайн-подборка';
+      studioTitle.dispatchEvent(new Event('input'));
+      studioPanel.querySelector('[type=submit]').click();
+      for (let i = 0; i < 80 && !get('#playlist-quick-find'); i++) await wait(50);
+      const studioSearch = get('#playlist-quick-find');
+      studioSearch.value = 'Тестовая запись';
+      studioSearch.dispatchEvent(new Event('input'));
+      const localAdd = get('#playlist-quick-results [data-quick-add]');
+      assert(
+        localAdd && !localAdd.dataset.quickAdd.startsWith('dz:'),
+        'device results before network',
+      );
+      localAdd.click();
+      for (let i = 0; i < 80 && !get('#playlist-tracks-box .music-track-row'); i++) await wait(50);
+      await wait(350);
+      assert(
+        get('#playlist-tracks-box .music-track-row')?.dataset.trackId ===
+          localAdd.dataset.quickAdd &&
+          localAdd.disabled &&
+          studioSearch.isConnected,
+        'offline playlist addition survives failed catalogue',
+      );
+      get('[data-page=discover]').click();
+      offline = false;
+      get('[data-retry-catalog]').click();
+      await wait(150);
+      assert(
+        get('#device-matches') && get('#catalog-results-body [data-play-track]'),
+        'retry restores catalogue alongside local songs',
+      );
+      get('#set-mode-listener').click();
+      assert(!get('#device-matches'), 'studio device matches cleared on profile change');
+      get('[data-page=discover]').click();
+      get('[data-search-source=catalog]').click();
+      const input = get('#catalog-search-input');
+      input.value = 'Тест каталога';
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      await wait(350);
+      const row = get('#catalog-results-body .music-track-row');
+      assert(row && row.offsetHeight <= 60 && row.offsetHeight >= 42, 'compact track height');
+      assert(
+        !get('#toggle-context-panel').offsetWidth && !get('.source-switcher').offsetWidth,
+        'single queue and unified listener search',
+      );
+      assert(row.querySelectorAll('[data-open-artist]').length === 2, 'clickable credits');
+      const art = row.querySelector('.music-track-cover img');
+      art.dispatchEvent(new Event('error'));
+      assert(
+        row.querySelector('.music-track-cover > .icon') && row.querySelector('.cover-overlay'),
+        'failed artwork retains usable play overlay',
+      );
+      row.querySelector('[data-play-track]').click();
+      const audio = get('#audio');
+      for (let i = 0; i < 100 && (audio.paused || audio.currentTime < 0.15); i++) await wait(50);
+      assert(
+        !audio.paused && audio.currentTime >= 0.15 && audio.src.includes(local.id),
+        'catalog audio survives play event',
+      );
+      get('.transport-play').click();
+      await wait(80);
+      assert(audio.paused, 'pause from player bar');
+      get('.transport-play').click();
+      await wait(180);
+      assert(!audio.paused, 'resume from player bar');
+      get('[data-track-more="dz:999990003"]').click();
+      get('#song-actions [data-action=enqueue-next]').click();
+      get('.player-extras [data-action=queue]').click();
+      await wait(400);
+      const cover = get('#playback-queue .compact-track-cover');
+      assert(
+        cover && cover.offsetWidth === 35 && cover.offsetHeight === 35,
+        'queue thumbnail size',
+      );
+      cover.dispatchEvent(new Event('error'));
+      const fallbackArt = get('#playback-queue .compact-track-cover.art-placeholder');
+      assert(
+        fallbackArt?.offsetWidth === 35 && fallbackArt.offsetHeight === 35,
+        'queue placeholder preserves size',
+      );
+      const pendingTitles = () =>
+        [...document.querySelectorAll('#playback-queue .queue-panel-list strong')]
+          .map((n) => n.textContent)
+          .join(',');
+      assert(pendingTitles() === 'Третий,Второй', 'switch the next song from its menu');
+      const position = audio.currentTime;
+      get('#playback-queue [data-action=queue-down]').click();
+      assert(pendingTitles() === 'Второй,Третий', 'queue reorder');
+      get('#playback-queue [data-action=queue-remove]').click();
+      assert(pendingTitles() === 'Третий', 'remove upcoming item');
+      get('#playback-queue [data-action=queue-clear]').click();
+      assert(!pendingTitles(), 'clear upcoming items only');
+      get('#playback-queue [data-action=queue-undo]').click();
+      assert(
+        pendingTitles() === 'Третий' && !audio.paused && audio.currentTime >= position,
+        'undo without restarting',
+      );
+      get('#playback-queue [data-action=close-queue]').click();
+      get('.player-art').click();
+      await wait(550);
+      assert(
+        get('#ym-full-player').open && get('.expanded-cover-frame').offsetWidth > 100,
+        'expanded desktop player',
+      );
+      get('[data-action=collapse-player]').click();
+      for (let i = 0; i < 60 && get('#ym-full-player').open; i++) await wait(50);
+      assert(!get('#ym-full-player').open, 'collapse expanded player');
+      row.querySelector('[data-open-artist]').click();
+      await wait(150);
+      assert(get('#detail-page h1')?.textContent === track.artist, 'artist header');
+      get('#detail-page [data-open-album]').click();
+      await wait(150);
+      assert(get('#detail-page h1')?.textContent === track.album, 'album header');
+      const albumButton = get('#detail-download-album');
+      const summary = get('#album-download-status');
+      albumButton.click();
+      await wait(120);
+      assert(
+        albumRequests.length === 3 &&
+          summary.textContent.includes('ошибок 1') &&
+          summary.textContent.includes('уже есть 1') &&
+          summary.textContent.includes('Нет источника'),
+        'partial album download',
+      );
+      albumButton.click();
+      await wait(100);
+      assert(
+        albumRequests.length === 4 &&
+          albumRequests[3].id === albumRequests[1].id &&
+          !summary.textContent.includes('ошибок'),
+        'retry only failed tracks',
+      );
+      waiting = true;
+      albumButton.click();
+      albumButton.click();
+      holdDownload();
+      await wait(100);
+      assert(
+        albumRequests.length === 5 &&
+          summary.textContent.includes('Остановлено') &&
+          albumRequests.every((entry) => entry.mode === 'listener'),
+        'cancel remaining requests, fixed profile',
+      );
+      waiting = false;
+      get('#detail-back').click();
+      assert(get('#detail-page h1')?.textContent === track.artist, 'album returns to artist');
+      get('[data-page=library]').click();
+      await wait(150);
+      assert(
+        get('#listener-library-view').offsetWidth > 0 && !get('#studio-library-view').offsetWidth,
+        'listener library',
+      );
+      get('[data-lib-tab=history]').click();
+      for (let i = 0; i < 60 && !get('#listener-library-body time'); i++) await wait(50);
+      assert(get('#listener-library-body time'), 'listening date');
+      get('[data-history-pause]').click();
+      assert(
+        localStorage.getItem('history-paused-listener') === 'true' &&
+          localStorage.getItem('history-paused-studio') !== 'true',
+        'independent history pause',
+      );
+      get('[data-history-clear]').click();
+      get('.history-confirm [data-dismiss]').click();
+      await wait(50);
+      assert(get('#listener-library-body time'), 'cancel clearing history');
+      get('[data-history-clear]').click();
+      get('.history-confirm [data-confirm]').click();
+      for (let i = 0; i < 60 && get('#listener-library-body time'); i++) await wait(50);
+      assert(
+        !get('#listener-library-body time') && get('[data-history-clear]').disabled,
+        'clear history',
+      );
+      get('[data-history-pause]').click();
+      get('[data-lib-tab=playlists]').click();
+      get('#lib-new-playlist-card').click();
+      const panel = get('.playlist-name-panel');
+      assert(panel?.matches(':popover-open') && !get('dialog[open]'), 'non-modal playlist editor');
+      const name = panel.querySelector('input');
+      name.value = 'Тест подборки';
+      name.dispatchEvent(new Event('input'));
+      panel.querySelector('[type=submit]').click();
+      for (let i = 0; i < 60 && !get('#playlist-quick-find'); i++) await wait(50);
+      const finder = get('#playlist-quick-find');
+      finder.value = 'Тест';
+      finder.dispatchEvent(new Event('input'));
+      await wait(450);
+      for (const id of ['dz:999990002', 'dz:999990003']) {
+        const add = get(`[data-quick-add="${id}"]`);
+        add.click();
+        for (let i = 0; i < 60 && add.textContent !== 'Добавлен'; i++) await wait(50);
+        assert(
+          add.disabled && add.textContent === 'Добавлен',
+          'saved song protected from duplicate clicks',
+        );
+        add.click();
+        assert(finder.isConnected && finder.value === 'Тест', 'playlist search stays open');
+      }
+      assert(
+        document.querySelectorAll('#playlist-tracks-box .music-track-row').length === 2,
+        'two songs from one search',
+      );
+      const playlistOrder = () =>
+        [...document.querySelectorAll('#playlist-tracks-box .music-track-row')]
+          .map((r) => r.dataset.trackId)
+          .join(',');
+      get('[data-close-finder]').click();
+      assert(
+        get('.playlist-finder').hidden &&
+          get('#detail-add-pl').getAttribute('aria-expanded') === 'false',
+        'collapse playlist finder',
+      );
+      get('#detail-add-pl').click();
+      assert(
+        document.activeElement === finder &&
+          finder.value === 'Тест' &&
+          get('#detail-page .detail-sub').textContent.includes('24 с'),
+        'reopen playlist finder with query and duration',
+      );
+      const beforeOrder = playlistOrder();
+      const reverseOrder = beforeOrder.split(',').reverse().join(',');
+      get('#playlist-tracks-box [data-play-track]').dispatchEvent(
+        new KeyboardEvent('keydown', {
+          altKey: true,
+          key: 'ArrowDown',
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      for (let i = 0; i < 80 && playlistOrder() !== reverseOrder; i++) await wait(50);
+      assert(
+        playlistOrder() === reverseOrder && finder.value === 'Тест',
+        'playlist keyboard reorder',
+      );
+      const dragRows = document.querySelectorAll('#playlist-tracks-box .music-track-row');
+      const dataTransfer = new DataTransfer();
+      for (const type of ['dragstart', 'dragover', 'drop', 'dragend']) {
+        const row = dragRows[type === 'dragstart' || type === 'dragend' ? 0 : 1];
+        row.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer }));
+      }
+      for (let i = 0; i < 80 && playlistOrder() !== beforeOrder; i++) await wait(50);
+      assert(playlistOrder() === beforeOrder, 'playlist drag and drop reorder');
+      get('[data-page=settings]').click();
+      const slider = get('#crossfade-setting');
+      slider.value = '2.5';
+      slider.dispatchEvent(new Event('input'));
+      assert(get('#crossfade-label').textContent === '2,5 с', 'half-second transition settings');
+      get('#set-mode-studio').click();
+      await wait(150);
+      assert(
+        audio.paused &&
+          !audio.getAttribute('src') &&
+          get('.player-name-link')?.textContent !== track.title,
+        'switching profile isolates playback',
+      );
+      await window.yoump3FlushPreferences();
+      const saved = await (await originalFetch('/api/preferences')).json();
+      const listener = JSON.parse(saved['playback-listener']);
+      assert(listener.position > 0 && listener.tracks.length === 2, 'queue persisted on disk');
+      get('#set-mode-listener').click();
+      for (let i = 0; i < 80 && get('.player-name-link')?.textContent !== track.title; i++)
+        await wait(50);
+      assert(
+        get('.player-name-link')?.textContent === track.title &&
+          audio.paused &&
+          !audio.getAttribute('src'),
+        'return to listener without autoplay',
+      );
+      get('.player-extras [data-action=queue]').click();
+      assert(pendingTitles() === 'Третий', 'queue edits restored after mode switch');
+      get('#playback-queue [data-action=close-queue]').click();
+      const sliderPosition = get('#ym-player-bar [data-seek]');
+      const hotkey = (code, target = document.body, ctrlKey = false) =>
+        target.dispatchEvent(
+          new KeyboardEvent('keydown', {
+            code,
+            key: code,
+            bubbles: true,
+            cancelable: true,
+            ctrlKey,
+          }),
+        );
+      const oldPosition = sliderPosition.valueAsNumber;
+      hotkey('ArrowRight');
+      assert(
+        Math.abs(sliderPosition.valueAsNumber - oldPosition - 5) < 0.15,
+        'catalogue player seek hotkey',
+      );
+      const volume = get('#ym-player-bar [data-volume]');
+      const initialVolume = volume.valueAsNumber;
+      hotkey('KeyM');
+      assert(volume.valueAsNumber === 0, 'catalogue mute');
+      hotkey('KeyM');
+      assert(volume.valueAsNumber === initialVolume, 'catalogue unmute');
+      hotkey('KeyK', document.body, true);
+      assert(document.activeElement === get('#catalog-search-input'), 'global search shortcut');
+      hotkey('KeyM', document.activeElement);
+      assert(volume.valueAsNumber === initialVolume, 'typing in search leaves audio alone');
+      const field = get('#catalog-search-input');
+      field.value = 'Тест каталога';
+      field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      for (let i = 0; i < 60 && !get('#catalog-results-body [data-track-more="dz:999990001"]'); i++)
+        await wait(50);
+      get('#catalog-results-body [data-track-more="dz:999990001"]').click();
+      get('#song-actions [data-action=switch-source]').click();
+      await wait(100);
+      const sourcePanel = get('.source-switcher-panel');
+      assert(
+        sourcePanel?.matches(':popover-open') &&
+          !get('dialog[open]') &&
+          sourcePanel.offsetWidth < 410,
+        'compact source chooser',
+      );
+      const sourceTime = sliderPosition.valueAsNumber;
+      sourcePanel.querySelector('[data-cand]').click();
+      await wait(120);
+      assert(
+        !get('.source-switcher-panel') &&
+          audio.paused &&
+          Math.abs(get('#ym-player-bar [data-seek]').valueAsNumber - sourceTime) < 0.15,
+        'switch source keeps pause and position',
+      );
+      const restoredSeek = get('#ym-player-bar [data-seek]');
+      restoredSeek.value = '4.5';
+      restoredSeek.dispatchEvent(new Event('change', { bubbles: true }));
+      await window.yoump3FlushPreferences();
+      window.fetch = originalFetch;
+    });
+    phase = 'cold-session';
+    await w.loadURL('about:blank');
+    const origin = 'http://127.0.0.1:' + port;
+    await w.webContents.session.clearStorageData({ origin, storages: ['localstorage'] });
+    await w.loadURL(origin);
+    await run(async () => {
+      const get = (selector) => document.querySelector(selector);
+      for (let i = 0; i < 100 && !get('.player-name-link'); i++)
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      if (
+        get('.player-name-link')?.textContent !== 'Тест каталога' ||
+        get('#ym-player-bar [data-seek]')?.valueAsNumber !== 4.5 ||
+        !get('#audio').paused
+      )
+        throw Error(
+          'cold session failed ' +
+            get('.player-name-link')?.textContent +
+            ' ' +
+            get('#ym-player-bar [data-seek]')?.value,
+        );
+      get('.player-extras [data-action=queue]').click();
+      if (get('#playback-queue .queue-panel-list strong')?.textContent !== 'Третий')
+        throw Error('edited queue was lost on reload');
+      get('#playback-queue [data-action=close-queue]').click();
+      get('#set-mode-studio').click();
+      await window.yoump3FlushPreferences();
+    });
+    phase = 'audio-transition';
+    await run(async () => {
+      const { MusicPlayer } = await import('/ym-player-engine.js');
+      const tracks = (await (await fetch('/api/jobs')).json())
+        .filter((j) => j.status === 'done')
+        .slice(0, 2)
+        .map((j) => ({ id: j.id, title: j.title, source: 'local', duration_sec: j.duration }));
+      const engine = new MusicPlayer({ crossfade: 1.5, volume: 0 });
+      const waitFor = async (condition, label) => {
+        for (let i = 0; i < 130; i++) {
+          if (condition()) return;
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+        throw Error(label);
+      };
+      try {
+        engine.play(tracks[0], tracks);
+        await waitFor(
+          () => engine.playing && engine.prepared?.audio.readyState >= 3,
+          'next audio prepared',
+        );
+        engine.clearUpcoming();
+        if (engine.prepared || !engine.playing) throw Error('stale prepared audio');
+        engine.undoQueueEdit();
+        await waitFor(() => engine.prepared?.audio.readyState >= 3, 'audio prepared after undo');
+        const ready = engine.prepared.audio;
+        engine.next();
+        await waitFor(() => engine.playing && engine.audio === ready, 'manual skip reuses audio');
+        engine.play(tracks[0], tracks);
+        await waitFor(() => engine.playing, 'restart');
+        engine.audio.currentTime = engine.audio.duration - 3.5;
+        await waitFor(() => Boolean(engine.fade), 'overlap started');
+        await waitFor(
+          () => engine.current.id === tracks[1].id && engine.playing,
+          'crossfade committed',
+        );
+        if (engine.time < 0.6) throw Error('incoming track restarted after overlap');
+      } finally {
+        engine.reset();
+      }
+    });
+    phase = 'large-library';
+    const performanceCheck = await run(async () => {
+      const { createMusicPlatformController } = await import('/music-views.js');
+      const engine = Object.assign(new EventTarget(), { playing: false, loading: false });
+      const jobs = Array.from({ length: 2500 }, (_, i) => ({
+        id: 'perf-' + i,
+        status: 'done',
+        title: 'Track ' + i,
+        artist: 'Artist ' + i,
+        duration: 135,
+        favorite: i % 2 === 0,
+      }));
+      const root = document.createElement('section');
+      root.hidden = true;
+      root.innerHTML = '<div id="listener-library-body"></div>';
+      document.body.append(root);
+      let queueSize;
+      const controller = createMusicPlatformController({
+        engine,
+        getLocalJobs: () => jobs,
+        onPlayTrack: (_, queue) => {
+          queueSize = queue.length;
+        },
+      });
+      controller.state.mode = 'listener';
+      const start = performance.now();
+      controller.mountListenerLibrary(root);
+      const renderMs = Math.round(performance.now() - start);
+      if (
+        root.querySelectorAll('.music-track-row').length !== 60 ||
+        root.querySelectorAll('.music-row-btn.liked').length !== 30
+      )
+        throw Error('large library missing data');
+      root.querySelector('[data-play-track]').click();
+      if (queueSize !== 2500) throw Error('pagination truncated the playback queue');
+      root.querySelector('[data-library-more]').click();
+      if (
+        root.querySelectorAll('.music-track-row').length !== 120 ||
+        !root.querySelector('[data-track-id="perf-119"]')
+      )
+        throw Error('next page missing');
+      engine.current = { id: 'perf-110' };
+      engine.playing = true;
+      engine.dispatchEvent(new Event('change'));
+      const original = document.querySelectorAll;
+      let scans = 0;
+      const before = performance.now();
+      try {
+        document.querySelectorAll = function (selector) {
+          if (selector.includes('music-track-row')) scans++;
+          return original.call(this, selector);
+        };
+        for (let i = 0; i < 100; i++) {
+          engine.volume = i / 100;
+          engine.dispatchEvent(new Event('change'));
+        }
+      } finally {
+        document.querySelectorAll = original;
+      }
+      const volumeMs = performance.now() - before;
+      if (scans !== 0) throw Error('redundant row scans ' + scans);
+      engine.current = { id: 'perf-1' };
+      engine.dispatchEvent(new Event('change'));
+      if (
+        root.querySelectorAll('.is-playing').length !== 1 ||
+        root.querySelector('.is-playing').dataset.trackId !== 'perf-1'
+      )
+        throw Error('stale playback indicator');
+      controller.state.libraryQuery = 'Track 2499';
+      controller.renderListenerLibrary();
+      if (!root.querySelector('[data-track-id="perf-2499"]'))
+        throw Error('filter missed last track');
+      root.remove();
+      return { renderMs, volumeMs, scans, queueSize };
+    });
+    phase = 'desktop-backup';
+    await run(async () => {
+      localStorage.setItem('music-crossfade', '3.5');
+      await window.yoump3FlushPreferences();
+    });
+    const backupRoot = await fs.mkdtemp(path.resolve('build/backup-qa-'));
+    const copy = await backend.backupTo(backupRoot);
+    const removedPlaylist = await run(async () => {
+      const headers = { 'X-YouMP3-Mode': 'listener' };
+      const library = await (await fetch('/api/music/library', { headers })).json();
+      const pl = library.playlists.find(
+        (p) => p.title === 'Тест подборки' && p.tracks.length === 2,
+      );
+      if (!pl) throw Error('missing test playlist');
+      const response = await fetch('/api/music/playlists/' + pl.id, { method: 'DELETE', headers });
+      if (!response.ok) throw Error('could not remove fixture');
+      localStorage.setItem('music-crossfade', '0');
+      await window.yoump3FlushPreferences();
+      window.yoump3Restoring(true);
+      return pl.id;
+    });
+    const restored = await backend.restoreFrom(copy);
+    if (restored.collections !== 1)
+      throw Error('unexpected changes during merge ' + restored.collections);
+    await w.loadURL('about:blank');
+    await w.loadURL(origin);
+    const checkRestore = await run(async () => {
+      const library = await (
+        await fetch('/api/music/library', { headers: { 'X-YouMP3-Mode': 'listener' } })
+      ).json();
+      return {
+        ids: library.playlists.filter((p) => p.tracks.length === 2).map((p) => p.id),
+        fade: localStorage.getItem('music-crossfade'),
+      };
+    });
+    if (!checkRestore.ids.includes(removedPlaylist) || checkRestore.fade !== '3.5')
+      throw Error('restored preferences or playlist missing');
     if (logs.length) throw Error(logs.join('\n'));
     await fs.writeFile(
       path.resolve('build/designqa-result.json'),
       JSON.stringify(
         {
           ok: true,
+          performanceCheck,
           checks: [
+            'album queue progress, duplicate response, partial failure, targeted retry and stop',
+            'offline Studio playlist addition without catalogue access',
+            'playlist order saved by keyboard and drag events, query stays open',
+            'history timestamps, mode-specific pause, cancel and confirm clearing history, source switch keeps playback position',
+            'backupTo and restoreFrom, deleted playlist recovery, restored preferences survive reload',
+            '2500 local songs, 100 volume changes without rescanning the track list',
+            'unavailable cover fallback and keyboard playback controls',
+            'offline device search, retry and profile isolation, cold start after clearing localStorage',
+            'persistent playback sessions, mode isolation, no autoplay after restoring',
+            'queue reorder, remove, clear and undo, playlist multi-add with preserved search',
+            'two real audio elements, 1.5 s crossfade, manual skip reuses buffered track',
+            'mode switching, playlist popover, credits, back navigation and fractional slider',
+            'listener catalog playback, pause/resume, queue artwork, expanded player, artist/album and library',
             'library',
             'list/table',
             'long titles, full-width rows and column geometry at 1440/1360/1000/760',

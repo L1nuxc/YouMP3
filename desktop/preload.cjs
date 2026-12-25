@@ -1,5 +1,9 @@
 const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('desktop', {
+  windowControl: (action) => ipcRenderer.invoke('window-control', action),
+  onWindowMaximized: (callback) => {
+    ipcRenderer.on('window-maximized', (_event, value) => callback(value));
+  },
   updateState: () => ipcRenderer.invoke('updates-state'),
   checkUpdate: () => ipcRenderer.invoke('updates-check'),
   downloadUpdate: () => ipcRenderer.invoke('updates-download'),

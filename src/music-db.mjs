@@ -1,0 +1,1023 @@
+import { DatabaseSync } from 'node:sqlite';
+import { mkdirSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import path from 'node:path';
+
+function parseContributors(json) {
+  if (!json) return [];
+  try {
+    const parsed = JSON.parse(json);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function hydrateTrack(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    source: row.source,
+    deezer_id: Number(row.deezer_id || 0),
+    title: row.title,
+    artist: row.artist || '',
+    artist_id: Number(row.artist_id || 0),
+    contributors: parseContributors(row.contributors_json),
+    album: row.album || '',
+    album_id: Number(row.album_id || 0),
+    duration_sec: Number(row.duration_sec || 0),
+    cover_url: row.cover_url || '',
+    isrc: row.isrc || '',
+    is_explicit: Boolean(row.is_explicit),
+    source_url: row.source_url || '',
+    job_id: row.job_id || null,
+    is_favorite: Boolean(row.is_favorite),
+    cached: Boolean(row.is_cached),
+    added_at: Number(row.added_at || 0),
+    last_played_at: row.last_played_at != null ? Number(row.last_played_at) : null,
+    play_count: Number(row.play_count || 0),
+  };
+}
+
+function normalizeTrackInput(track) {
+  const id = String(track.id || (track.deezer_id ? 'dz:' + track.deezer_id : '')).trim();
+  if (!id) throw new Error('Track id is required');
+  const source = String(
+    track.source ||
+      (id.startsWith('dz:')
+        ? 'deezer'
+        : id.startsWith('yt:')
+          ? 'youtube'
+          : id.startsWith('sc:')
+            ? 'soundcloud'
+            : 'local'),
+  );
+  const contributors = Array.isArray(track.contributors)
+    ? track.contributors
+        .map((c) => ({ id: Number(c?.id || 0), name: String(c?.name || '').trim() }))
+        .filter((c) => c.name)
+    : [];
+  return {
+    id,
+    source,
+    deezer_id: Number(track.deezer_id || (id.startsWith('dz:') ? id.slice(3) : 0) || 0),
+    title: String(track.title || ''),
+    artist: String(track.artist || ''),
+    artist_id: Number(track.artist_id || 0),
+    contributors_json: JSON.stringify(contributors),
+    album: String(track.album || ''),
+    album_id: Number(track.album_id || 0),
+    duration_sec: Number(track.duration_sec || 0),
+    cover_url: String(track.cover_url || ''),
+    isrc: String(track.isrc || ''),
+    is_explicit: track.is_explicit ? 1 : 0,
+    source_url: String(track.source_url || ''),
+    job_id: track.job_id ? String(track.job_id) : null,
+    is_favorite: track.is_favorite ? 1 : 0,
+    added_at: Number(track.added_at || Date.now()),
+  };
+}
+
+export function createMusicDb(downloadsDir, mode = 'listener') {
+  mkdirSync(downloadsDir, { recursive: true });
+  const dbPath = path.join(downloadsDir, mode === 'studio' ? 'music-studio.db' : 'music.db');
+  const sqlite = new DatabaseSync(dbPath);
+
+  sqlite.exec(`
+    PRAGMA journal_mode = WAL;
+    PRAGMA foreign_keys = ON;
+
+    CREATE TABLE IF NOT EXISTS tracks (
+      id TEXT PRIMARY KEY,
+      source TEXT NOT NULL,
+      deezer_id INTEGER DEFAULT 0,
+      title TEXT NOT NULL,
+      artist TEXT NOT NULL DEFAULT '',
+      artist_id INTEGER DEFAULT 0,
+      contributors_json TEXT DEFAULT '[]',
+      album TEXT DEFAULT '',
+      album_id INTEGER DEFAULT 0,
+      duration_sec REAL DEFAULT 0,
+      cover_url TEXT DEFAULT '',
+      isrc TEXT DEFAULT '',
+      is_explicit INTEGER DEFAULT 0,
+      source_url TEXT DEFAULT '',
+      job_id TEXT,
+      is_favorite INTEGER DEFAULT 0,
+      added_at INTEGER NOT NULL,
+      last_played_at INTEGER,
+      play_count INTEGER DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS playlists (
+      id TEXT PRIMARY KEY,
+      title TEXT NOT NULL,
+      description TEXT DEFAULT '',
+      cover_url TEXT DEFAULT '',
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS playlist_tracks (
+      playlist_id TEXT NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
+      track_id TEXT NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+      position INTEGER NOT NULL,
+      added_at INTEGER NOT NULL,
+      PRIMARY KEY (playlist_id, track_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS source_mappings (
+      track_id TEXT PRIMARY KEY,
+      provider TEXT NOT NULL,
+      video_id TEXT DEFAULT '',
+      page_url TEXT NOT NULL,
+      stream_url TEXT DEFAULT '',
+      content_type TEXT DEFAULT '',
+      byte_len INTEGER DEFAULT 0,
+      duration_sec REAL DEFAULT 0,
+      score INTEGER DEFAULT 0,
+      pinned INTEGER DEFAULT 0,
+      expires_at INTEGER DEFAULT 0,
+      updated_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS audio_cache (
+      track_id TEXT PRIMARY KEY,
+      file_name TEXT NOT NULL,
+      content_type TEXT NOT NULL,
+      byte_len INTEGER NOT NULL,
+      duration_sec REAL DEFAULT 0,
+      last_accessed_at INTEGER NOT NULL,
+      pinned INTEGER DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS lyrics_cache (
+      track_id TEXT PRIMARY KEY,
+      synced_lrc TEXT,
+      plain_lyrics TEXT,
+      instrumental INTEGER DEFAULT 0,
+      status TEXT NOT NULL,
+      offset_ms INTEGER DEFAULT 0,
+      source TEXT DEFAULT 'lrclib',
+      updated_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS saved_tracks (
+      track_id TEXT PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+      saved_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS play_history (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      track_id TEXT NOT NULL,
+      played_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS search_history (
+      query TEXT PRIMARY KEY,
+      updated_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS followed_artists (
+      artist_id INTEGER PRIMARY KEY,
+      name TEXT NOT NULL,
+      picture_url TEXT DEFAULT '',
+      followed_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS saved_albums (
+      album_id INTEGER PRIMARY KEY,
+      title TEXT NOT NULL,
+      artist TEXT NOT NULL DEFAULT '',
+      artist_id INTEGER DEFAULT 0,
+      cover_url TEXT DEFAULT '',
+      release_date TEXT DEFAULT '',
+      saved_at INTEGER NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_tracks_fav ON tracks(is_favorite, added_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_play_history_at ON play_history(played_at DESC, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_playlist_tracks_pos ON playlist_tracks(playlist_id, position ASC);
+    CREATE INDEX IF NOT EXISTS idx_audio_cache_lru ON audio_cache(pinned, last_accessed_at ASC);
+  `);
+
+  const stmtUpsertTrack = sqlite.prepare(`
+    INSERT INTO tracks (
+      id, source, deezer_id, title, artist, artist_id, contributors_json,
+      album, album_id, duration_sec, cover_url, isrc, is_explicit,
+      source_url, job_id, is_favorite, added_at
+    ) VALUES (
+      ?, ?, ?, ?, ?, ?, ?,
+      ?, ?, ?, ?, ?, ?,
+      ?, ?, ?, ?
+    )
+    ON CONFLICT(id) DO UPDATE SET
+      source = excluded.source,
+      deezer_id = CASE WHEN excluded.deezer_id > 0 THEN excluded.deezer_id ELSE tracks.deezer_id END,
+      title = CASE WHEN excluded.title != '' THEN excluded.title ELSE tracks.title END,
+      artist = CASE WHEN excluded.artist != '' THEN excluded.artist ELSE tracks.artist END,
+      artist_id = CASE WHEN excluded.artist_id > 0 THEN excluded.artist_id ELSE tracks.artist_id END,
+      contributors_json = CASE WHEN json_array_length(excluded.contributors_json) > 0 AND json_array_length(excluded.contributors_json) >= json_array_length(tracks.contributors_json) THEN excluded.contributors_json ELSE tracks.contributors_json END,
+      album = CASE WHEN excluded.album != '' THEN excluded.album ELSE tracks.album END,
+      album_id = CASE WHEN excluded.album_id > 0 THEN excluded.album_id ELSE tracks.album_id END,
+      duration_sec = CASE WHEN excluded.duration_sec > 0 THEN excluded.duration_sec ELSE tracks.duration_sec END,
+      cover_url = CASE WHEN excluded.cover_url != '' THEN excluded.cover_url ELSE tracks.cover_url END,
+      isrc = CASE WHEN excluded.isrc != '' THEN excluded.isrc ELSE tracks.isrc END,
+      is_explicit = MAX(tracks.is_explicit, excluded.is_explicit),
+      source_url = CASE WHEN excluded.source_url != '' THEN excluded.source_url ELSE tracks.source_url END,
+      job_id = COALESCE(excluded.job_id, tracks.job_id)
+  `);
+
+  const stmtGetTrack = sqlite.prepare(`
+    SELECT t.*, CASE WHEN ac.track_id IS NOT NULL THEN 1 ELSE 0 END AS is_cached
+    FROM tracks t
+    LEFT JOIN audio_cache ac ON ac.track_id = t.id
+    WHERE t.id = ?
+  `);
+
+  const stmtSetTrackJobId = sqlite.prepare(`UPDATE tracks SET job_id = ? WHERE id = ?`);
+  const stmtSetFavorite = sqlite.prepare(`UPDATE tracks SET is_favorite = ? WHERE id = ?`);
+  const stmtGetFavorites = sqlite.prepare(`
+    SELECT t.*, CASE WHEN ac.track_id IS NOT NULL THEN 1 ELSE 0 END AS is_cached
+    FROM tracks t
+    LEFT JOIN audio_cache ac ON ac.track_id = t.id
+    WHERE t.is_favorite = 1
+    ORDER BY t.added_at DESC
+  `);
+
+  const stmtGetPlaylists = sqlite.prepare(`
+    SELECT * FROM playlists ORDER BY updated_at DESC, created_at DESC
+  `);
+  const stmtGetPlaylistById = sqlite.prepare(`SELECT * FROM playlists WHERE id = ?`);
+  const stmtGetPlaylistTracks = sqlite.prepare(`
+    SELECT pt.playlist_id, pt.position, pt.added_at AS playlist_added_at, t.*,
+           CASE WHEN ac.track_id IS NOT NULL THEN 1 ELSE 0 END AS is_cached
+    FROM playlist_tracks pt
+    JOIN tracks t ON t.id = pt.track_id
+    LEFT JOIN audio_cache ac ON ac.track_id = t.id
+    WHERE pt.playlist_id = ?
+    ORDER BY pt.position ASC
+  `);
+  const stmtGetAllPlaylistTracks = sqlite.prepare(`
+    SELECT pt.playlist_id, pt.position, pt.added_at AS playlist_added_at, t.*,
+           CASE WHEN ac.track_id IS NOT NULL THEN 1 ELSE 0 END AS is_cached
+    FROM playlist_tracks pt
+    JOIN tracks t ON t.id = pt.track_id
+    LEFT JOIN audio_cache ac ON ac.track_id = t.id
+    ORDER BY pt.playlist_id ASC, pt.position ASC
+  `);
+  const stmtInsertPlaylist = sqlite.prepare(`
+    INSERT INTO playlists (id, title, description, cover_url, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?)
+  `);
+  const stmtDeletePlaylist = sqlite.prepare(`DELETE FROM playlists WHERE id = ?`);
+  const stmtMaxPlaylistPos = sqlite.prepare(`
+    SELECT COALESCE(MAX(position), -1) AS max_pos FROM playlist_tracks WHERE playlist_id = ?
+  `);
+  const stmtInsertPlaylistTrack = sqlite.prepare(`
+    INSERT OR IGNORE INTO playlist_tracks (playlist_id, track_id, position, added_at)
+    VALUES (?, ?, ?, ?)
+  `);
+  const stmtDeletePlaylistTrack = sqlite.prepare(`
+    DELETE FROM playlist_tracks WHERE playlist_id = ? AND track_id = ?
+  `);
+  const stmtTouchPlaylist = sqlite.prepare(`UPDATE playlists SET updated_at = ? WHERE id = ?`);
+
+  const stmtGetFollowedArtists = sqlite.prepare(`
+    SELECT * FROM followed_artists ORDER BY followed_at DESC
+  `);
+  const stmtUpsertFollowedArtist = sqlite.prepare(`
+    INSERT INTO followed_artists (artist_id, name, picture_url, followed_at)
+    VALUES (?, ?, ?, ?)
+    ON CONFLICT(artist_id) DO UPDATE SET
+      name = excluded.name,
+      picture_url = CASE WHEN excluded.picture_url != '' THEN excluded.picture_url ELSE followed_artists.picture_url END
+  `);
+  const stmtDeleteFollowedArtist = sqlite.prepare(
+    `DELETE FROM followed_artists WHERE artist_id = ?`,
+  );
+
+  const stmtGetSavedAlbums = sqlite.prepare(`
+    SELECT * FROM saved_albums ORDER BY saved_at DESC
+  `);
+  const stmtUpsertSavedAlbum = sqlite.prepare(`
+    INSERT INTO saved_albums (album_id, title, artist, artist_id, cover_url, release_date, saved_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(album_id) DO UPDATE SET
+      title = excluded.title,
+      artist = CASE WHEN excluded.artist != '' THEN excluded.artist ELSE saved_albums.artist END,
+      artist_id = CASE WHEN excluded.artist_id > 0 THEN excluded.artist_id ELSE saved_albums.artist_id END,
+      cover_url = CASE WHEN excluded.cover_url != '' THEN excluded.cover_url ELSE saved_albums.cover_url END,
+      release_date = CASE WHEN excluded.release_date != '' THEN excluded.release_date ELSE saved_albums.release_date END
+  `);
+  const stmtDeleteSavedAlbum = sqlite.prepare(`DELETE FROM saved_albums WHERE album_id = ?`);
+
+  const stmtRecordTrackPlay = sqlite.prepare(`
+    UPDATE tracks SET last_played_at = ?, play_count = play_count + 1 WHERE id = ?
+  `);
+  const stmtInsertPlayHistory = sqlite.prepare(`
+    INSERT INTO play_history (track_id, played_at) VALUES (?, ?)
+  `);
+  const stmtGetHistory = sqlite.prepare(`
+    SELECT ph.id AS history_id, ph.played_at, t.*,
+           CASE WHEN ac.track_id IS NOT NULL THEN 1 ELSE 0 END AS is_cached
+    FROM play_history ph
+    JOIN tracks t ON t.id = ph.track_id
+    LEFT JOIN audio_cache ac ON ac.track_id = t.id
+    ORDER BY ph.played_at DESC, ph.id DESC
+    LIMIT ?
+  `);
+  const stmtClearHistory = sqlite.prepare(`DELETE FROM play_history`);
+
+  const stmtRecordSearch = sqlite.prepare(`
+    INSERT INTO search_history (query, updated_at) VALUES (?, ?)
+    ON CONFLICT(query) DO UPDATE SET updated_at = excluded.updated_at
+  `);
+  const stmtGetSearchHistory = sqlite.prepare(`
+    SELECT query, updated_at FROM search_history ORDER BY updated_at DESC LIMIT ?
+  `);
+  const stmtRemoveSearchHistory = sqlite.prepare(`DELETE FROM search_history WHERE query = ?`);
+  const stmtClearSearchHistory = sqlite.prepare(`DELETE FROM search_history`);
+
+  const stmtGetMapping = sqlite.prepare(`SELECT * FROM source_mappings WHERE track_id = ?`);
+  const stmtSaveMapping = sqlite.prepare(`
+    INSERT INTO source_mappings (
+      track_id, provider, video_id, page_url, stream_url, content_type,
+      byte_len, duration_sec, score, pinned, expires_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(track_id) DO UPDATE SET
+      provider = excluded.provider,
+      video_id = excluded.video_id,
+      page_url = excluded.page_url,
+      stream_url = excluded.stream_url,
+      content_type = excluded.content_type,
+      byte_len = excluded.byte_len,
+      duration_sec = excluded.duration_sec,
+      score = excluded.score,
+      pinned = excluded.pinned,
+      expires_at = excluded.expires_at,
+      updated_at = excluded.updated_at
+  `);
+  const stmtDeleteMapping = sqlite.prepare(`DELETE FROM source_mappings WHERE track_id = ?`);
+
+  const stmtGetAudioCache = sqlite.prepare(`SELECT * FROM audio_cache WHERE track_id = ?`);
+  const stmtTouchAudioCache = sqlite.prepare(
+    `UPDATE audio_cache SET last_accessed_at = ? WHERE track_id = ?`,
+  );
+  const stmtSaveAudioCache = sqlite.prepare(`
+    INSERT INTO audio_cache (
+      track_id, file_name, content_type, byte_len, duration_sec, last_accessed_at, pinned
+    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(track_id) DO UPDATE SET
+      file_name = excluded.file_name,
+      content_type = excluded.content_type,
+      byte_len = excluded.byte_len,
+      duration_sec = excluded.duration_sec,
+      last_accessed_at = excluded.last_accessed_at,
+      pinned = excluded.pinned
+  `);
+  const stmtDeleteAudioCache = sqlite.prepare(`DELETE FROM audio_cache WHERE track_id = ?`);
+  const stmtListAudioCacheLRU = sqlite.prepare(`
+    SELECT * FROM audio_cache WHERE pinned = 0 ORDER BY last_accessed_at ASC
+  `);
+  const stmtAudioCacheStats = sqlite.prepare(`
+    SELECT COUNT(*) AS count, COALESCE(SUM(byte_len), 0) AS bytes FROM audio_cache
+  `);
+  const stmtGetCachedTrackIds = sqlite.prepare(`SELECT track_id FROM audio_cache`);
+
+  const stmtGetLyrics = sqlite.prepare(`SELECT * FROM lyrics_cache WHERE track_id = ?`);
+  const stmtSaveLyrics = sqlite.prepare(`
+    INSERT INTO lyrics_cache (
+      track_id, synced_lrc, plain_lyrics, instrumental, status, offset_ms, source, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(track_id) DO UPDATE SET
+      synced_lrc = excluded.synced_lrc,
+      plain_lyrics = excluded.plain_lyrics,
+      instrumental = excluded.instrumental,
+      status = excluded.status,
+      offset_ms = excluded.offset_ms,
+      source = excluded.source,
+      updated_at = excluded.updated_at
+  `);
+  const stmtUpdateLyricsOffset = sqlite.prepare(`
+    UPDATE lyrics_cache SET offset_ms = ?, updated_at = ? WHERE track_id = ?
+  `);
+
+  function runTransaction(fn) {
+    sqlite.exec('BEGIN IMMEDIATE');
+    try {
+      const result = fn();
+      sqlite.exec('COMMIT');
+      return result;
+    } catch (err) {
+      try {
+        sqlite.exec('ROLLBACK');
+      } catch {}
+      throw err;
+    }
+  }
+
+  function runUpsertTrack(track) {
+    const n = normalizeTrackInput(track);
+    stmtUpsertTrack.run(
+      n.id,
+      n.source,
+      n.deezer_id,
+      n.title,
+      n.artist,
+      n.artist_id,
+      n.contributors_json,
+      n.album,
+      n.album_id,
+      n.duration_sec,
+      n.cover_url,
+      n.isrc,
+      n.is_explicit,
+      n.source_url,
+      n.job_id,
+      n.is_favorite,
+      n.added_at,
+    );
+    return n.id;
+  }
+
+  const listSaved = sqlite.prepare(
+    'SELECT t.* FROM saved_tracks s JOIN tracks t ON t.id=s.track_id ORDER BY s.saved_at DESC',
+  );
+  const saveTrack = sqlite.prepare(
+    'INSERT OR IGNORE INTO saved_tracks(track_id,saved_at) VALUES (?,?)',
+  );
+  const removeSaved = sqlite.prepare('DELETE FROM saved_tracks WHERE track_id=?');
+  function setSavedTrack(track, saved) {
+    if (saved) runTransaction(() => saveTrack.run(runUpsertTrack(track), Date.now()));
+    else removeSaved.run(track.id);
+  }
+
+  function getTrack(id) {
+    return hydrateTrack(stmtGetTrack.get(String(id)));
+  }
+
+  function upsertTrack(track) {
+    const id = runUpsertTrack(track);
+    return getTrack(id);
+  }
+
+  function upsertTracks(tracks) {
+    if (!Array.isArray(tracks) || !tracks.length) return [];
+    const ids = runTransaction(() => tracks.map((t) => runUpsertTrack(t)));
+    return ids.map((id) => getTrack(id)).filter(Boolean);
+  }
+
+  function setTrackJobId(trackId, jobId) {
+    stmtSetTrackJobId.run(jobId ? String(jobId) : null, String(trackId));
+    return getTrack(trackId);
+  }
+
+  function setFavorite(trackId, fav) {
+    let id = trackId;
+    if (trackId && typeof trackId === 'object') {
+      id = runUpsertTrack(trackId);
+    }
+    stmtSetFavorite.run(fav ? 1 : 0, String(id));
+    return getTrack(id);
+  }
+
+  function getFavorites() {
+    return stmtGetFavorites.all().map(hydrateTrack);
+  }
+
+  function hydratePlaylist(row, trackRows) {
+    return {
+      id: row.id,
+      title: row.title,
+      description: row.description || '',
+      cover_url: row.cover_url || '',
+      created_at: Number(row.created_at),
+      updated_at: Number(row.updated_at),
+      tracks: trackRows.map(hydrateTrack),
+    };
+  }
+
+  function getPlaylist(id) {
+    const row = stmtGetPlaylistById.get(String(id));
+    if (!row) return null;
+    return hydratePlaylist(row, stmtGetPlaylistTracks.all(row.id));
+  }
+
+  function getPlaylists() {
+    const rows = stmtGetPlaylists.all();
+    const byPlaylist = new Map();
+    for (const tr of stmtGetAllPlaylistTracks.all()) {
+      let arr = byPlaylist.get(tr.playlist_id);
+      if (!arr) {
+        arr = [];
+        byPlaylist.set(tr.playlist_id, arr);
+      }
+      arr.push(tr);
+    }
+    return rows.map((row) => hydratePlaylist(row, byPlaylist.get(row.id) || []));
+  }
+
+  function createPlaylist({
+    title,
+    description = '',
+    cover_url = '',
+    trackIds = [],
+    tracks = [],
+  } = {}) {
+    const cleanTitle = String(title || '').trim();
+    if (!cleanTitle) throw new Error('Playlist title is required');
+    const id = randomUUID();
+    const now = Date.now();
+    runTransaction(() => {
+      stmtInsertPlaylist.run(
+        id,
+        cleanTitle,
+        String(description || ''),
+        String(cover_url || ''),
+        now,
+        now,
+      );
+      const orderedIds = [];
+      const seen = new Set();
+      if (Array.isArray(tracks)) {
+        for (const t of tracks) {
+          if (!t) continue;
+          const tid = typeof t === 'string' ? t : runUpsertTrack(t);
+          if (!seen.has(tid)) {
+            seen.add(tid);
+            orderedIds.push(tid);
+          }
+        }
+      }
+      if (Array.isArray(trackIds)) {
+        for (const tid of trackIds) {
+          const s = String(tid || '').trim();
+          if (s && !seen.has(s)) {
+            seen.add(s);
+            orderedIds.push(s);
+          }
+        }
+      }
+      orderedIds.forEach((tid, index) => {
+        stmtInsertPlaylistTrack.run(id, tid, index, now);
+      });
+    });
+    return getPlaylist(id);
+  }
+
+  function updatePlaylist(id, patch = {}) {
+    const existing = stmtGetPlaylistById.get(String(id));
+    if (!existing) return null;
+    const title =
+      patch.title !== undefined
+        ? String(patch.title || '').trim() || existing.title
+        : existing.title;
+    const description =
+      patch.description !== undefined ? String(patch.description || '') : existing.description;
+    const coverUrl =
+      patch.cover_url !== undefined ? String(patch.cover_url || '') : existing.cover_url;
+    const now = Date.now();
+    sqlite
+      .prepare(
+        `UPDATE playlists SET title = ?, description = ?, cover_url = ?, updated_at = ? WHERE id = ?`,
+      )
+      .run(title, description, coverUrl, now, String(id));
+    return getPlaylist(id);
+  }
+
+  function deletePlaylist(id) {
+    const info = stmtDeletePlaylist.run(String(id));
+    return info.changes > 0;
+  }
+
+  function addTrackToPlaylist(playlistId, track) {
+    const existing = stmtGetPlaylistById.get(String(playlistId));
+    if (!existing) return null;
+    const now = Date.now();
+    runTransaction(() => {
+      const trackId = typeof track === 'string' ? String(track) : runUpsertTrack(track);
+      const { max_pos } = stmtMaxPlaylistPos.get(String(playlistId));
+      stmtInsertPlaylistTrack.run(String(playlistId), trackId, Number(max_pos) + 1, now);
+      stmtTouchPlaylist.run(now, String(playlistId));
+    });
+    return getPlaylist(playlistId);
+  }
+
+  function movePlaylistTrack(playlistId, trackId, targetId) {
+    if (!stmtGetPlaylistById.get(playlistId)) return null;
+    const ids = sqlite
+      .prepare('SELECT track_id FROM playlist_tracks WHERE playlist_id=? ORDER BY position')
+      .all(playlistId)
+      .map((row) => row.track_id);
+    const from = ids.indexOf(trackId);
+    const to = ids.indexOf(targetId);
+    if (from < 0 || to < 0) return null;
+    if (from !== to) {
+      ids.splice(from, 1);
+      ids.splice(to, 0, trackId);
+      const change = sqlite.prepare(
+        'UPDATE playlist_tracks SET position=? WHERE playlist_id=? AND track_id=?',
+      );
+      runTransaction(() => {
+        ids.forEach((id, index) => change.run(index, playlistId, id));
+        stmtTouchPlaylist.run(Date.now(), playlistId);
+      });
+    }
+    return getPlaylist(playlistId);
+  }
+
+  function removeTrackFromPlaylist(playlistId, trackId) {
+    const existing = stmtGetPlaylistById.get(String(playlistId));
+    if (!existing) return null;
+    const info = stmtDeletePlaylistTrack.run(String(playlistId), String(trackId));
+    if (info.changes > 0) stmtTouchPlaylist.run(Date.now(), String(playlistId));
+    return getPlaylist(playlistId);
+  }
+
+  function getFollowedArtists() {
+    return stmtGetFollowedArtists.all().map((r) => ({
+      artist_id: Number(r.artist_id),
+      name: r.name,
+      picture_url: r.picture_url || '',
+      followed_at: Number(r.followed_at),
+    }));
+  }
+
+  function followArtist(artist) {
+    const artistId = Number(artist?.artist_id ?? artist?.id ?? 0);
+    if (!artistId) throw new Error('artist_id is required');
+    const name = String(artist?.name || '').trim() || `Artist #${artistId}`;
+    const pictureUrl = String(
+      artist?.picture_url || artist?.picture_xl || artist?.picture_big || artist?.picture || '',
+    );
+    const now = Number(artist?.followed_at || Date.now());
+    stmtUpsertFollowedArtist.run(artistId, name, pictureUrl, now);
+    return { artist_id: artistId, name, picture_url: pictureUrl, followed_at: now };
+  }
+
+  function unfollowArtist(artistId) {
+    const info = stmtDeleteFollowedArtist.run(Number(artistId));
+    return info.changes > 0;
+  }
+
+  function getSavedAlbums() {
+    return stmtGetSavedAlbums.all().map((r) => ({
+      album_id: Number(r.album_id),
+      title: r.title,
+      artist: r.artist || '',
+      artist_id: Number(r.artist_id || 0),
+      cover_url: r.cover_url || '',
+      release_date: r.release_date || '',
+      saved_at: Number(r.saved_at),
+    }));
+  }
+
+  function saveAlbum(album) {
+    const albumId = Number(album?.album_id ?? album?.id ?? 0);
+    if (!albumId) throw new Error('album_id is required');
+    const title = String(album?.title || '').trim() || `Album #${albumId}`;
+    const artist = String(album?.artist?.name ?? album?.artist ?? '');
+    const artistId = Number(album?.artist_id ?? album?.artist?.id ?? 0);
+    const coverUrl = String(
+      album?.cover_url || album?.cover_xl || album?.cover_big || album?.cover_medium || '',
+    );
+    const releaseDate = String(album?.release_date || '');
+    const now = Number(album?.saved_at || Date.now());
+    stmtUpsertSavedAlbum.run(albumId, title, artist, artistId, coverUrl, releaseDate, now);
+    return {
+      album_id: albumId,
+      title,
+      artist,
+      artist_id: artistId,
+      cover_url: coverUrl,
+      release_date: releaseDate,
+      saved_at: now,
+    };
+  }
+
+  function unsaveAlbum(albumId) {
+    const info = stmtDeleteSavedAlbum.run(Number(albumId));
+    return info.changes > 0;
+  }
+
+  function recordPlay(track) {
+    const now = Date.now();
+    const id = runTransaction(() => {
+      const tid = typeof track === 'string' ? String(track) : runUpsertTrack(track);
+      stmtRecordTrackPlay.run(now, tid);
+      stmtInsertPlayHistory.run(tid, now);
+      return tid;
+    });
+    return getTrack(id);
+  }
+
+  function getHistory(limit = 50) {
+    const safeLimit = Math.max(1, Math.min(500, Number(limit) || 50));
+    return stmtGetHistory.all(safeLimit).map((row) => ({
+      ...hydrateTrack(row),
+      history_id: Number(row.history_id),
+      played_at: Number(row.played_at),
+    }));
+  }
+
+  function clearHistory() {
+    runTransaction(() => {
+      stmtClearHistory.run();
+      sqlite.exec(
+        'UPDATE tracks SET last_played_at=NULL, play_count=0 WHERE last_played_at IS NOT NULL OR play_count<>0',
+      );
+    });
+  }
+
+  function recordSearch(query) {
+    const q = String(query || '').trim();
+    if (!q) return;
+    stmtRecordSearch.run(q, Date.now());
+  }
+
+  function getSearchHistory(limit = 15) {
+    const safeLimit = Math.max(1, Math.min(100, Number(limit) || 15));
+    return stmtGetSearchHistory.all(safeLimit).map((r) => ({
+      query: r.query,
+      updated_at: Number(r.updated_at),
+    }));
+  }
+
+  function removeSearchHistory(query) {
+    const info = stmtRemoveSearchHistory.run(String(query || '').trim());
+    return info.changes > 0;
+  }
+
+  function clearSearchHistory() {
+    stmtClearSearchHistory.run();
+  }
+
+  function hydrateMapping(row) {
+    if (!row) return null;
+    return {
+      track_id: row.track_id,
+      provider: row.provider,
+      video_id: row.video_id || '',
+      page_url: row.page_url,
+      stream_url: row.stream_url || '',
+      content_type: row.content_type || '',
+      byte_len: Number(row.byte_len || 0),
+      duration_sec: Number(row.duration_sec || 0),
+      score: Number(row.score || 0),
+      pinned: Boolean(row.pinned),
+      expires_at: Number(row.expires_at || 0),
+      updated_at: Number(row.updated_at || 0),
+    };
+  }
+
+  function getMapping(trackId) {
+    return hydrateMapping(stmtGetMapping.get(String(trackId)));
+  }
+
+  function saveMapping(mapping) {
+    const now = Date.now();
+    stmtSaveMapping.run(
+      String(mapping.track_id),
+      String(mapping.provider || 'youtube'),
+      String(mapping.video_id || ''),
+      String(mapping.page_url || ''),
+      String(mapping.stream_url || ''),
+      String(mapping.content_type || ''),
+      Number(mapping.byte_len || 0),
+      Number(mapping.duration_sec || 0),
+      Math.round(Number(mapping.score || 0)),
+      mapping.pinned ? 1 : 0,
+      Number(mapping.expires_at || 0),
+      Number(mapping.updated_at || now),
+    );
+    return getMapping(mapping.track_id);
+  }
+
+  function deleteMapping(trackId) {
+    const info = stmtDeleteMapping.run(String(trackId));
+    return info.changes > 0;
+  }
+
+  function hydrateAudioCache(row) {
+    if (!row) return null;
+    return {
+      track_id: row.track_id,
+      file_name: row.file_name,
+      content_type: row.content_type,
+      byte_len: Number(row.byte_len || 0),
+      duration_sec: Number(row.duration_sec || 0),
+      last_accessed_at: Number(row.last_accessed_at || 0),
+      pinned: Boolean(row.pinned),
+    };
+  }
+
+  function getAudioCache(trackId) {
+    return hydrateAudioCache(stmtGetAudioCache.get(String(trackId)));
+  }
+
+  function touchAudioCache(trackId) {
+    stmtTouchAudioCache.run(Date.now(), String(trackId));
+  }
+
+  function saveAudioCache(entry) {
+    const now = Date.now();
+    stmtSaveAudioCache.run(
+      String(entry.track_id),
+      String(entry.file_name),
+      String(entry.content_type || 'audio/mp4'),
+      Number(entry.byte_len || 0),
+      Number(entry.duration_sec || 0),
+      Number(entry.last_accessed_at || now),
+      entry.pinned ? 1 : 0,
+    );
+    return getAudioCache(entry.track_id);
+  }
+
+  function deleteAudioCache(trackId) {
+    const info = stmtDeleteAudioCache.run(String(trackId));
+    return info.changes > 0;
+  }
+
+  function listAudioCacheLRU() {
+    return stmtListAudioCacheLRU.all().map(hydrateAudioCache);
+  }
+
+  function audioCacheStats() {
+    const row = stmtAudioCacheStats.get();
+    return { count: Number(row?.count || 0), bytes: Number(row?.bytes || 0) };
+  }
+
+  function getCachedTrackIds() {
+    return stmtGetCachedTrackIds.all().map((r) => r.track_id);
+  }
+
+  function hydrateLyrics(row) {
+    if (!row) return null;
+    return {
+      track_id: row.track_id,
+      synced_lrc: row.synced_lrc ?? null,
+      plain_lyrics: row.plain_lyrics ?? null,
+      instrumental: Boolean(row.instrumental),
+      status: row.status,
+      offset_ms: Number(row.offset_ms || 0),
+      source: row.source || 'lrclib',
+      updated_at: Number(row.updated_at || 0),
+    };
+  }
+
+  function getLyrics(trackId) {
+    return hydrateLyrics(stmtGetLyrics.get(String(trackId)));
+  }
+
+  function saveLyrics(entry) {
+    const now = Date.now();
+    stmtSaveLyrics.run(
+      String(entry.track_id),
+      entry.synced_lrc ?? null,
+      entry.plain_lyrics ?? null,
+      entry.instrumental ? 1 : 0,
+      String(entry.status || 'not_found'),
+      Math.round(Number(entry.offset_ms || 0)),
+      String(entry.source || 'lrclib'),
+      Number(entry.updated_at || now),
+    );
+    return getLyrics(entry.track_id);
+  }
+
+  function updateLyricsOffset(trackId, offsetMs) {
+    const info = stmtUpdateLyricsOffset.run(
+      Math.round(Number(offsetMs || 0)),
+      Date.now(),
+      String(trackId),
+    );
+    if (!info.changes) return null;
+    return getLyrics(trackId);
+  }
+
+  // Insert missing items. Never replace a newer local playlist or its ordering.
+  function mergeCollections(data, available) {
+    return runTransaction(() => {
+      let count = 0;
+      const imported = new Set();
+      const favorites = new Set(data.favorites);
+      for (const track of data.tracks) {
+        const local = track.source === 'local';
+        if (local && !available(track.id)) continue;
+        const existing = getTrack(track.id);
+        const jobId = local
+          ? track.id
+          : track.job_id && available(track.job_id)
+            ? track.job_id
+            : null;
+        if (!existing) runUpsertTrack({ ...track, job_id: jobId, is_favorite: false });
+        else if (jobId && !existing.job_id) setTrackJobId(track.id, jobId);
+        if (favorites.has(track.id) && !existing?.is_favorite) {
+          stmtSetFavorite.run(1, track.id);
+          count++;
+        }
+        imported.add(track.id);
+      }
+      const now = Date.now();
+      data.saved.forEach((id, i) => {
+        if (imported.has(id)) count += Number(saveTrack.run(id, now - i).changes);
+      });
+      const hasPlaylist = sqlite.prepare('SELECT 1 FROM playlists WHERE id=?');
+      for (const p of data.playlists) {
+        if (hasPlaylist.get(p.id)) continue;
+        stmtInsertPlaylist.run(
+          p.id,
+          p.title,
+          p.description,
+          p.cover_url,
+          p.created_at,
+          p.updated_at,
+        );
+        p.ids
+          .filter((id) => imported.has(id))
+          .forEach((id, index) => stmtInsertPlaylistTrack.run(p.id, id, index, p.updated_at));
+        count++;
+      }
+      const artist = sqlite.prepare(
+        'INSERT OR IGNORE INTO followed_artists(artist_id,name,picture_url,followed_at) VALUES (?,?,?,?)',
+      );
+      const album = sqlite.prepare(
+        'INSERT OR IGNORE INTO saved_albums(album_id,title,artist,artist_id,cover_url,release_date,saved_at) VALUES (?,?,?,?,?,?,?)',
+      );
+      for (const a of data.artists)
+        count += Number(artist.run(a.artist_id, a.name, a.picture_url, a.followed_at).changes);
+      for (const a of data.albums)
+        count += Number(
+          album.run(
+            a.album_id,
+            a.title,
+            a.artist,
+            a.artist_id,
+            a.cover_url,
+            a.release_date,
+            a.saved_at,
+          ).changes,
+        );
+      return count;
+    });
+  }
+
+  function close() {
+    sqlite.close();
+  }
+
+  return {
+    dbPath,
+    mergeCollections,
+    linkedJobIds: () =>
+      new Set(
+        sqlite
+          .prepare("SELECT job_id FROM tracks WHERE job_id IS NOT NULL AND source = 'deezer'")
+          .all()
+          .map((row) => row.job_id),
+      ),
+    upsertTrack,
+    upsertTracks,
+    getTrack,
+    setTrackJobId,
+    setFavorite,
+    getFavorites,
+    getSavedTracks: () => listSaved.all().map(hydrateTrack),
+    setSavedTrack,
+    getPlaylists,
+    getPlaylist,
+    createPlaylist,
+    updatePlaylist,
+    deletePlaylist,
+    addTrackToPlaylist,
+    removeTrackFromPlaylist,
+    movePlaylistTrack,
+    getFollowedArtists,
+    followArtist,
+    unfollowArtist,
+    getSavedAlbums,
+    saveAlbum,
+    unsaveAlbum,
+    recordPlay,
+    getHistory,
+    clearHistory,
+    recordSearch,
+    getSearchHistory,
+    removeSearchHistory,
+    clearSearchHistory,
+    getMapping,
+    saveMapping,
+    deleteMapping,
+    getAudioCache,
+    touchAudioCache,
+    saveAudioCache,
+    deleteAudioCache,
+    listAudioCacheLRU,
+    audioCacheStats,
+    getCachedTrackIds,
+    getLyrics,
+    saveLyrics,
+    updateLyricsOffset,
+    close,
+  };
+}
