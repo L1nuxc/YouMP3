@@ -1,5 +1,6 @@
 // Official Lucide icons, bundled locally. See THIRD-PARTY-NOTICES.md.
 const names = {
+  home: 'house',
   search: 'search',
   download: 'download',
   library: 'library-big',

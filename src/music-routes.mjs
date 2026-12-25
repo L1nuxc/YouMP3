@@ -137,6 +137,34 @@ export function createMusicRouter({
       return true;
     }
 
+    if (pathname === '/api/catalog/home') {
+      if (req.method !== 'GET') return (json(res, 405, { error: 'Метод не поддерживается' }), true);
+      const genreId = Number(u.searchParams.get('genre') || 0);
+      const result = await catalog.getHomeFeed(genreId);
+      json(res, 200, result);
+      return true;
+    }
+
+    if (pathname === '/api/catalog/mix') {
+      if (req.method !== 'GET') return (json(res, 405, { error: 'Метод не поддерживается' }), true);
+      const rawIds = (u.searchParams.get('artists') || '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const result = await catalog.getArtistMix(rawIds);
+      json(res, 200, result);
+      return true;
+    }
+
+    const playlistCatalogMatch = pathname.match(/^\/api\/catalog\/playlist\/([^/]+)$/);
+    if (playlistCatalogMatch) {
+      if (req.method !== 'GET') return (json(res, 405, { error: 'Метод не поддерживается' }), true);
+      const playlistId = decodeSegment(playlistCatalogMatch[1]);
+      const result = await catalog.getCatalogPlaylist(playlistId);
+      json(res, 200, result);
+      return true;
+    }
+
     const artistCatalogMatch = pathname.match(/^\/api\/catalog\/artist\/([^/]+)$/);
     if (artistCatalogMatch) {
       if (req.method !== 'GET') return (json(res, 405, { error: 'Метод не поддерживается' }), true);

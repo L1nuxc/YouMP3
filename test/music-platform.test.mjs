@@ -4,8 +4,17 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createMusicDb } from '../src/music-db.mjs';
-import { normalizeDeezerTrack } from '../src/catalog.mjs';
-import { scoreCandidate, createAudioResolver } from '../src/fast-resolver.mjs';
+import {
+  normalizeDeezerTrack,
+  getHomeFeed,
+  getCatalogPlaylist,
+  getArtistMix,
+} from '../src/catalog.mjs';
+import {
+  scoreCandidate,
+  createAudioResolver,
+  buildYouTubeFallbackUrl,
+} from '../src/fast-resolver.mjs';
 import {
   parseAudioPlaylist,
   soundCloudAudio,
@@ -528,4 +537,82 @@ test('prepared audio reads only the introduction and plays while the first segme
   }
   assert.equal(rest, 'tail2.m4s3.m4s');
   assert.equal(requests.length, 5);
+});
+
+test('buildYouTubeFallbackUrl derives official mn/fvip CDN failover host safely', () => {
+  const url =
+    'https://rr3---sn-c5niuxaxjvh-045l.googlevideo.com/videoplayback?itag=251&mn=sn-c5niuxaxjvh-045l,sn-gvnuxaxjvh-bvwz&fvip=7';
+  const fb = buildYouTubeFallbackUrl(url);
+  assert.ok(fb);
+  const parsed = new URL(fb);
+  assert.equal(parsed.hostname, 'rr7---sn-gvnuxaxjvh-bvwz.googlevideo.com');
+  assert.equal(parsed.searchParams.get('fallback_count'), '1');
+
+  assert.equal(buildYouTubeFallbackUrl('https://example.com/audio.mp3?mn=a,b&fvip=2'), null);
+  assert.equal(
+    buildYouTubeFallbackUrl('https://rr1---sn-a.googlevideo.com/videoplayback?mn=sn-a&fvip=1'),
+    null,
+  );
+  assert.equal(
+    buildYouTubeFallbackUrl(
+      'https://rr1---sn-a.googlevideo.com/videoplayback?mn=sn-a,evil.host&fvip=1',
+    ),
+    null,
+  );
+});
+
+test('getHomeFeed, getCatalogPlaylist, and getArtistMix return populated discovery data', async (t) => {
+  const sampleTrack = {
+    id: 501,
+    title: 'Neon Sky',
+    duration: 210,
+    artist: { id: 10, name: 'Nova' },
+    album: {
+      id: 20,
+      title: 'Horizon',
+      cover_big: 'https://cdn-images.dzcdn.net/images/cover/a/500x500-000000-80-0-0.jpg',
+    },
+  };
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    const p = new URL(url).pathname;
+    if (p === '/chart/132/tracks') return Response.json({ data: [sampleTrack] });
+    if (p === '/chart/132/playlists')
+      return Response.json({
+        data: [{ id: 777, title: 'Pop Hits', nb_tracks: 40, user: { name: 'Deezer' } }],
+      });
+    if (p === '/chart/132/artists')
+      return Response.json({ data: [{ id: 10, name: 'Nova', nb_fan: 5000 }] });
+    if (p === '/editorial/132/selection') return Response.json({ data: [] });
+    if (p === '/playlist/777')
+      return Response.json({
+        id: 777,
+        title: 'Pop Hits',
+        nb_tracks: 1,
+        creator: { name: 'Deezer' },
+        tracks: { data: [sampleTrack] },
+      });
+    if (p === '/artist/10/related')
+      return Response.json({ data: [{ id: 11, name: 'Echo', nb_fan: 3000 }] });
+    if (p === '/artist/11/top')
+      return Response.json({
+        data: [{ ...sampleTrack, id: 502, title: 'Starlight', artist: { id: 11, name: 'Echo' } }],
+      });
+    return Response.json({ data: [] });
+  });
+
+  const home = await getHomeFeed(132);
+  assert.equal(home.genreId, 132);
+  assert.equal(home.tracks.length, 1);
+  assert.equal(home.playlists[0].title, 'Pop Hits');
+  assert.equal(home.albums.length, 1);
+  assert.equal(home.albums[0].title, 'Horizon');
+  assert.equal(home.artists[0].name, 'Nova');
+
+  const pl = await getCatalogPlaylist(777);
+  assert.equal(pl.playlist.title, 'Pop Hits');
+  assert.equal(pl.tracks[0].id, 'dz:501');
+
+  const mix = await getArtistMix([10]);
+  assert.equal(mix.artists[0].name, 'Echo');
+  assert.equal(mix.tracks[0].id, 'dz:502');
 });

@@ -26,6 +26,8 @@ let selected = 'mp3',
   jobs = [],
   signature = '';
 function page(name) {
+  if ($('#home-page')) $('#home-page').hidden = name !== 'home';
+  if ($('#favorites-page')) $('#favorites-page').hidden = name !== 'favorites-listener';
   $('#download-page').hidden = name !== 'download';
   $('#library-page').hidden = name !== 'library';
   $('#settings-page').hidden = name !== 'settings';
@@ -1437,7 +1439,19 @@ $('#update-action').onclick = async () => {
   if (r?.error) $('#update-status').textContent = r.error;
   else await showUpdates();
 };
-setInterval(() => showUpdates(), 3000);
+let updatesTimer;
+function scheduleUpdatePoll() {
+  clearTimeout(updatesTimer);
+  const idle = ['development', 'up-to-date'].includes(updateState?.status);
+  updatesTimer = setTimeout(
+    async () => {
+      if (!document.hidden) await showUpdates();
+      scheduleUpdatePoll();
+    },
+    idle ? 60000 : 3000,
+  );
+}
+scheduleUpdatePoll();
 
 // Studio design: presentation remains separate from download/audio operations.
 function studioIcon(name) {
@@ -1477,8 +1491,9 @@ function report(error) {
 const previousPage = page;
 page = function (name) {
   activePage = name;
-  const library = name === 'favorites' ? 'library' : name;
-  previousPage(library);
+  const isListenerFav = name === 'favorites' && document.body.dataset.mode === 'listener';
+  const target = isListenerFav ? 'favorites-listener' : name === 'favorites' ? 'library' : name;
+  previousPage(target);
   document.body.dataset.page = name;
   document.body.classList.toggle('wide-workspace', name === 'settings');
   document.body.classList.remove('inspector-drawer');
@@ -1492,7 +1507,7 @@ page = function (name) {
   }
   $('#track-inspector').hidden = !['library', 'favorites'].includes(name);
   $('#queue-panel').hidden = ['library', 'favorites'].includes(name);
-  if (['library', 'favorites'].includes(name)) render();
+  if (['library', 'favorites'].includes(name) && !isListenerFav) render();
 };
 const fallbackCoverSvg = (() => {
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -2275,7 +2290,7 @@ for (const b of document.querySelectorAll('button[data-page]')) {
 }
 document.querySelector('.brand').onclick = (e) => {
   e.preventDefault();
-  page('discover');
+  page(document.body.dataset.mode === 'listener' ? 'home' : 'discover');
 };
 
 const musicOnline = openOnline;
@@ -2544,10 +2559,13 @@ page = (name) => {
   localStorage.setItem('page-scrolls', JSON.stringify(scrolls));
 };
 const savedPage = stateRead('workspace-state', {}).page;
+const defaultLandingPage = document.body.dataset.mode === 'listener' ? 'home' : 'discover';
 page(
-  ['discover', 'download', 'library', 'favorites', 'settings'].includes(savedPage)
-    ? savedPage
-    : 'discover',
+  ['home', 'discover', 'download', 'library', 'favorites', 'settings'].includes(savedPage)
+    ? savedPage === 'home' && document.body.dataset.mode !== 'listener'
+      ? 'discover'
+      : savedPage
+    : defaultLandingPage,
 );
 const flushPreferences = window.yoump3FlushPreferences;
 window.yoump3FlushPreferences = async () => {
@@ -2588,7 +2606,7 @@ scheduleRefresh = () => {
       if (!document.hidden) await refresh();
       scheduleRefresh();
     },
-    active ? 1500 : 10000,
+    active ? 1500 : 30000,
   );
 };
 document.addEventListener('visibilitychange', () => {
@@ -2739,9 +2757,17 @@ scheduleRefresh();
   page = (name) => {
     prevPageFn(name);
     if (name === 'detail') $('#workspace').scrollTop = 0;
-    const catalogLibrary =
-      musicPlatform?.state.mode === 'listener' || document.body.dataset.studioView === 'catalog';
-    if (name === 'favorites' && catalogLibrary) musicPlatform.setLibraryTab('favorites');
+    const isListener = musicPlatform?.state.mode === 'listener';
+    const catalogLibrary = isListener || document.body.dataset.studioView === 'catalog';
+    if (name === 'home' && isListener) void musicPlatform.renderHomePage();
+    if (name === 'favorites') {
+      if (isListener) {
+        musicPlatform.renderFavoritesPage();
+        void musicPlatform.refreshMusicLibrary();
+      } else if (catalogLibrary) {
+        musicPlatform.setLibraryTab('favorites');
+      }
+    }
     if (name === 'library' && catalogLibrary) {
       if (musicPlatform.state.libraryTab === 'favorites') musicPlatform.setLibraryTab('tracks');
       void musicPlatform.refreshMusicLibrary();
@@ -2789,11 +2815,15 @@ scheduleRefresh();
     document.body.classList.toggle('panel-hidden', hidePanel);
     document.body.classList.remove('inspector-drawer');
 
-    // If user leaves Studio mode while on Download page, move cleanly to Search
+    // If user leaves Studio mode while on Download page, move cleanly to Home;
+    // if entering Studio mode while on Home, move cleanly to Search.
     if (!isStudio && !$('#download-page').hidden) {
+      page('home');
+    } else if (isStudio && !$('#home-page')?.hidden) {
       page('discover');
     }
     musicPlatform?.renderListenerLibrary();
+    if (!isStudio) musicPlatform?.renderFavoritesPage();
   }
 
   musicPlatform = createMusicPlatformController({
@@ -2813,6 +2843,7 @@ scheduleRefresh();
       await refresh();
       ymPlayerUI?.updateLikes();
     },
+    onLikesChanged: () => ymPlayerUI?.updateLikes(),
     onToast: toast,
     onSidebarPlaylistsChanged: (playlists, activeId) => {
       floatingSidebar?.renderPlaylists(playlists, activeId);
@@ -2830,7 +2861,8 @@ scheduleRefresh();
       signature = '';
       render();
       applyAppMode(mode);
-      if (activePage === 'detail') page('discover');
+      if (activePage === 'detail') page(mode === 'listener' ? 'home' : 'discover');
+      else if (activePage === 'home' && mode === 'studio') page('discover');
       else if (activePage === 'favorites' || activePage === 'library') page(activePage);
       void refresh();
       void refreshCacheStats();
@@ -2883,6 +2915,14 @@ scheduleRefresh();
         openTrim(job);
       },
       onSwitchSource: (track, anchor) => musicPlatform.openSourceSwitcher(track, anchor),
+      onOpenOriginal: async (track) => {
+        if (!track?.source_url) return;
+        try {
+          await openOriginal({ url: track.source_url });
+        } catch (e) {
+          toast(e?.message || 'Не удалось открыть ссылку');
+        }
+      },
       onEditMetadata: (track) => {
         const jobId = track?.job_id || (track?.source === 'local' ? track.id : null);
         const job = jobs.find((j) => j.id === jobId);
@@ -2966,13 +3006,16 @@ scheduleRefresh();
     pendingLocalRestore = null;
   }
 
-  // Refresh Listener Library whenever local jobs update
+  // Refresh Listener Library & Favorites whenever local jobs update
   const origRefresh = refresh;
   refresh = async (...args) => {
     const before = jobs;
     const out = await origRefresh(...args);
     restorePlayback();
-    if (jobs !== before) musicPlatform.renderListenerLibrary();
+    if (jobs !== before) {
+      musicPlatform.renderListenerLibrary();
+      musicPlatform.renderFavoritesPage();
+    }
     return out;
   };
 
@@ -2986,7 +3029,9 @@ scheduleRefresh();
       void musicPlatform.togglePlaylistTrack(id, track, 'add').catch(report),
   });
 
-  // Mount Catalog Search, Detail View, and Listener Library
+  // Mount Home, Favorites, Catalog Search, Detail View, and Listener Library
+  musicPlatform.mountHomePage($('#home-page'));
+  musicPlatform.mountFavoritesPage($('#favorites-page'));
   musicPlatform.mountCatalogSearch($('#discover-page'), {
     onCloseRawSource: () => {
       void cancelSearch();
@@ -3065,8 +3110,10 @@ scheduleRefresh();
 
   // Apply saved mode & load music library
   applyAppMode(musicPlatform.state.mode);
-  if (activePage === 'favorites' && musicPlatform.state.mode === 'listener')
-    musicPlatform.setLibraryTab('favorites');
+  if (musicPlatform.state.mode === 'listener') {
+    if (activePage === 'home') void musicPlatform.renderHomePage();
+    else if (activePage === 'favorites') page('favorites');
+  }
   void musicPlatform.refreshMusicLibrary();
   void refreshCacheStats();
 

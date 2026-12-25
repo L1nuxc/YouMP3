@@ -6,9 +6,8 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import { promisify } from 'node:util';
 import { rangeHeader } from './media.mjs';
-import { createAudioWorker } from './audio-worker.mjs';
-import { soundCloudAudio, loadSoundCloudStart, streamSoundCloudStart } from './audio-stream.mjs';
-import { searchArgs, normalizeResults } from './search.mjs';
+import { soundCloudAudio } from './audio-stream.mjs';
+import { searchAndResolveSoundCloud, resolveSoundCloudPageUrl } from './soundcloud-api.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -16,6 +15,7 @@ const YTMUSIC_SEARCH_URL = 'https://music.youtube.com/youtubei/v1/search?prettyP
 const YT_IOS_PLAYER_URL = 'https://www.youtube.com/youtubei/v1/player?prettyPrint=false';
 const IOS_USER_AGENT =
   'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)';
+const ANDROID_USER_AGENT = 'com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip';
 const WEB_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
@@ -312,7 +312,37 @@ function parseExpireFromUrl(streamUrl) {
   return Math.floor(Date.now() / 1000) + 5 * 3600;
 }
 
-export async function resolveIosStream(videoId) {
+function pickBestYoutubeAudioFormat(data) {
+  if (data?.playabilityStatus?.status !== 'OK') {
+    throw new Error(data?.playabilityStatus?.reason || 'YouTube stream unavailable');
+  }
+  const formats = (data?.streamingData?.adaptiveFormats || []).filter(
+    (f) => typeof f?.mimeType === 'string' && f.mimeType.startsWith('audio/') && f.url,
+  );
+  if (!formats.length) {
+    throw new Error('No audio adaptiveFormats returned');
+  }
+  formats.sort((a, b) => {
+    const aPref = a.mimeType.startsWith('audio/webm') || a.mimeType.startsWith('audio/mp4') ? 1 : 0;
+    const bPref = b.mimeType.startsWith('audio/webm') || b.mimeType.startsWith('audio/mp4') ? 1 : 0;
+    if (aPref !== bPref) return bPref - aPref;
+    return Number(b.bitrate || 0) - Number(a.bitrate || 0);
+  });
+  const best = formats[0];
+  const contentType = best.mimeType.split(';')[0].trim();
+  return {
+    stream_url: best.url,
+    content_type: contentType,
+    byte_len: Number(best.contentLength || 0),
+    duration_sec: best.approxDurationMs ? Number(best.approxDurationMs) / 1000 : 0,
+    expires_at: parseExpireFromUrl(best.url),
+  };
+}
+
+export async function resolveIosStream(videoId, signal) {
+  const fetchSig = signal
+    ? AbortSignal.any([signal, AbortSignal.timeout(5500)])
+    : AbortSignal.timeout(5500);
   const res = await fetch(YT_IOS_PLAYER_URL, {
     method: 'POST',
     headers: {
@@ -336,41 +366,82 @@ export async function resolveIosStream(videoId) {
         },
       },
     }),
-    signal: AbortSignal.timeout(8000),
+    signal: fetchSig,
   });
 
   if (!res.ok) {
     throw new Error(`YouTube IOS player HTTP ${res.status}`);
   }
 
-  const data = await res.json();
-  if (data?.playabilityStatus?.status !== 'OK') {
-    throw new Error(data?.playabilityStatus?.reason || 'YouTube stream unavailable');
-  }
+  return pickBestYoutubeAudioFormat(await res.json());
+}
 
-  const formats = (data?.streamingData?.adaptiveFormats || []).filter(
-    (f) => typeof f?.mimeType === 'string' && f.mimeType.startsWith('audio/') && f.url,
-  );
-  if (!formats.length) {
-    throw new Error('No audio adaptiveFormats returned');
-  }
-
-  formats.sort((a, b) => {
-    const aPref = a.mimeType.startsWith('audio/webm') || a.mimeType.startsWith('audio/mp4') ? 1 : 0;
-    const bPref = b.mimeType.startsWith('audio/webm') || b.mimeType.startsWith('audio/mp4') ? 1 : 0;
-    if (aPref !== bPref) return bPref - aPref;
-    return Number(b.bitrate || 0) - Number(a.bitrate || 0);
+async function resolveAndroidStream(videoId, signal) {
+  const fetchSig = signal
+    ? AbortSignal.any([signal, AbortSignal.timeout(5500)])
+    : AbortSignal.timeout(5500);
+  const res = await fetch(YT_IOS_PLAYER_URL, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'User-Agent': ANDROID_USER_AGENT,
+      'X-YouTube-Client-Name': '3',
+      'X-YouTube-Client-Version': '20.10.38',
+    },
+    body: JSON.stringify({
+      videoId,
+      context: {
+        client: {
+          clientName: 'ANDROID',
+          clientVersion: '20.10.38',
+          androidSdkVersion: 34,
+          hl: 'en',
+          gl: 'US',
+        },
+      },
+    }),
+    signal: fetchSig,
   });
+  if (!res.ok) throw new Error(`YouTube ANDROID player HTTP ${res.status}`);
+  return pickBestYoutubeAudioFormat(await res.json());
+}
 
-  const best = formats[0];
-  const contentType = best.mimeType.split(';')[0].trim();
-  return {
-    stream_url: best.url,
-    content_type: contentType,
-    byte_len: Number(best.contentLength || 0),
-    duration_sec: best.approxDurationMs ? Number(best.approxDurationMs) / 1000 : 0,
-    expires_at: parseExpireFromUrl(best.url),
-  };
+async function resolveYouTubeInnertube(videoId, signal) {
+  try {
+    return await resolveIosStream(videoId, signal);
+  } catch (iosErr) {
+    if (signal?.aborted) throw iosErr;
+    return resolveAndroidStream(videoId, signal);
+  }
+}
+
+export function buildYouTubeFallbackUrl(streamUrl) {
+  try {
+    const u = new URL(streamUrl);
+    if (!u.hostname.endsWith('.googlevideo.com')) return null;
+    const mn = (u.searchParams.get('mn') || '').split(',').filter(Boolean);
+    const fvip = u.searchParams.get('fvip') || '';
+    if (mn.length < 2 || !/^[a-z0-9-]+$/i.test(mn[1]) || !/^\d+$/.test(fvip)) return null;
+    const fallbackHost = `rr${fvip}---${mn[1]}.googlevideo.com`;
+    if (fallbackHost === u.hostname) return null;
+    const fb = new URL(streamUrl);
+    fb.hostname = fallbackHost;
+    fb.searchParams.set('fallback_count', '1');
+    return fb.href;
+  } catch {
+    return null;
+  }
+}
+
+function cleanTrackTitle(title) {
+  return String(title || '')
+    .replace(
+      /\s*[\(\[][^)\]]*(?:remaster|deluxe|version|edit|explicit|bonus|mono|stereo|anniversary|mix|feat\.|ft\.)[^)\]]*[\)\]]/gi,
+      '',
+    )
+    .replace(/\s+-\s+(?:remaster|single|radio edit|explicit).*$/i, '')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
 function mimeForExt(ext) {
@@ -427,77 +498,40 @@ export function createAudioResolver({
   const inFlightResolves = new Map();
   const inFlightCache = new Set();
   const pendingMp4 = new Map();
-  const worker = createAudioWorker(ytdlp, scoreCandidate);
-  // Keep the initialization and one bounded segment per track in memory.
-  const starts = new Map();
+  const slowHosts = new Map(); // hostname -> expiresAtMs
   let stopped = false;
-  function discardStart(id, consumed = false) {
-    const entry = starts.get(id);
-    if (!entry) return;
-    clearTimeout(entry.timer);
-    if (!consumed) entry.controller.abort();
-    starts.delete(id);
-  }
-  function prepareStart(track, foreground = false) {
-    const existing = starts.get(track.id);
-    if (existing) {
-      if (foreground && !existing.failed) existing.foreground = true;
-      starts.delete(track.id);
-      starts.set(track.id, existing);
-      return existing.promise;
-    }
-    const mapping = db.getMapping(track.id);
-    if (stopped || !ytdlp || track.source !== 'deezer' || mapping?.pinned || !track.title) return;
-    if (starts.size >= 6) {
-      const oldest = [...starts.keys()].find((id) => !starts.get(id).foreground);
-      if (!oldest) return;
-      discardStart(oldest);
-    }
-    const controller = new AbortController();
-    const entry = { controller, foreground };
-    entry.timer = setTimeout(() => discardStart(track.id), 60000);
-    entry.timer.unref();
-    starts.set(track.id, entry);
-    entry.promise = (async () => {
-      const candidate =
-        mapping?.provider === 'soundcloud' &&
-        mapping.expires_at > Date.now() / 1000 + 75 &&
-        mapping.content_type === 'audio/mp4'
-          ? mapping
-          : await worker.lookup(track);
-      if (!candidate || controller.signal.aborted) return null;
-      const start = await loadSoundCloudStart(candidate, controller.signal);
-      if (start instanceof Response) {
-        await start.body?.cancel();
-        return null;
+
+  function isSlowHost(urlStr) {
+    try {
+      const host = new URL(urlStr).hostname;
+      const until = slowHosts.get(host);
+      if (!until) return false;
+      if (Date.now() >= until) {
+        slowHosts.delete(host);
+        return false;
       }
-      if (controller.signal.aborted) return null;
-      return { mapping: candidate, start };
-    })()
-      .catch(() => null)
-      .then((value) => {
-        // A click immediately following unsuccessful prefetch should fall through
-        // to the other provider instead of repeating the same search.
-        if (!value && starts.get(track.id) === entry) {
-          clearTimeout(entry.timer);
-          entry.foreground = false;
-          entry.failed = true;
-          entry.timer = setTimeout(() => discardStart(track.id), 8000);
-          entry.timer.unref();
-        }
-        return value;
-      });
-    return entry.promise;
-  }
-  function close() {
-    stopped = true;
-    for (const id of starts.keys()) discardStart(id);
-    worker.close();
+      return true;
+    } catch {
+      return false;
+    }
   }
 
-  function buildSearchQuery(track) {
+  function markSlowHost(urlStr) {
+    try {
+      const host = new URL(urlStr).hostname;
+      if (slowHosts.size >= 100) slowHosts.delete(slowHosts.keys().next().value);
+      slowHosts.set(host, Date.now() + 2 * 60 * 1000);
+    } catch {}
+  }
+
+  function close() {
+    stopped = true;
+  }
+
+  function buildSearchQuery(track, clean = false) {
     const artist = String(track?.artist || '').trim();
-    const title = String(track?.title || '').trim();
+    const titleRaw = String(track?.title || '').trim();
+    const title = clean ? cleanTrackTitle(titleRaw) || titleRaw : titleRaw;
     return [artist, title].filter(Boolean).join(' ').trim();
   }
 
@@ -588,55 +622,28 @@ export function createAudioResolver({
     };
   }
 
-  async function soundCloudFallback(track) {
+  async function soundCloudFallback(track, signal) {
     const key = 'sc:' + track.id;
     if (inFlightResolves.has(key)) return inFlightResolves.get(key);
     const pending = (async () => {
+      // Pure Node.js SoundCloud API v2 lookup (zero subprocesses, ~400ms).
       const query = buildSearchQuery(track);
-      // Resolve the strongest hit in one extractor run for the common case.
-      try {
-        const audio = await resolveWithYtDlp('scsearch1:' + query, {
-          provider: 'soundcloud',
-          matchTrack: track,
-        });
+      let found = await searchAndResolveSoundCloud(track, scoreCandidate, { query, signal }).catch(
+        () => null,
+      );
+      if (!found && !signal?.aborted) {
+        const cleaned = buildSearchQuery(track, true);
+        if (cleaned && cleaned !== query) {
+          found = await searchAndResolveSoundCloud(track, scoreCandidate, {
+            query: cleaned,
+            signal,
+          }).catch(() => null);
+        }
+      }
+      if (found) {
         const current = db.getMapping(track.id);
         if (current?.pinned) return current;
-        return db.saveMapping({ track_id: track.id, ...audio });
-      } catch {
-        /* Rank alternatives when the first hit is a preview or a different version. */
-      }
-      const { stdout } = await execFileAsync(
-        ytdlp,
-        searchArgs({ service: 'soundcloud', query, page: 1 }),
-        {
-          timeout: 15000,
-          maxBuffer: 8 * 1024 * 1024,
-          windowsHide: true,
-        },
-      );
-      const candidates = normalizeResults(JSON.parse(stdout), 'soundcloud')
-        .map((item) => ({ ...item, duration_sec: item.duration }))
-        .map((item) => ({ ...item, score: scoreCandidate(item, track) }))
-        .filter(
-          (item) =>
-            item.score >= 55 &&
-            item.duration > 0 &&
-            (!track.duration_sec || Math.abs(item.duration - track.duration_sec) <= 8),
-        )
-        .sort((a, b) => b.score - a.score);
-      for (const candidate of candidates.slice(0, 2)) {
-        try {
-          const audio = await resolveWithYtDlp(candidate.url, {
-            provider: 'soundcloud',
-            score: candidate.score,
-          });
-          if (Math.abs(audio.duration_sec - candidate.duration) > 4) continue;
-          const current = db.getMapping(track.id);
-          if (current?.pinned) return current;
-          return db.saveMapping({ track_id: track.id, ...audio });
-        } catch {
-          /* Try the next full-length match. */
-        }
+        return db.saveMapping(found);
       }
       throw new Error('Не найдена полная версия трека');
     })().finally(() => inFlightResolves.delete(key));
@@ -644,18 +651,59 @@ export function createAudioResolver({
     return pending;
   }
 
+  async function findYouTubeCandidates(track) {
+    const query = buildSearchQuery(track);
+    if (!query) return [];
+    let candidates = [];
+    try {
+      candidates = await searchYtMusic(query);
+    } catch {}
+    let scored = candidates
+      .map((c) => ({ ...c, score: scoreCandidate(c, track) }))
+      .sort((a, b) => b.score - a.score);
+
+    const cleaned = buildSearchQuery(track, true);
+    if ((!scored.length || scored[0].score < 60) && cleaned && cleaned !== query) {
+      try {
+        const extra = await searchYtMusic(cleaned);
+        const byId = new Map(scored.map((c) => [c.videoId, c]));
+        for (const c of extra) {
+          if (!byId.has(c.videoId)) byId.set(c.videoId, { ...c, score: scoreCandidate(c, track) });
+        }
+        scored = [...byId.values()].sort((a, b) => b.score - a.score);
+      } catch {}
+    }
+    return scored;
+  }
+
+  async function resolveYouTubeCandidate(track, candidate, pinned = false, signal) {
+    const pageUrl = `https://www.youtube.com/watch?v=${candidate.videoId}`;
+    const info = await resolveYouTubeInnertube(candidate.videoId, signal);
+    return {
+      track_id: track.id,
+      provider: 'youtube',
+      video_id: candidate.videoId,
+      page_url: pageUrl,
+      ...info,
+      duration_sec: info.duration_sec || candidate.duration_sec || track.duration_sec || 0,
+      score: candidate.score || 100,
+      pinned,
+      updated_at: Date.now(),
+    };
+  }
+
   async function resolveUncached(track, existingPinned = null) {
     const sc = isSoundCloudTrack(track);
     if (existingPinned?.page_url) {
       if (existingPinned.provider === 'youtube' && existingPinned.video_id) {
         try {
-          const ios = await resolveIosStream(existingPinned.video_id);
+          const info = await resolveYouTubeInnertube(existingPinned.video_id);
           return db.saveMapping({
             track_id: track.id,
             provider: 'youtube',
             video_id: existingPinned.video_id,
             page_url: existingPinned.page_url,
-            ...ios,
+            ...info,
             score: existingPinned.score || 100,
             pinned: true,
             updated_at: Date.now(),
@@ -669,6 +717,16 @@ export function createAudioResolver({
           return db.saveMapping({ track_id: track.id, ...ytdlpRes });
         }
       }
+      if (existingPinned.provider === 'soundcloud' || sc) {
+        try {
+          const scRes = await resolveSoundCloudPageUrl(existingPinned.page_url, {
+            trackId: track.id,
+            score: existingPinned.score || 100,
+            pinned: true,
+          });
+          return db.saveMapping(scRes);
+        } catch {}
+      }
       const ytdlpRes = await resolveWithYtDlp(existingPinned.page_url, {
         provider: existingPinned.provider || (sc ? 'soundcloud' : 'youtube'),
         score: existingPinned.score || 100,
@@ -678,11 +736,19 @@ export function createAudioResolver({
     }
 
     if (sc && track.source_url) {
-      const ytdlpRes = await resolveWithYtDlp(track.source_url, {
-        provider: 'soundcloud',
-        score: 100,
-      });
-      return db.saveMapping({ track_id: track.id, ...ytdlpRes });
+      try {
+        const scRes = await resolveSoundCloudPageUrl(track.source_url, {
+          trackId: track.id,
+          score: 100,
+        });
+        return db.saveMapping(scRes);
+      } catch {
+        const ytdlpRes = await resolveWithYtDlp(track.source_url, {
+          provider: 'soundcloud',
+          score: 100,
+        });
+        return db.saveMapping({ track_id: track.id, ...ytdlpRes });
+      }
     }
 
     const query = buildSearchQuery(track);
@@ -694,39 +760,19 @@ export function createAudioResolver({
       throw new Error('Cannot resolve track without title/artist or source_url');
     }
 
-    let bestCandidate = null;
-    try {
-      const candidates = await searchYtMusic(query);
-      if (candidates.length) {
-        const scored = candidates
-          .map((c) => ({ ...c, score: scoreCandidate(c, track) }))
-          .sort((a, b) => b.score - a.score);
-        bestCandidate = scored[0];
-      }
-    } catch {}
-
-    if (bestCandidate?.videoId) {
-      const pageUrl = `https://www.youtube.com/watch?v=${bestCandidate.videoId}`;
+    const scored = await findYouTubeCandidates(track);
+    for (const candidate of scored.slice(0, 2)) {
+      if (!candidate?.videoId) continue;
       try {
-        const ios = await resolveIosStream(bestCandidate.videoId);
-        return db.saveMapping({
-          track_id: track.id,
-          provider: 'youtube',
-          video_id: bestCandidate.videoId,
-          page_url: pageUrl,
-          ...ios,
-          duration_sec: ios.duration_sec || bestCandidate.duration_sec || track.duration_sec || 0,
-          score: bestCandidate.score,
-          pinned: false,
-          updated_at: Date.now(),
-        });
-      } catch {
-        const ytdlpRes = await resolveWithYtDlp(pageUrl, {
-          provider: 'youtube',
-          score: bestCandidate.score,
-        });
-        return db.saveMapping({ track_id: track.id, ...ytdlpRes });
-      }
+        const mapped = await resolveYouTubeCandidate(track, candidate, false);
+        return db.saveMapping(mapped);
+      } catch {}
+    }
+
+    if (track.source === 'deezer') {
+      try {
+        return await soundCloudFallback(track);
+      } catch {}
     }
 
     const ytdlpRes = await resolveWithYtDlp(`ytsearch1:${query}`, { provider: 'youtube' });
@@ -784,7 +830,6 @@ export function createAudioResolver({
     async function commit(mapping) {
       db.upsertTrack(track);
       const saved = db.saveMapping(mapping);
-      discardStart(track.id);
       await removeDiskCacheForTrack(track.id);
       return saved;
     }
@@ -798,7 +843,7 @@ export function createAudioResolver({
 
     if (provider === 'youtube' && videoId) {
       try {
-        const ios = await resolveIosStream(videoId);
+        const ios = await resolveYouTubeInnertube(videoId);
         return commit({
           track_id: track.id,
           provider: 'youtube',
@@ -827,21 +872,21 @@ export function createAudioResolver({
   }
 
   function prepareTracks(tracks) {
-    if (!Array.isArray(tracks) || !tracks.length) return;
-    const batch = tracks.filter((t) => t && (t.id || t.deezer_id)).slice(0, 5);
+    if (stopped || !Array.isArray(tracks) || !tracks.length) return;
+    // Only pre-resolve lightweight stream URLs for at most 2 upcoming queue tracks (zero yt-dlp).
+    const batch = tracks.filter((t) => t && (t.id || t.deezer_id)).slice(0, 2);
     if (!batch.length) return;
     try {
       db.upsertTracks(batch);
     } catch {}
 
+    const nowSec = Math.floor(Date.now() / 1000);
     for (const t of batch) {
       const normalized = t.id ? t : { ...t, id: 'dz:' + t.deezer_id };
       if (db.getAudioCache(normalized.id)) continue;
-      if (normalized.source === 'deezer' && !db.getMapping(normalized.id)?.pinned && ytdlp) {
-        prepareStart(normalized);
-      } else {
-        void resolveTrack(normalized).catch(() => {});
-      }
+      const existing = db.getMapping(normalized.id);
+      if (existing?.stream_url && existing.expires_at > nowSec + 60) continue;
+      void resolveTrack(normalized).catch(() => {});
     }
   }
 
@@ -973,23 +1018,142 @@ export function createAudioResolver({
     return true;
   }
 
+  async function fetchYouTubeStreamHedged(streamUrl, req, controller) {
+    const signal = controller.signal;
+    const headers = { 'User-Agent': IOS_USER_AGENT };
+    if (req.headers.range) headers.Range = req.headers.range;
+
+    const fallbackUrl = buildYouTubeFallbackUrl(streamUrl);
+    if (!fallbackUrl) {
+      const deadline = new AbortController();
+      const timeout = setTimeout(() => deadline.abort(), 3000);
+      try {
+        const res = await fetch(streamUrl, {
+          method: req.method,
+          headers,
+          signal: AbortSignal.any([signal, deadline.signal]),
+        });
+        if (!res.ok && res.status !== 416) {
+          await res.body?.cancel();
+          throw new Error('Audio HTTP ' + res.status);
+        }
+        return { response: res, winningUrl: streamUrl };
+      } catch (err) {
+        if (!signal.aborted) markSlowHost(streamUrl);
+        throw err;
+      } finally {
+        clearTimeout(timeout);
+      }
+    }
+
+    const primarySlow = isSlowHost(streamUrl);
+    const firstUrl = primarySlow ? fallbackUrl : streamUrl;
+    const secondUrl = primarySlow ? streamUrl : fallbackUrl;
+
+    const firstCtrl = new AbortController();
+    const secondCtrl = new AbortController();
+    const abortBoth = () => {
+      firstCtrl.abort();
+      secondCtrl.abort();
+    };
+    signal.addEventListener('abort', abortBoth, { once: true });
+
+    let hedgeTimer;
+    let firstTimer;
+    let secondTimer;
+    let settled = false;
+
+    const attempt = (targetUrl, localCtrl, timeoutMs) =>
+      new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          localCtrl.abort();
+          if (!signal.aborted) markSlowHost(targetUrl);
+          reject(new Error('Stream host timeout'));
+        }, timeoutMs);
+        if (localCtrl === firstCtrl) firstTimer = timer;
+        else secondTimer = timer;
+
+        fetch(targetUrl, {
+          method: req.method,
+          headers,
+          signal: localCtrl.signal,
+        })
+          .then(async (res) => {
+            clearTimeout(timer);
+            if (!res.ok && res.status !== 416) {
+              await res.body?.cancel();
+              reject(new Error('Audio HTTP ' + res.status));
+              return;
+            }
+            if (settled) {
+              await res.body?.cancel();
+              return;
+            }
+            resolve({ response: res, winningUrl: targetUrl });
+          })
+          .catch((err) => {
+            clearTimeout(timer);
+            reject(err);
+          });
+      });
+
+    return new Promise((resolve, reject) => {
+      let pending = 2;
+      let lastError;
+      let secondStarted = false;
+
+      const onWin = (result, winnerCtrl) => {
+        if (settled) {
+          result.response.body?.cancel().catch(() => {});
+          return;
+        }
+        settled = true;
+        clearTimeout(hedgeTimer);
+        clearTimeout(firstTimer);
+        clearTimeout(secondTimer);
+        signal.removeEventListener('abort', abortBoth);
+        if (winnerCtrl === firstCtrl) secondCtrl.abort();
+        else firstCtrl.abort();
+        resolve(result);
+      };
+
+      const onFail = (err) => {
+        lastError = err;
+        if (!secondStarted && !settled && !signal.aborted) {
+          clearTimeout(hedgeTimer);
+          startSecond();
+        }
+        pending--;
+        if (pending <= 0 && !settled) {
+          settled = true;
+          clearTimeout(hedgeTimer);
+          clearTimeout(firstTimer);
+          clearTimeout(secondTimer);
+          signal.removeEventListener('abort', abortBoth);
+          reject(lastError || new Error('YouTube stream unreachable'));
+        }
+      };
+
+      const startSecond = () => {
+        if (secondStarted || settled || signal.aborted) return;
+        secondStarted = true;
+        attempt(secondUrl, secondCtrl, 2600).then((res) => onWin(res, secondCtrl), onFail);
+      };
+
+      attempt(firstUrl, firstCtrl, 2800).then((res) => onWin(res, firstCtrl), onFail);
+      // Hedged request: if primary edge node stalls past 750ms, race the official mn[1] CDN node.
+      hedgeTimer = setTimeout(startSecond, 750);
+    });
+  }
+
   async function fetchUpstreamStream(mapping, req, controller) {
     const signal = controller.signal;
     if (mapping.provider === 'soundcloud')
-      return soundCloudAudio(mapping, signal, req.headers.range);
-    const headers = { 'User-Agent': IOS_USER_AGENT };
-    if (req.headers.range) headers.Range = req.headers.range;
-    const deadline = new AbortController();
-    const timeout = setTimeout(() => deadline.abort(), 2500);
-    try {
-      return await fetch(mapping.stream_url, {
-        method: req.method,
-        headers,
-        signal: AbortSignal.any([signal, deadline.signal]),
-      });
-    } finally {
-      clearTimeout(timeout);
-    }
+      return {
+        response: await soundCloudAudio(mapping, signal, req.headers.range),
+        winningUrl: mapping.stream_url,
+      };
+    return fetchYouTubeStreamHedged(mapping.stream_url, req, controller);
   }
 
   async function streamTrack(req, res, track, { refresh = false } = {}) {
@@ -1002,32 +1166,6 @@ export function createAudioResolver({
       }
     }
 
-    const allowFallback = track.source === 'deezer' && !db.getMapping(track.id)?.pinned && ytdlp;
-    let mapping, prepared;
-    if (
-      allowFallback &&
-      !refresh &&
-      req.method === 'GET' &&
-      (!req.headers.range || /^bytes=0-$/.test(req.headers.range))
-    ) {
-      prepared = await prepareStart(track, true);
-      if (res.destroyed || stopped) {
-        const abandoned = starts.get(track.id);
-        if (abandoned) abandoned.foreground = false;
-        return;
-      }
-      if (prepared && !db.getMapping(track.id)?.pinned) {
-        mapping = db.saveMapping(prepared.mapping);
-        discardStart(track.id, true);
-      } else prepared = null;
-    }
-    try {
-      mapping ??= await resolveTrack(track, { refresh });
-    } catch (error) {
-      if (!allowFallback || res.destroyed) throw error;
-      mapping = await soundCloudFallback(track);
-    }
-    if (res.destroyed) return;
     const controller = new AbortController();
     const onClose = () => {
       if (!res.writableEnded) controller.abort();
@@ -1035,31 +1173,104 @@ export function createAudioResolver({
     res.on('close', onClose);
 
     try {
-      let upstream;
-      try {
-        upstream = prepared
-          ? streamSoundCloudStart(prepared.start, controller.signal)
-          : await fetchUpstreamStream(mapping, req, controller);
-        if (!upstream.ok && upstream.status !== 416) {
-          await upstream.body?.cancel();
-          throw new Error('Audio HTTP ' + upstream.status);
+      const existing = db.getMapping(track.id);
+      const allowFallback = track.source === 'deezer' && !existing?.pinned;
+      const nowSec = Math.floor(Date.now() / 1000);
+      let mapping = null;
+      let upstream = null;
+
+      // 1) Fast path: try an existing non-expired mapping first (with hedged YouTube CDN failover).
+      if (!refresh && existing?.stream_url && existing.expires_at > nowSec + 30) {
+        try {
+          const hit = await fetchUpstreamStream(existing, req, controller);
+          mapping = existing;
+          upstream = hit.response;
+          if (hit.winningUrl && hit.winningUrl !== mapping.stream_url) {
+            mapping = db.saveMapping({ ...mapping, stream_url: hit.winningUrl });
+          }
+        } catch {
+          if (controller.signal.aborted) return;
         }
-      } catch (error) {
-        if (controller.signal.aborted) return;
-        if (allowFallback && mapping.provider === 'youtube') {
-          mapping = await soundCloudFallback(track);
-        } else if (!refresh && mapping.provider === 'soundcloud' && mapping.page_url) {
-          const updated = await resolveWithYtDlp(mapping.page_url, {
-            provider: 'soundcloud',
-            pinned: mapping.pinned,
-            score: mapping.score,
-          });
-          mapping = db.saveMapping({ track_id: track.id, ...updated });
-        } else if (!refresh) {
+      }
+
+      // 2) Uncached / refreshed / failed-existing path: race YouTube + pure-Node SoundCloud cleanly.
+      if (!upstream) {
+        if (!allowFallback) {
           mapping = await resolveTrack(track, { refresh: true });
-        } else throw error;
-        if (controller.signal.aborted) return;
-        upstream = await fetchUpstreamStream(mapping, req, controller);
+          if (controller.signal.aborted) return;
+          const hit = await fetchUpstreamStream(mapping, req, controller);
+          upstream = hit.response;
+        } else {
+          // Launch SoundCloud API v2 lookup in parallel so failover is instant if YouTube CDN stalls.
+          const scPromise = soundCloudFallback(track, controller.signal).catch(() => null);
+          const ytCandidates = await findYouTubeCandidates(track).catch(() => []);
+          if (controller.signal.aborted) return;
+
+          // Try YouTube #1 first (best studio match + instant byte-range seeking).
+          const tryYtCandidate = async (cand) => {
+            const resolved = await resolveYouTubeCandidate(track, cand, false, controller.signal);
+            const hit = await fetchYouTubeStreamHedged(resolved.stream_url, req, controller);
+            const saved = db.saveMapping({
+              ...resolved,
+              stream_url: hit.winningUrl || resolved.stream_url,
+            });
+            return { mapping: saved, response: hit.response };
+          };
+
+          if (ytCandidates[0]?.videoId) {
+            try {
+              const hit = await tryYtCandidate(ytCandidates[0]);
+              mapping = hit.mapping;
+              upstream = hit.response;
+            } catch {
+              if (controller.signal.aborted) return;
+            }
+          }
+
+          // If YouTube #1 failed/timed out, immediately try the parallel SoundCloud result.
+          if (!upstream) {
+            const scMapping = await scPromise;
+            if (controller.signal.aborted) return;
+            if (scMapping?.stream_url) {
+              try {
+                const hit = await fetchUpstreamStream(scMapping, req, controller);
+                mapping = scMapping;
+                upstream = hit.response;
+              } catch {
+                if (controller.signal.aborted) return;
+              }
+            }
+          }
+
+          // If SoundCloud didn't have a clean match, try YouTube candidate #2 and #3 (different CDN shards).
+          if (!upstream) {
+            for (const alt of ytCandidates.slice(1, 3)) {
+              if (!alt?.videoId || alt.score < 45 || controller.signal.aborted) continue;
+              try {
+                const hit = await tryYtCandidate(alt);
+                mapping = hit.mapping;
+                upstream = hit.response;
+                break;
+              } catch {
+                if (controller.signal.aborted) return;
+              }
+            }
+          }
+
+          // Last-resort yt-dlp fallback ONLY if all pure-Node.js paths failed.
+          if (!upstream && ytdlp && !controller.signal.aborted) {
+            const query = buildSearchQuery(track, true) || buildSearchQuery(track);
+            const ytdlpRes = await resolveWithYtDlp(`ytsearch1:${query}`, { provider: 'youtube' });
+            if (controller.signal.aborted) return;
+            mapping = db.saveMapping({ track_id: track.id, ...ytdlpRes });
+            const hit = await fetchUpstreamStream(mapping, req, controller);
+            upstream = hit.response;
+          }
+
+          if (!upstream) {
+            throw Object.assign(new Error('Трек сейчас недоступен'), { status: 502 });
+          }
+        }
       }
 
       if (!upstream.ok && upstream.status !== 206) {
@@ -1241,7 +1452,7 @@ export function createAudioResolver({
   }
 
   async function clearCache() {
-    for (const id of starts.keys()) discardStart(id);
+    slowHosts.clear();
     const rows = db.listAudioCacheLRU();
     let cleared = 0;
     for (const row of rows) {
@@ -1258,9 +1469,7 @@ export function createAudioResolver({
   }
 
   return {
-    warmup: () => {
-      worker.start();
-    },
+    warmup: () => {},
     close,
     resolveTrack,
     listCandidates,

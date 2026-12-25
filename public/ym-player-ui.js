@@ -102,6 +102,25 @@ function safeSourceUrl(track) {
   }
 }
 
+function originalLinkLabel(url) {
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    if (host.includes('youtube.com') || host === 'youtu.be') return 'Открыть на YouTube';
+    if (host.includes('soundcloud.com')) return 'Открыть на SoundCloud';
+    if (host.includes('deezer.com')) return 'Открыть на Deezer';
+  } catch {}
+  return 'Открыть оригинал';
+}
+
+function pluralTracksCount(n) {
+  const mod100 = n % 100;
+  const mod10 = n % 10;
+  if (mod100 >= 11 && mod100 <= 14) return `${n} треков`;
+  if (mod10 === 1) return `${n} трек`;
+  if (mod10 >= 2 && mod10 <= 4) return `${n} трека`;
+  return `${n} треков`;
+}
+
 function loadOffsetsMap() {
   try {
     const raw = JSON.parse(localStorage.getItem(LYRICS_OFFSET_KEY) || '{}');
@@ -668,9 +687,18 @@ export function createYaMusicPlayerUI({
     const search = playlistMenu.querySelector('.playlist-menu-search')?.value ?? '';
     const draftTitle = playlistMenu.querySelector('.playlist-menu-create-input')?.value ?? '';
 
+    const targetCover = getTrackCover(targetTrack);
+    const targetArtists = getTrackArtists(targetTrack)
+      .map((a) => a.name)
+      .join(', ');
+
     playlistMenu.innerHTML = `
       <header class="floating-panel-header"><h2>Сохранить трек</h2></header>
-      ${targetTrack.source !== 'local' ? `<button type="button" class="save-to-library" data-action="save-track" data-id="${escapeHtml(id)}">${iconMarkup('library')}${callbacks.isSaved?.(targetTrack) ? 'Убрать из сохранённых' : 'Сохранить в библиотеку'}</button>` : ''}
+      <div class="playlist-menu-track-preview">
+        ${imageMarkup(targetCover, '', 'compact-track-cover')}
+        <span class="compact-track-label"><strong>${escapeHtml(targetTrack.title)}</strong><small>${escapeHtml(targetArtists || 'Неизвестный исполнитель')}</small></span>
+      </div>
+      ${targetTrack.source !== 'local' ? `<button type="button" class="save-to-library${callbacks.isSaved?.(targetTrack) ? ' is-saved' : ''}" data-action="save-track" data-id="${escapeHtml(id)}">${iconMarkup(callbacks.isSaved?.(targetTrack) ? 'check' : 'library')}${callbacks.isSaved?.(targetTrack) ? 'Сохранено в библиотеке' : 'Сохранить в библиотеку'}</button>` : ''}
       <form class="playlist-menu-create" data-playlist-create-form>
         <input class="text-input playlist-menu-create-input" type="text" maxlength="100" placeholder="Новый плейлист…" aria-label="Новый плейлист" value="${escapeHtml(draftTitle)}"/>
         <button type="submit" class="icon-button" aria-label="Создать плейлист" data-tooltip="Создать и добавить">${iconMarkup('plus')}</button>
@@ -683,11 +711,12 @@ export function createYaMusicPlayerUI({
                 const pTracks = Array.isArray(playlist.tracks) ? playlist.tracks : [];
                 const added = pTracks.some((item) => getTrackId(item) === id);
                 const cover = playlist.cover_url || getTrackCover(pTracks[0]) || '';
-                return `<button type="button" class="compact-track" data-action="${added ? 'remove-from-playlist' : 'add-to-playlist'}"
+                return `<button type="button" class="compact-track${added ? ' in-playlist' : ''}" data-action="${added ? 'remove-from-playlist' : 'add-to-playlist'}"
             data-id="${escapeHtml(id)}" data-playlist="${escapeHtml(playlist.id)}"
             data-tooltip="${added ? 'Убрать из плейлиста' : 'Добавить в плейлист'}"
             aria-label="${added ? 'Убрать из' : 'Добавить в'} «${escapeHtml(playlist.title)}»">
-            ${imageMarkup(cover, '', 'compact-track-cover')}<strong class="compact-track-label">${escapeHtml(playlist.title)}</strong>
+            ${imageMarkup(cover, '', 'compact-track-cover')}
+            <span class="compact-track-label"><strong>${escapeHtml(playlist.title)}</strong><small>${pluralTracksCount(pTracks.length)}</small></span>
             ${added ? `<span class="playlist-membership-icon">${iconMarkup('check')}${iconMarkup('x')}</span>` : iconMarkup('plus')}
           </button>`;
               })
@@ -789,7 +818,7 @@ export function createYaMusicPlayerUI({
         )}</small>
       </header>
       <div class="action-list">
-        <button type="button" data-action="like" data-id="${escapeHtml(id)}">${iconMarkup('heart')}${liked ? 'Убрать из любимого' : 'В любимое'}</button>
+        <button type="button" class="${liked ? 'liked' : ''}" data-action="like" data-id="${escapeHtml(id)}">${iconMarkup('heart')}${liked ? 'Убрать из любимого' : 'В любимое'}</button>
         ${
           engine.canEditQueue && getTrackId(engine.current) !== id
             ? `
@@ -806,7 +835,7 @@ export function createYaMusicPlayerUI({
         ${local && callbacks.onTrimTrack ? `<button type="button" data-action="trim-track" data-id="${escapeHtml(id)}">${iconMarkup('scissors')}Обрезать фрагмент</button>` : ''}
         ${local && callbacks.onEditMetadata ? `<button type="button" data-action="edit-metadata" data-id="${escapeHtml(id)}">${iconMarkup('sliders-horizontal')}Редактировать теги</button>` : ''}
         ${local && callbacks.onDeleteLocal ? `<button type="button" class="danger-text" data-action="delete-local" data-id="${escapeHtml(id)}">${iconMarkup('trash-2')}Удалить из библиотеки</button>` : ''}
-        ${sourceUrl ? `<a href="${escapeHtml(sourceUrl)}" target="_blank" rel="noopener noreferrer">${iconMarkup('arrow-up-right')}Открыть оригинал</a>` : ''}
+        ${sourceUrl ? `<button type="button" data-action="open-original" data-id="${escapeHtml(id)}">${iconMarkup('arrow-up-right')}${escapeHtml(originalLinkLabel(sourceUrl))}</button>` : ''}
       </div>`;
 
     songActions.showPopover();
@@ -1443,6 +1472,9 @@ export function createYaMusicPlayerUI({
       } else if (action === 'delete-local') {
         const track = resolveTrack(id);
         if (track) callbacks.onDeleteLocal?.(track);
+      } else if (action === 'open-original') {
+        const track = resolveTrack(id);
+        if (track) callbacks.onOpenOriginal?.(track);
       }
     },
     { signal },

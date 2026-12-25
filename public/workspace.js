@@ -1872,9 +1872,16 @@ export function installWorkspace(ctx) {
       }
       if ((e.ctrlKey || e.metaKey) && e.code === 'KeyF') {
         const currentPage = ctx.pageName();
-        if (currentPage === 'discover') {
+        if (currentPage === 'home') {
+          e.preventDefault();
+          ctx.openCatalog();
+          $('#catalog-search-input')?.focus();
+        } else if (currentPage === 'discover') {
           e.preventDefault();
           $($('#catalog-mode-box').hidden ? '#discover-query' : '#catalog-search-input').focus();
+        } else if (currentPage === 'favorites' && document.body.dataset.mode === 'listener') {
+          e.preventDefault();
+          $('#favorites-search-input')?.focus();
         } else if (currentPage === 'library' || currentPage === 'favorites') {
           e.preventDefault();
           $(

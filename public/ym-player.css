@@ -188,13 +188,13 @@
 }
 :is(.player-bar, .full-player-dialog, .queue-panel, .playlist-menu, .song-actions)
   .like-button.liked {
-  color: var(--ym-text) !important;
+  color: #f87171 !important;
 }
 :is(.player-bar, .full-player-dialog, .queue-panel, .playlist-menu, .song-actions)
   .like-button.liked
   .icon {
   fill: currentColor;
-  stroke-width: 1;
+  stroke-width: 1.4;
 }
 :is(.player-bar, .full-player-dialog, .queue-panel, .playlist-menu, .song-actions) .chip {
   padding: 10px 19px;
@@ -1318,11 +1318,63 @@ button.compact-track:hover:not(:disabled),
   width: 17px;
   height: 17px;
 }
+.playlist-menu-track-preview {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 6px 8px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+}
+.playlist-menu-track-preview .compact-track-label {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+.playlist-menu-track-preview strong,
+.playlist-menu-track-preview small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.playlist-menu-track-preview strong {
+  font-size: 12px;
+  color: var(--ym-text);
+}
+.playlist-menu-track-preview small {
+  font-size: 11px;
+  color: var(--ym-muted);
+}
+.playlist-menu .compact-track.in-playlist {
+  background: rgba(74, 222, 128, 0.09);
+  border: 1px solid rgba(74, 222, 128, 0.22);
+}
+.playlist-menu .compact-track.in-playlist:hover {
+  background: rgba(74, 222, 128, 0.15);
+}
+.playlist-menu .compact-track .compact-track-label {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+.playlist-menu .compact-track .compact-track-label strong,
+.playlist-menu .compact-track .compact-track-label small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.playlist-menu .compact-track .compact-track-label small {
+  font-size: 10.5px;
+  color: var(--ym-muted);
+}
 .playlist-membership-icon {
   display: flex;
   align-items: center;
-  gap: 7px;
-  color: var(--ym-soft);
+  gap: 6px;
+  color: #4ade80;
 }
 .playlist-membership-icon .icon {
   width: 15px;
@@ -1420,6 +1472,10 @@ button.compact-track:hover:not(:disabled),
   height: 15px;
   flex: none;
   color: var(--ym-muted);
+}
+.song-actions .action-list button.liked .icon {
+  color: #f87171;
+  fill: currentColor;
 }
 .song-actions .danger-text {
   color: #dc9898;

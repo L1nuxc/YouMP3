@@ -14,7 +14,7 @@ export function getTrackId(track) {
 export function artworkSize(url, size = 250) {
   if (typeof url !== 'string' || ![56, 250, 500].includes(size)) return url;
   return url.replace(
-    /^(https:\/\/cdn-images\.dzcdn\.net\/images\/(?:artist|cover)\/[a-f0-9]{32}\/)(?:1000x1000|500x500|250x250)(-000000-80-0-0\.jpg)$/i,
+    /^(https:\/\/cdn-images\.dzcdn\.net\/images\/(?:artist|cover|playlist)\/[a-f0-9]{32}\/)(?:1000x1000|500x500|250x250)(-000000-80-0-0\.jpg)$/i,
     (_, prefix, suffix) => prefix + size + 'x' + size + suffix,
   );
 }
@@ -291,11 +291,8 @@ export class MusicPlayer extends EventTarget {
       this.clearPrefetchTimer();
       if (this.seekDownload) return;
       const established = this.audio.readyState >= 1 || this.time > 0 || this.mode === 'full';
-      if (
-        this.current &&
-        (established || (this.current.job_id && this.current.source !== 'local')) &&
-        this.retryCount++ === 0
-      ) {
+      const isRemote = this.current && this.current.source !== 'local';
+      if (this.current && (established || isRemote) && this.retryCount++ === 0) {
         const resume = !this.audio.paused || this.loading || this.playing;
         this.retryTime = this.seekPosition;
         this.clearSeek();
@@ -548,7 +545,7 @@ export class MusicPlayer extends EventTarget {
       this.load();
       return;
     }
-    this.connectVisualAudio();
+    if (this.fadeSeconds > 0) this.connectVisualAudio();
     const attempt = this.sequence;
     const source = this.audio.src;
     const start = this.audio.play();
@@ -873,6 +870,7 @@ export class MusicPlayer extends EventTarget {
 
   setCrossfade(seconds) {
     this.fadeSeconds = Math.max(0, Math.min(8, Math.round(seconds * 2) / 2 || 0));
+    if (this.fadeSeconds > 0 && this.playing) this.connectVisualAudio();
     this.cancelCrossfade();
     this.updateCrossfade();
   }

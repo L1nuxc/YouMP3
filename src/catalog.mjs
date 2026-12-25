@@ -113,6 +113,31 @@ function normalizeDeezerAlbum(raw) {
   };
 }
 
+export function normalizeDeezerPlaylist(raw) {
+  return {
+    id: Number(raw.id),
+    title: raw.title || '',
+    description: raw.description || '',
+    creator: raw.user?.name || raw.creator?.name || 'Подборка',
+    nb_tracks: Number(raw.nb_tracks || raw.tracks?.data?.length || 0),
+    cover_url: raw.picture_xl || raw.picture_big || raw.picture_medium || raw.picture || '',
+    link: raw.link || `https://www.deezer.com/playlist/${raw.id}`,
+  };
+}
+
+export const HOME_GENRES = [
+  { id: 0, name: 'Всё' },
+  { id: 132, name: 'Поп' },
+  { id: 116, name: 'Хип-хоп' },
+  { id: 152, name: 'Рок' },
+  { id: 106, name: 'Электроника' },
+  { id: 113, name: 'Танцевальная' },
+  { id: 165, name: 'R&B' },
+  { id: 85, name: 'Альтернатива' },
+  { id: 129, name: 'Джаз' },
+  { id: 98, name: 'Классика' },
+];
+
 function normText(s) {
   return String(s || '')
     .toLowerCase()
@@ -287,13 +312,155 @@ async function searchVariants(query, type) {
   };
 }
 
+function extractAlbumsFromTracks(tracks) {
+  const seen = new Set();
+  const albums = [];
+  for (const t of tracks) {
+    if (!t.album_id || !t.album || seen.has(t.album_id)) continue;
+    seen.add(t.album_id);
+    albums.push({
+      id: t.album_id,
+      title: t.album,
+      artist: t.artist,
+      artist_id: t.artist_id,
+      cover_url: t.cover_url,
+      release_date: '',
+      nb_tracks: 0,
+      record_type: 'album',
+      link: `https://www.deezer.com/album/${t.album_id}`,
+    });
+    if (albums.length >= 12) break;
+  }
+  return albums;
+}
+
 export async function getCharts() {
-  const data = await fetchDeezer('/chart/0?limit=20');
+  const [data, selection] = await Promise.all([
+    fetchDeezer('/chart/0?limit=20'),
+    fetchDeezer('/editorial/0/selection?limit=12').catch(() => ({ data: [] })),
+  ]);
+  const tracks = Array.isArray(data?.tracks?.data)
+    ? data.tracks.data.map(normalizeDeezerTrack)
+    : [];
+  const chartAlbums = Array.isArray(data?.albums?.data)
+    ? data.albums.data.map(normalizeDeezerAlbum)
+    : [];
+  const editorialAlbums = Array.isArray(selection?.data)
+    ? selection.data.filter((item) => item?.id && item?.title).map(normalizeDeezerAlbum)
+    : [];
+  const albums = chartAlbums.length
+    ? chartAlbums
+    : editorialAlbums.length
+      ? editorialAlbums
+      : extractAlbumsFromTracks(tracks);
+  const artists = Array.isArray(data?.artists?.data)
+    ? data.artists.data.map(normalizeDeezerArtist)
+    : [];
+  const playlists = Array.isArray(data?.playlists?.data)
+    ? data.playlists.data.filter((p) => p?.id && p?.title).map(normalizeDeezerPlaylist)
+    : [];
+  return { tracks, albums, artists, playlists };
+}
+
+export async function getHomeFeed(genreId = 0) {
+  const gid = HOME_GENRES.some((g) => g.id === Number(genreId)) ? Number(genreId) : 0;
+  const [tracksRes, playlistsRes, artistsRes, selectionRes] = await Promise.allSettled([
+    fetchDeezer(`/chart/${gid}/tracks?limit=20`),
+    fetchDeezer(`/chart/${gid}/playlists?limit=14`),
+    fetchDeezer(`/chart/${gid}/artists?limit=14`),
+    fetchDeezer(`/editorial/${gid}/selection?limit=12`),
+  ]);
+
+  if (
+    tracksRes.status === 'rejected' &&
+    playlistsRes.status === 'rejected' &&
+    artistsRes.status === 'rejected'
+  ) {
+    throw tracksRes.reason;
+  }
+
+  const tracks =
+    tracksRes.status === 'fulfilled' && Array.isArray(tracksRes.value?.data)
+      ? tracksRes.value.data.map(normalizeDeezerTrack)
+      : [];
+  const playlists =
+    playlistsRes.status === 'fulfilled' && Array.isArray(playlistsRes.value?.data)
+      ? playlistsRes.value.data.filter((p) => p?.id && p?.title).map(normalizeDeezerPlaylist)
+      : [];
+  const artists =
+    artistsRes.status === 'fulfilled' && Array.isArray(artistsRes.value?.data)
+      ? artistsRes.value.data.map(normalizeDeezerArtist)
+      : [];
+  const selection =
+    selectionRes.status === 'fulfilled' && Array.isArray(selectionRes.value?.data)
+      ? selectionRes.value.data.filter((a) => a?.id && a?.title).map(normalizeDeezerAlbum)
+      : [];
+  const albums = selection.length >= 4 ? selection : extractAlbumsFromTracks(tracks);
+
   return {
-    tracks: Array.isArray(data?.tracks?.data) ? data.tracks.data.map(normalizeDeezerTrack) : [],
-    albums: Array.isArray(data?.albums?.data) ? data.albums.data.map(normalizeDeezerAlbum) : [],
-    artists: Array.isArray(data?.artists?.data) ? data.artists.data.map(normalizeDeezerArtist) : [],
+    genreId: gid,
+    genres: HOME_GENRES,
+    tracks,
+    playlists,
+    artists,
+    albums,
   };
+}
+
+export async function getCatalogPlaylist(playlistId) {
+  const id = Number(playlistId);
+  if (!Number.isFinite(id) || id <= 0) {
+    throw Object.assign(new Error('Invalid playlist id'), { status: 400 });
+  }
+  const raw = await fetchDeezer(`/playlist/${id}`);
+  const playlist = normalizeDeezerPlaylist(raw);
+  const tracks = Array.isArray(raw?.tracks?.data)
+    ? raw.tracks.data.filter((t) => t?.id && t?.title).map(normalizeDeezerTrack)
+    : [];
+  return { playlist, tracks };
+}
+
+export async function getArtistMix(artistIds = []) {
+  const ids = [...new Set(artistIds.map(Number).filter((n) => Number.isFinite(n) && n > 0))].slice(
+    0,
+    3,
+  );
+  if (!ids.length) return { artists: [], tracks: [] };
+
+  const relatedLists = await Promise.all(
+    ids.map((id) => fetchDeezer(`/artist/${id}/related?limit=6`).catch(() => ({ data: [] }))),
+  );
+  const seenArtists = new Set(ids);
+  const relatedArtists = [];
+  for (const list of relatedLists) {
+    for (const raw of list?.data || []) {
+      const a = normalizeDeezerArtist(raw);
+      if (a.id > 0 && !seenArtists.has(a.id)) {
+        seenArtists.add(a.id);
+        relatedArtists.push(a);
+      }
+    }
+  }
+  const sampleArtists = relatedArtists.slice(0, 4);
+  const topLists = await Promise.all(
+    sampleArtists.map((a) =>
+      fetchDeezer(`/artist/${a.id}/top?limit=4`).catch(() => ({ data: [] })),
+    ),
+  );
+  const tracks = uniqueRecordings(
+    topLists.flatMap((list, idx) =>
+      (list?.data || []).map((t) =>
+        normalizeDeezerTrack({
+          ...t,
+          artist: t.artist?.name
+            ? t.artist
+            : { id: sampleArtists[idx].id, name: sampleArtists[idx].name },
+        }),
+      ),
+    ),
+  ).slice(0, 10);
+
+  return { artists: relatedArtists.slice(0, 10), tracks };
 }
 
 export async function getArtist(artistId) {

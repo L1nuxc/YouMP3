@@ -224,7 +224,7 @@ export function installLiquidMotion() {
 
   new MutationObserver(syncAll).observe(document.body, {
     attributes: true,
-    attributeFilter: ['data-page', 'data-service'],
+    attributeFilter: ['data-page', 'data-service', 'data-mode'],
   });
   window.addEventListener('resize', syncAll);
   document.fonts?.ready?.then(syncAll);

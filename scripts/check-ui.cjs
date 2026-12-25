@@ -611,6 +611,7 @@ app.whenReady().then(async () => {
         album: 'Альбом',
         duration_sec: 12,
         cover_url: '/logo.svg',
+        source_url: 'https://www.deezer.com/track/999990001',
         stream_url: '/api/stream/' + local.id,
       };
       let offline = true;
@@ -634,8 +635,29 @@ app.whenReady().then(async () => {
             candidates: [{ title: 'Другая запись', artist: 'Артист', duration_sec: 12 }],
           });
         }
+        if (url === '/api/catalog/home?genre=0')
+          return Response.json({
+            genreId: 0,
+            genres: [
+              { id: 0, name: 'Всё' },
+              { id: 132, name: 'Поп' },
+            ],
+            tracks: [track],
+            playlists: [{ id: 500, title: 'Топ дня', creator: 'Редакция', nb_tracks: 1 }],
+            albums: [{ id: 2, title: track.album, artist: track.artist }],
+            artists: [{ id: 1, name: track.artist }],
+          });
+        if (url === '/api/catalog/playlist/500')
+          return Response.json({
+            playlist: { id: 500, title: 'Топ дня', creator: 'Редакция', nb_tracks: 1 },
+            tracks: [track],
+          });
         if (url === '/api/catalog/artist/1')
-          return Response.json({ artist: { id: 1, name: track.artist }, topTracks: [track] });
+          return Response.json({
+            artist: { id: 1, name: track.artist },
+            topTracks: [track],
+            albums: [{ id: 2, title: track.album, artist: track.artist }],
+          });
         if (url === '/api/catalog/album/2')
           return Response.json({
             album: { id: 2, title: track.album, artist: track.artist },
@@ -781,6 +803,61 @@ app.whenReady().then(async () => {
       row.querySelector('[data-open-artist]').click();
       await wait(150);
       assert(get('#detail-page h1')?.textContent === track.artist, 'artist header');
+      const discographyRail = get('#detail-page .music-rail');
+      assert(
+        discographyRail && parseFloat(getComputedStyle(discographyRail).paddingTop) >= 4,
+        'artist discography rail has top hover headroom',
+      );
+      // Verify Like button syncs row + player bar + dedicated Favorites page
+      const rowLike = get('#detail-page [data-like-id="dz:999990001"]');
+      rowLike.click();
+      for (let i = 0; i < 60 && !rowLike.classList.contains('liked'); i++) await wait(40);
+      assert(
+        rowLike.classList.contains('liked') &&
+          get('#ym-player-bar .player-like')?.classList.contains('liked'),
+        'like button updates both track row and player bar',
+      );
+      // Verify Open Original button uses desktop.openSource instead of blocked <a target=_blank>
+      let openedUrl = '';
+      const prevOpenSource = window.desktop?.openSource;
+      window.desktop = {
+        ...(window.desktop || {}),
+        openSource: async (u) => {
+          openedUrl = u;
+        },
+      };
+      get('#detail-page [data-track-more="dz:999990001"]').click();
+      const origBtn = get('#song-actions [data-action="open-original"]');
+      if (origBtn) {
+        origBtn.click();
+        await wait(50);
+        assert(openedUrl.startsWith('https://'), 'open original invokes desktop.openSource');
+      }
+      if (prevOpenSource) window.desktop.openSource = prevOpenSource;
+      // Verify dedicated Favorites page (separate from Library)
+      get('[data-page=favorites]').click();
+      await wait(150);
+      assert(
+        !get('#favorites-page').hidden &&
+          get('#library-page').hidden &&
+          get('#favorites-page [data-track-id="dz:999990001"]'),
+        'dedicated favorites page renders liked track',
+      );
+      // Verify Home page with curated playlists and genre filters
+      get('[data-page=home]').click();
+      for (let i = 0; i < 60 && !get('#home-page [data-open-catalog-playlist="500"]'); i++)
+        await wait(40);
+      assert(
+        !get('#home-page').hidden &&
+          get('#home-page [data-open-catalog-playlist="500"]') &&
+          get('#home-page [data-home-genre="132"]'),
+        'home page renders curated playlists and genres',
+      );
+      // Return to Artist -> Album for existing album download assertions
+      get('[data-page=discover]').click();
+      await wait(80);
+      get('#catalog-results-body [data-open-artist="1"]').click();
+      await wait(150);
       get('#detail-page [data-open-album]').click();
       await wait(150);
       assert(get('#detail-page h1')?.textContent === track.album, 'album header');

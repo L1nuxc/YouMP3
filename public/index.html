@@ -60,7 +60,10 @@
           </button>
         </div>
         <nav aria-label="Основные разделы">
-          <button data-page="discover" class="active">
+          <button data-page="home" class="listener-only active">
+            <span data-icon="home"></span><span class="sidebar-label">Главная</span>
+          </button>
+          <button data-page="discover">
             <span data-icon="search"></span><span class="sidebar-label">Поиск</span>
           </button>
           <button data-page="download" class="studio-only">
@@ -97,6 +100,8 @@
         </div>
       </aside>
       <main id="workspace">
+        <section id="home-page" hidden></section>
+        <section id="favorites-page" hidden></section>
         <section id="download-page" hidden>
           <div class="page-heading">
             <div>
@@ -162,12 +167,14 @@
             </button>
           </div>
           <div id="listener-library-view" class="listener-only">
+            <div class="library-page-head">
+              <h1>Библиотека</h1>
+            </div>
             <div class="music-library-toolbar">
               <div class="music-library-tabs" role="tablist" aria-label="Разделы библиотеки">
                 <button type="button" class="pill-chip active" data-lib-tab="tracks">
-                  Все треки
+                  Сохранённые
                 </button>
-                <button type="button" class="pill-chip" data-lib-tab="favorites">Любимое</button>
                 <button type="button" class="pill-chip" data-lib-tab="playlists">Плейлисты</button>
                 <button type="button" class="pill-chip" data-lib-tab="albums">Альбомы</button>
                 <button type="button" class="pill-chip" data-lib-tab="artists">Артисты</button>
@@ -261,7 +268,7 @@
         <section id="settings-page" hidden>
           <div class="page-heading">
             <h1>Настройки</h1>
-            <span class="version-badge">v1.4.0</span>
+            <span class="version-badge">v1.5.0</span>
           </div>
           <div class="settings-card">
             <section>
