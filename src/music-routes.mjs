@@ -140,29 +140,60 @@ export function createMusicRouter({
     const favorites = db.getFavorites();
     const followed = db.getFollowedArtists();
     const savedAlbums = db.getSavedAlbums();
-    const history = db.getHistory(40);
+    const history = db.getHistory(80);
+    const dislikes = db.getDislikes ? db.getDislikes() : [];
+    const dislikedTrackIds = dislikes
+      .filter((d) => d.kind === 'track' && d.track_id)
+      .map((d) => d.track_id);
+    const dislikedArtistIds = dislikes
+      .filter((d) => d.kind === 'artist' && d.artist_id > 0)
+      .map((d) => d.artist_id);
+    const dislikedArtistSet = new Set(dislikedArtistIds);
 
-    for (const a of followed) addArtist(a.artist_id, a.name, 4);
+    // Explicit positive taste weights
+    for (const a of followed) addArtist(a.artist_id, a.name, 7);
     for (const t of favorites) {
-      addArtist(t.artist_id, t.artist, 3.5);
+      addArtist(t.artist_id, t.artist, 5);
       addAlbumId(t.album_id);
     }
     for (const alb of savedAlbums) {
-      addArtist(alb.artist_id, alb.artist, 2.5);
+      addArtist(alb.artist_id, alb.artist, 3);
       addAlbumId(alb.album_id);
     }
+
+    // Behavioral listening weights (skip penalties vs completion rewards)
+    const completedCounts = new Map();
     for (let i = 0; i < history.length; i++) {
       const t = history[i];
-      addArtist(t.artist_id, t.artist, Math.max(0.6, 2 - i * 0.05));
-      if (i < 12) addAlbumId(t.album_id);
+      if (!t.artist_id) continue;
+      if (t.outcome === 'early_skip') {
+        addArtist(t.artist_id, t.artist, -3);
+      } else if (t.outcome === 'mid_skip') {
+        addArtist(t.artist_id, t.artist, -1);
+      } else if (t.outcome === 'completed') {
+        const c = (completedCounts.get(t.id) || 0) + 1;
+        completedCounts.set(t.id, c);
+        addArtist(t.artist_id, t.artist, c > 1 ? 3 : 2);
+        if (i < 12) addAlbumId(t.album_id);
+      } else if (t.outcome === 'played') {
+        addArtist(t.artist_id, t.artist, 1);
+        if (i < 12) addAlbumId(t.album_id);
+      }
+      // Note: 'started' plays no longer inflate artist weight before real engagement is measured!
     }
 
-    const seedArtists = [...artistMap.values()].sort((a, b) => b.weight - a.weight).slice(0, 10);
+    const seedArtists = [...artistMap.values()]
+      .filter((a) => a.weight > 0 && !dislikedArtistSet.has(a.id))
+      .sort((a, b) => b.weight - a.weight)
+      .slice(0, 10);
+
     return {
       seedArtists,
       seedAlbumIds: albumIds.slice(0, 6),
       likedTrackIds: favorites.map((t) => t.id),
-      recentTrackIds: history.map((t) => t.id),
+      recentTrackIds: history.slice(0, 40).map((t) => t.id),
+      dislikedTrackIds,
+      dislikedArtistIds,
     };
   }
 
@@ -210,6 +241,18 @@ export function createMusicRouter({
         .map((s) => s.trim())
         .filter(Boolean);
       const result = await catalog.getArtistMix(rawIds);
+      json(res, 200, result);
+      return true;
+    }
+
+    if (pathname === '/api/catalog/wave') {
+      if (req.method !== 'GET') return (json(res, 405, { error: 'Метод не поддерживается' }), true);
+      const excludeIds = (u.searchParams.get('exclude') || '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const mood = u.searchParams.get('mood') || 'mix';
+      const result = await catalog.getPersonalWave(buildUserProfile(), { excludeIds, mood });
       json(res, 200, result);
       return true;
     }
@@ -414,6 +457,7 @@ export function createMusicRouter({
         followedArtists: db.getFollowedArtists(),
         history: db.getHistory(),
         searchHistory: db.getSearchHistory(),
+        dislikes: db.getDislikes ? db.getDislikes() : [],
         cachedIds: db.getCachedTrackIds(),
         pinnedCacheIds: db.getPinnedCachedTrackIds ? db.getPinnedCachedTrackIds() : [],
       });
@@ -772,7 +816,16 @@ export function createMusicRouter({
           json(res, 400, { error: 'Укажите трек' });
           return true;
         }
-        const recorded = db.recordPlay(trackInput);
+        const meta = {
+          durationPlayedSec: body.durationPlayedSec,
+          trackDurationSec: body.trackDurationSec,
+          completionRatio: body.completionRatio,
+          outcome: body.outcome,
+        };
+        const recorded =
+          body.updateOutcome && db.recordPlayOutcome
+            ? db.recordPlayOutcome(trackInput, meta)
+            : db.recordPlay(trackInput, meta);
         json(res, 200, recorded);
         return true;
       }
@@ -782,6 +835,47 @@ export function createMusicRouter({
         return true;
       }
       json(res, 405, { error: 'Метод не поддерживается' });
+      return true;
+    }
+
+    if (pathname === '/api/music/dislikes') {
+      if (req.method === 'GET') {
+        json(res, 200, db.getDislikes ? db.getDislikes() : []);
+        return true;
+      }
+      if (req.method === 'POST') {
+        const body = await bodyJSON(req);
+        if (
+          body.kind === 'artist' &&
+          (body.artist?.id || body.artist?.artist_id || body.artistId)
+        ) {
+          const item = db.dislikeArtist(
+            body.artist || { id: body.artistId, name: body.name || '' },
+          );
+          json(res, 200, item);
+          return true;
+        }
+        if (body.track?.id) {
+          const item = db.dislikeTrack(body.track);
+          json(res, 200, item);
+          return true;
+        }
+        json(res, 400, { error: 'Укажите трек или исполнителя' });
+        return true;
+      }
+      json(res, 405, { error: 'Метод не поддерживается' });
+      return true;
+    }
+
+    const dislikeDelMatch = pathname.match(/^\/api\/music\/dislikes\/([^/]+)$/);
+    if (dislikeDelMatch) {
+      if (req.method !== 'DELETE') {
+        json(res, 405, { error: 'Метод не поддерживается' });
+        return true;
+      }
+      const itemKey = decodeSegment(dislikeDelMatch[1]);
+      db.removeDislike(itemKey);
+      json(res, 200, { ok: true });
       return true;
     }
 

@@ -207,12 +207,54 @@ export function createMusicDb(downloadsDir, mode = 'listener') {
       PRIMARY KEY (album_id, track_id)
     );
 
+    CREATE TABLE IF NOT EXISTS disliked_items (
+      item_key TEXT PRIMARY KEY,
+      kind TEXT NOT NULL,
+      track_id TEXT DEFAULT '',
+      artist_id INTEGER DEFAULT 0,
+      title TEXT DEFAULT '',
+      artist TEXT DEFAULT '',
+      created_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS sync_meta (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS sync_tombstones (
+      entity_key TEXT PRIMARY KEY,
+      collection TEXT NOT NULL,
+      doc_id TEXT NOT NULL,
+      deleted_at INTEGER NOT NULL
+    );
+
     CREATE INDEX IF NOT EXISTS idx_tracks_fav ON tracks(is_favorite, added_at DESC);
     CREATE INDEX IF NOT EXISTS idx_play_history_at ON play_history(played_at DESC, id DESC);
     CREATE INDEX IF NOT EXISTS idx_playlist_tracks_pos ON playlist_tracks(playlist_id, position ASC);
     CREATE INDEX IF NOT EXISTS idx_audio_cache_lru ON audio_cache(pinned, last_accessed_at ASC);
     CREATE INDEX IF NOT EXISTS idx_album_tracks_order ON album_tracks(album_id, disc_number ASC, track_position ASC);
   `);
+
+  // Idempotent soft migrations for play_history behavioral columns
+  const histCols = new Set(
+    sqlite
+      .prepare('PRAGMA table_info(play_history)')
+      .all()
+      .map((c) => c.name),
+  );
+  if (!histCols.has('duration_played_sec')) {
+    sqlite.exec('ALTER TABLE play_history ADD COLUMN duration_played_sec REAL DEFAULT 0');
+  }
+  if (!histCols.has('track_duration_sec')) {
+    sqlite.exec('ALTER TABLE play_history ADD COLUMN track_duration_sec REAL DEFAULT 0');
+  }
+  if (!histCols.has('completion_ratio')) {
+    sqlite.exec('ALTER TABLE play_history ADD COLUMN completion_ratio REAL DEFAULT 0');
+  }
+  if (!histCols.has('outcome')) {
+    sqlite.exec("ALTER TABLE play_history ADD COLUMN outcome TEXT DEFAULT 'started'");
+  }
 
   const stmtUpsertTrack = sqlite.prepare(`
     INSERT INTO tracks (
@@ -359,10 +401,12 @@ export function createMusicDb(downloadsDir, mode = 'listener') {
     UPDATE tracks SET last_played_at = ?, play_count = play_count + 1 WHERE id = ?
   `);
   const stmtInsertPlayHistory = sqlite.prepare(`
-    INSERT INTO play_history (track_id, played_at) VALUES (?, ?)
+    INSERT INTO play_history (track_id, played_at, duration_played_sec, track_duration_sec, completion_ratio, outcome)
+    VALUES (?, ?, ?, ?, ?, ?)
   `);
   const stmtGetHistory = sqlite.prepare(`
-    SELECT ph.id AS history_id, ph.played_at, t.*,
+    SELECT ph.id AS history_id, ph.played_at,
+           ph.duration_played_sec, ph.track_duration_sec, ph.completion_ratio, ph.outcome, t.*,
            CASE WHEN ac.track_id IS NOT NULL THEN 1 ELSE 0 END AS is_cached
     FROM play_history ph
     JOIN tracks t ON t.id = ph.track_id
@@ -370,6 +414,22 @@ export function createMusicDb(downloadsDir, mode = 'listener') {
     ORDER BY ph.played_at DESC, ph.id DESC
     LIMIT ?
   `);
+  const stmtGetDislikes = sqlite.prepare(`SELECT * FROM disliked_items ORDER BY created_at DESC`);
+  const stmtUpsertDislike = sqlite.prepare(`
+    INSERT INTO disliked_items (item_key, kind, track_id, artist_id, title, artist, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(item_key) DO UPDATE SET
+      title = CASE WHEN excluded.title != '' THEN excluded.title ELSE disliked_items.title END,
+      artist = CASE WHEN excluded.artist != '' THEN excluded.artist ELSE disliked_items.artist END,
+      created_at = excluded.created_at
+  `);
+  const stmtDeleteDislike = sqlite.prepare(`DELETE FROM disliked_items WHERE item_key = ?`);
+  const stmtRecordTombstone = sqlite.prepare(`
+    INSERT INTO sync_tombstones (entity_key, collection, doc_id, deleted_at)
+    VALUES (?, ?, ?, ?)
+    ON CONFLICT(entity_key) DO UPDATE SET deleted_at = excluded.deleted_at
+  `);
+  const stmtClearTombstone = sqlite.prepare(`DELETE FROM sync_tombstones WHERE entity_key = ?`);
   const stmtClearHistory = sqlite.prepare(`DELETE FROM play_history`);
 
   const stmtRecordSearch = sqlite.prepare(`
@@ -833,15 +893,59 @@ export function createMusicDb(downloadsDir, mode = 'listener') {
     return info.changes > 0;
   }
 
-  function recordPlay(track) {
+  function recordPlay(track, meta = {}) {
     const now = Date.now();
+    const durationPlayed = Math.max(0, Number(meta.durationPlayedSec || 0));
+    const trackDuration = Math.max(0, Number(meta.trackDurationSec || track?.duration_sec || 0));
+    const ratio =
+      meta.completionRatio != null
+        ? Math.max(0, Math.min(1, Number(meta.completionRatio) || 0))
+        : trackDuration > 0
+          ? Math.max(0, Math.min(1, durationPlayed / trackDuration))
+          : 0;
+    const allowedOutcomes = new Set(['started', 'early_skip', 'mid_skip', 'played', 'completed']);
+    const outcome = allowedOutcomes.has(meta.outcome) ? meta.outcome : 'started';
+
     const id = runTransaction(() => {
       const tid = typeof track === 'string' ? String(track) : runUpsertTrack(track);
       stmtRecordTrackPlay.run(now, tid);
-      stmtInsertPlayHistory.run(tid, now);
+      stmtInsertPlayHistory.run(tid, now, durationPlayed, trackDuration, ratio, outcome);
       return tid;
     });
     return getTrack(id);
+  }
+
+  function recordPlayOutcome(track, meta = {}) {
+    const now = Date.now();
+    const tid = typeof track === 'string' ? String(track) : track?.id ? runUpsertTrack(track) : '';
+    if (!tid) return null;
+    const durationPlayed = Math.max(0, Number(meta.durationPlayedSec || 0));
+    const trackDuration = Math.max(0, Number(meta.trackDurationSec || track?.duration_sec || 0));
+    const ratio =
+      meta.completionRatio != null
+        ? Math.max(0, Math.min(1, Number(meta.completionRatio) || 0))
+        : trackDuration > 0
+          ? Math.max(0, Math.min(1, durationPlayed / trackDuration))
+          : 0;
+    const allowedOutcomes = new Set(['started', 'early_skip', 'mid_skip', 'played', 'completed']);
+    const outcome = allowedOutcomes.has(meta.outcome) ? meta.outcome : 'started';
+
+    // Update the newest history entry for this track if it was started recently (< 30 min), else insert.
+    const latest = sqlite
+      .prepare(
+        'SELECT id, played_at, outcome FROM play_history WHERE track_id = ? ORDER BY id DESC LIMIT 1',
+      )
+      .get(tid);
+    if (latest && now - Number(latest.played_at) < 30 * 60 * 1000 && latest.outcome === 'started') {
+      sqlite
+        .prepare(
+          'UPDATE play_history SET duration_played_sec = ?, track_duration_sec = ?, completion_ratio = ?, outcome = ? WHERE id = ?',
+        )
+        .run(durationPlayed, trackDuration, ratio, outcome, latest.id);
+      return getTrack(tid);
+    }
+    stmtInsertPlayHistory.run(tid, now, durationPlayed, trackDuration, ratio, outcome);
+    return getTrack(tid);
   }
 
   function getHistory(limit = 50) {
@@ -850,7 +954,100 @@ export function createMusicDb(downloadsDir, mode = 'listener') {
       ...hydrateTrack(row),
       history_id: Number(row.history_id),
       played_at: Number(row.played_at),
+      duration_played_sec: Number(row.duration_played_sec || 0),
+      track_duration_sec: Number(row.track_duration_sec || 0),
+      completion_ratio: Number(row.completion_ratio || 0),
+      outcome: String(row.outcome || 'started'),
     }));
+  }
+
+  function getDislikes() {
+    return stmtGetDislikes.all().map((r) => ({
+      item_key: r.item_key,
+      kind: r.kind,
+      track_id: r.track_id || '',
+      artist_id: Number(r.artist_id || 0),
+      title: r.title || '',
+      artist: r.artist || '',
+      created_at: Number(r.created_at),
+    }));
+  }
+
+  function dislikeTrack(track) {
+    const id = String(track?.id || '').trim();
+    if (!id) throw new Error('Track id is required');
+    const key = `track:${id}`;
+    const now = Date.now();
+    stmtUpsertDislike.run(
+      key,
+      'track',
+      id,
+      Number(track?.artist_id || 0),
+      String(track?.title || ''),
+      String(track?.artist || ''),
+      now,
+    );
+    stmtClearTombstone.run(`dislikes:${key}`);
+    return { item_key: key, kind: 'track', track_id: id, created_at: now };
+  }
+
+  function dislikeArtist(artist) {
+    const aid = Number(artist?.artist_id ?? artist?.id ?? 0);
+    if (!aid) throw new Error('artist_id is required');
+    const key = `artist:${aid}`;
+    const now = Date.now();
+    stmtUpsertDislike.run(
+      key,
+      'artist',
+      '',
+      aid,
+      '',
+      String(artist?.name || artist?.artist || `Artist #${aid}`),
+      now,
+    );
+    stmtClearTombstone.run(`dislikes:${key}`);
+    return { item_key: key, kind: 'artist', artist_id: aid, created_at: now };
+  }
+
+  function removeDislike(itemKey) {
+    const key = String(itemKey || '').trim();
+    const info = stmtDeleteDislike.run(key);
+    if (info.changes > 0) stmtRecordTombstone.run(`dislikes:${key}`, 'dislikes', key, Date.now());
+    return info.changes > 0;
+  }
+
+  function recordTombstone(collection, docId, deletedAt = Date.now()) {
+    const key = `${collection}:${docId}`;
+    stmtRecordTombstone.run(key, String(collection), String(docId), Number(deletedAt));
+  }
+
+  function clearTombstone(collection, docId) {
+    stmtClearTombstone.run(`${collection}:${docId}`);
+  }
+
+  function getTombstones() {
+    return sqlite
+      .prepare('SELECT entity_key, collection, doc_id, deleted_at FROM sync_tombstones')
+      .all()
+      .map((r) => ({
+        entity_key: r.entity_key,
+        collection: r.collection,
+        doc_id: r.doc_id,
+        deleted_at: Number(r.deleted_at),
+      }));
+  }
+
+  function getSyncMeta(key) {
+    const row = sqlite.prepare('SELECT value FROM sync_meta WHERE key = ?').get(String(key));
+    return row ? row.value : null;
+  }
+
+  function setSyncMeta(key, value) {
+    sqlite
+      .prepare(
+        'INSERT INTO sync_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+      )
+      .run(String(key), String(value));
   }
 
   function clearHistory() {
@@ -1154,8 +1351,18 @@ export function createMusicDb(downloadsDir, mode = 'listener') {
     saveAlbum,
     unsaveAlbum,
     recordPlay,
+    recordPlayOutcome,
     getHistory,
     clearHistory,
+    getDislikes,
+    dislikeTrack,
+    dislikeArtist,
+    removeDislike,
+    recordTombstone,
+    clearTombstone,
+    getTombstones,
+    getSyncMeta,
+    setSyncMeta,
     recordSearch,
     getSearchHistory,
     removeSearchHistory,

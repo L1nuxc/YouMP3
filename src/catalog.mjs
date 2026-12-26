@@ -1138,7 +1138,13 @@ export async function getHomeFeed(genreId = 0, options = {}) {
 
   const seedArtists = (userProfile?.seedArtists || []).filter((a) => a.id > 0);
   const likedIds = new Set(userProfile?.likedTrackIds || []);
+  const dislikedTrackSet = new Set(userProfile?.dislikedTrackIds || []);
+  const dislikedArtistSet = new Set((userProfile?.dislikedArtistIds || []).map(Number));
   const seedIdSet = new Set(seedArtists.map((a) => a.id));
+  const isBlocked = (t) =>
+    !t ||
+    dislikedTrackSet.has(t.id) ||
+    (t.artist_id > 0 && dislikedArtistSet.has(Number(t.artist_id)));
 
   // Build artist pool for this genre (Russian-first + user taste).
   let genreRoster = [];
@@ -1323,7 +1329,7 @@ export async function getHomeFeed(genreId = 0, options = {}) {
   }
 
   const ruTracks = interleaveByArtist(
-    trackArtistIds.map((id) => topTrackPool.get(id) || []),
+    trackArtistIds.map((id) => (topTrackPool.get(id) || []).filter((t) => !isBlocked(t))),
     20,
   );
 
@@ -1527,6 +1533,110 @@ export async function getArtistMix(artistIds = []) {
   ).slice(0, 10);
 
   return { artists: relatedArtists.slice(0, 10), tracks };
+}
+
+export async function getPersonalWave(userProfile = null, { excludeIds = [], mood = 'mix' } = {}) {
+  const dislikedTracks = new Set(userProfile?.dislikedTrackIds || []);
+  const dislikedArtists = new Set((userProfile?.dislikedArtistIds || []).map(Number));
+  const exclude = new Set([...excludeIds.map(String), ...dislikedTracks]);
+  const recentSet = new Set((userProfile?.recentTrackIds || []).slice(0, 20));
+  const likedSet = new Set(userProfile?.likedTrackIds || []);
+
+  const seedArtists = (userProfile?.seedArtists || []).filter(
+    (a) => a.id > 0 && !dislikedArtists.has(Number(a.id)),
+  );
+  const moodMap = {
+    chill: [129, 98, 165, 85],
+    energy: [106, 113, 116, 152],
+    discovery: [],
+    familiar: [],
+    mix: [],
+  };
+  const moodGenres = moodMap[mood] || [];
+
+  let poolArtistIds = [];
+  if (mood === 'familiar' && seedArtists.length) {
+    poolArtistIds = seedArtists.slice(0, 8).map((a) => a.id);
+  } else if (mood === 'discovery' && seedArtists.length) {
+    const relLists = await Promise.all(
+      seedArtists.slice(0, 3).map((sa) =>
+        fetchDeezer(`/artist/${sa.id}/related?limit=6`, { priority: 'normal' }).catch(() => ({
+          data: [],
+        })),
+      ),
+    );
+    const seedSet = new Set(seedArtists.map((a) => a.id));
+    for (const list of relLists) {
+      for (const raw of list?.data || []) {
+        const aid = Number(raw?.id || 0);
+        if (aid > 0 && !seedSet.has(aid) && !dislikedArtists.has(aid)) {
+          poolArtistIds.push(aid);
+        }
+      }
+    }
+  } else if (moodGenres.length) {
+    for (const gid of moodGenres) {
+      for (const a of (RU_GENRE_ARTISTS[gid] || []).slice(0, 4)) {
+        if (!dislikedArtists.has(a.id)) poolArtistIds.push(a.id);
+      }
+    }
+  } else {
+    const relatedLists = seedArtists.length
+      ? await Promise.all(
+          seedArtists.slice(0, 2).map((sa) =>
+            fetchDeezer(`/artist/${sa.id}/related?limit=6`, { priority: 'normal' }).catch(() => ({
+              data: [],
+            })),
+          ),
+        )
+      : [];
+    const relIds = relatedLists
+      .flatMap((l) => (l?.data || []).map((a) => Number(a?.id || 0)))
+      .filter((id) => id > 0 && !dislikedArtists.has(id));
+    const fallbackRoster = [
+      ...(RU_GENRE_ARTISTS[116] || []).slice(0, 3),
+      ...(RU_GENRE_ARTISTS[132] || []).slice(0, 3),
+      ...(RU_GENRE_ARTISTS[152] || []).slice(0, 2),
+      ...(RU_GENRE_ARTISTS[85] || []).slice(0, 2),
+    ]
+      .map((a) => a.id)
+      .filter((id) => !dislikedArtists.has(id));
+    poolArtistIds = [
+      ...new Set([
+        ...seedArtists.slice(0, 4).map((a) => a.id),
+        ...relIds.slice(0, 5),
+        ...fallbackRoster,
+      ]),
+    ];
+  }
+
+  poolArtistIds = [...new Set(poolArtistIds)].slice(0, 10);
+  const topLists = await Promise.all(
+    poolArtistIds.map((id) =>
+      fetchArtistTopTracks(id, 10, { priority: 'normal' })
+        .then((list) =>
+          list
+            .map(normalizeDeezerTrack)
+            .filter(
+              (t) =>
+                t?.id &&
+                !dislikedTracks.has(t.id) &&
+                !dislikedArtists.has(Number(t.artist_id)) &&
+                !exclude.has(t.id) &&
+                !(mood === 'discovery' && likedSet.has(t.id)),
+            ),
+        )
+        .catch(() => []),
+    ),
+  );
+
+  // Prefer tracks not just played recently; fall back to remaining if pool is tight.
+  const freshLists = topLists.map((list) => list.filter((t) => !recentSet.has(t.id)));
+  let tracks = interleaveByArtist(freshLists, 20);
+  if (tracks.length < 8) {
+    tracks = interleaveByArtist(topLists, 20);
+  }
+  return { mood, tracks };
 }
 
 export async function getArtist(artistId) {

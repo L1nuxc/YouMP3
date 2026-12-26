@@ -828,6 +828,8 @@ export function createYaMusicPlayerUI({
       </header>
       <div class="action-list">
         <button type="button" class="${liked ? 'liked' : ''}" data-action="like" data-id="${escapeHtml(id)}">${iconMarkup('heart')}${liked ? 'Убрать из любимого' : 'В любимое'}</button>
+        ${!local && callbacks.onDislikeTrack ? `<button type="button" data-action="dislike-track" data-id="${escapeHtml(id)}">${iconMarkup('x')}Не нравится</button>` : ''}
+        ${!local && t.artist_id > 0 && callbacks.onDislikeArtist ? `<button type="button" data-action="dislike-artist" data-id="${escapeHtml(id)}">${iconMarkup('circle-alert')}Не предлагать артиста</button>` : ''}
         ${
           engine.canEditQueue && getTrackId(engine.current) !== id
             ? `
@@ -1553,6 +1555,14 @@ export function createYaMusicPlayerUI({
       } else if (action === 'switch-source') {
         const track = resolveTrack(id);
         if (track) callbacks.onSwitchSource?.(track, menuAnchor);
+      } else if (action === 'dislike-track') {
+        const track = resolveTrack(id);
+        if (track) callbacks.onDislikeTrack?.(track);
+      } else if (action === 'dislike-artist') {
+        const track = resolveTrack(id);
+        if (track && track.artist_id > 0) {
+          callbacks.onDislikeArtist?.({ id: track.artist_id, name: track.artist || '' });
+        }
       } else if (action === 'edit-metadata') {
         const track = resolveTrack(id);
         if (track) callbacks.onEditMetadata?.(track);

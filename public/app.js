@@ -2964,6 +2964,8 @@ scheduleRefresh();
         openTrim(job);
       },
       onSwitchSource: (track, anchor) => musicPlatform.openSourceSwitcher(track, anchor),
+      onDislikeTrack: (track) => void musicPlatform.dislikeTrack(track),
+      onDislikeArtist: (artist) => void musicPlatform.dislikeArtist(artist),
       onOpenOriginal: async (track) => {
         if (!track?.source_url) return;
         try {

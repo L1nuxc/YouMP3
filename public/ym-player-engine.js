@@ -129,6 +129,7 @@ export class MusicPlayer extends EventTarget {
     this.retryCount = 0;
     this.retryTime = 0;
     this.restoredPosition = undefined;
+    this.isRestoredSession = false;
     this.sequence = 0;
     this.pendingSeek = undefined;
     this.seekingTo = undefined;
@@ -376,6 +377,7 @@ export class MusicPlayer extends EventTarget {
     const targetId = getTrackId(track);
     if (targetId) this.unavailableIds.delete(targetId);
     this.consecutiveErrors = 0;
+    this.isRestoredSession = false;
     const candidates = tracksList.some((t) => getTrackId(t) === targetId)
       ? tracksList
       : [track, ...tracksList];
@@ -409,6 +411,7 @@ export class MusicPlayer extends EventTarget {
     this.originalOrder = session.originalOrder;
     this.repeat = session.repeat;
     this.shuffle = session.shuffle;
+    this.isRestoredSession = true;
     this.load(false, session.position);
   }
 
@@ -1362,14 +1365,18 @@ export class MusicPlayer extends EventTarget {
     if (!this.current || this.finished) return;
     this.tick();
     this.finished = true;
-    if (
-      !ended &&
-      !this.completed &&
-      this.mode === 'full' &&
-      this.listening.seconds > 0.5 &&
-      this.listening.seconds < 30
-    ) {
+    const dur = getTrackDuration(this.current) || this.duration;
+    const ratio = this.listening.ratio(dur);
+    const secs = this.listening.seconds;
+    if (this.mode !== 'full' || secs < 0.5) return;
+    if (ended || ratio >= 0.9) {
+      if (!this.completed) this.reaction('completed');
+    } else if (ratio >= 0.7) {
+      this.reaction('played');
+    } else if (secs < 10 && ratio < 0.33) {
       this.reaction('early_skip');
+    } else if (ratio < 0.33) {
+      this.reaction('mid_skip');
     }
   }
 
@@ -1387,6 +1394,22 @@ export class MusicPlayer extends EventTarget {
         }),
       );
     }
+  }
+
+  appendWaveTracks(moreTracks = []) {
+    if (!Array.isArray(moreTracks) || !moreTracks.length) return 0;
+    const existingIds = new Set(this.queue.slice(Math.max(0, this.index - 15)).map(getTrackId));
+    const unique = moreTracks.filter((t) => {
+      const id = getTrackId(t);
+      if (!id || existingIds.has(id)) return false;
+      existingIds.add(id);
+      return true;
+    });
+    if (!unique.length) return 0;
+    this.queue = [...this.queue, ...unique];
+    this.originalOrder = [...this.originalOrder, ...unique];
+    this.queueChanged();
+    return unique.length;
   }
 
   replaceAhead(list) {
