@@ -14,13 +14,25 @@ export function exportCollections(profiles) {
     const playlists = db
       .getPlaylists()
       .map(({ tracks: items, ...playlist }) => ({ ...playlist, ids: items.map(collect) }));
+    const albums = db.getSavedAlbums().map((album) => {
+      const albumTracks = db.getAlbumTracks ? db.getAlbumTracks(album.album_id) : [];
+      if (!albumTracks.length) return album;
+      return {
+        ...album,
+        tracks: albumTracks.map((t, idx) => ({
+          id: collect(t),
+          disc_number: Math.max(1, Number(t.disc_number || 1) || 1),
+          track_position: Math.max(1, Number(t.track_position || idx + 1) || idx + 1),
+        })),
+      };
+    });
     snapshot[mode] = {
       tracks: [...tracks.values()],
       favorites,
       saved,
       playlists,
       artists: db.getFollowedArtists(),
-      albums: db.getSavedAlbums(),
+      albums,
     };
   }
   validateCollections(snapshot);
@@ -99,7 +111,15 @@ export function validateCollections(snapshot) {
           string(a.artist) &&
           string(a.cover_url) &&
           string(a.release_date) &&
-          number(a.saved_at),
+          number(a.saved_at) &&
+          (a.tracks === undefined ||
+            (list(a.tracks) &&
+              a.tracks.every(
+                (ref) =>
+                  tracks.has(ref?.id) &&
+                  (ref.disc_number === undefined || number(ref.disc_number)) &&
+                  (ref.track_position === undefined || number(ref.track_position)),
+              ))),
       );
   }
 }

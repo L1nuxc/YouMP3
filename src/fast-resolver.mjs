@@ -137,6 +137,36 @@ export function scoreCandidate(candidate, track) {
   return Math.round(score);
 }
 
+export const MIN_MATCH_SCORE = 50;
+
+export function isAcceptableCandidate(candidate, track) {
+  if (!candidate) return false;
+  const computed = Number.isFinite(candidate.score)
+    ? candidate.score
+    : scoreCandidate(candidate, track);
+  if (computed < MIN_MATCH_SCORE) return false;
+
+  const trackTitleNorm = normalizeForMatch(track?.title || '');
+  const candTitleNorm = normalizeForMatch(candidate?.title || '');
+  if (trackTitleNorm && !candTitleNorm) return false;
+
+  const trackDur = Number(track?.duration_sec || 0);
+  const candDur = Number(candidate?.duration_sec || 0);
+  if (trackDur > 0 && candDur > 0) {
+    const maxDiff = Math.max(30, trackDur * 0.25);
+    if (Math.abs(candDur - trackDur) > maxDiff) return false;
+  }
+
+  const trackCombinedLower = `${track?.title || ''} ${track?.artist || ''}`.toLowerCase();
+  const candCombinedLower = `${candidate?.title || ''} ${candidate?.artist || ''}`.toLowerCase();
+  const hasUnwanted = UNWANTED_KEYWORDS.some(
+    (kw) => hasKeyword(candCombinedLower, kw) && !hasKeyword(trackCombinedLower, kw),
+  );
+  if (hasUnwanted && computed < 70) return false;
+
+  return true;
+}
+
 function parseDurationSec(str) {
   const m = String(str || '')
     .trim()
@@ -588,11 +618,15 @@ export function createAudioResolver({
       };
       score = scoreCandidate(match, matchTrack);
       if (
+        !isAcceptableCandidate({ ...match, score }, matchTrack) ||
         score < 65 ||
         !match.duration_sec ||
         (matchTrack.duration_sec && Math.abs(match.duration_sec - matchTrack.duration_sec) > 8)
       )
-        throw new Error('Не найдена подходящая версия трека');
+        throw Object.assign(new Error('Не найдена подходящая версия трека'), {
+          status: 422,
+          code: 'NO_ACCURATE_MATCH',
+        });
     }
     const streamUrl = info?.url || info?.requested_formats?.[0]?.url || '';
     if (/preview/i.test(info?.format_id || '')) throw new Error('Only a preview is available');
@@ -641,6 +675,9 @@ export function createAudioResolver({
         }
       }
       if (found) {
+        if (!isAcceptableCandidate(found, track)) {
+          throw new Error('Не найдена точная версия трека');
+        }
         const current = db.getMapping(track.id);
         if (current?.pinned) return current;
         return db.saveMapping(found);
@@ -686,7 +723,7 @@ export function createAudioResolver({
       page_url: pageUrl,
       ...info,
       duration_sec: info.duration_sec || candidate.duration_sec || track.duration_sec || 0,
-      score: candidate.score || 100,
+      score: Number.isFinite(candidate?.score) ? candidate.score : 0,
       pinned,
       updated_at: Date.now(),
     };
@@ -761,8 +798,13 @@ export function createAudioResolver({
     }
 
     const scored = await findYouTubeCandidates(track);
-    for (const candidate of scored.slice(0, 2)) {
+    let rejectedMatch = false;
+    for (const candidate of scored.slice(0, 3)) {
       if (!candidate?.videoId) continue;
+      if (!isAcceptableCandidate(candidate, track)) {
+        rejectedMatch = true;
+        continue;
+      }
       try {
         const mapped = await resolveYouTubeCandidate(track, candidate, false);
         return db.saveMapping(mapped);
@@ -775,8 +817,28 @@ export function createAudioResolver({
       } catch {}
     }
 
-    const ytdlpRes = await resolveWithYtDlp(`ytsearch1:${query}`, { provider: 'youtube' });
-    return db.saveMapping({ track_id: track.id, ...ytdlpRes });
+    if (ytdlp) {
+      try {
+        const ytdlpRes = await resolveWithYtDlp(`ytsearch1:${query}`, {
+          provider: 'youtube',
+          matchTrack: track,
+        });
+        if (isAcceptableCandidate(ytdlpRes, track)) {
+          return db.saveMapping({ track_id: track.id, ...ytdlpRes });
+        }
+        rejectedMatch = true;
+      } catch {
+        rejectedMatch = true;
+      }
+    }
+
+    if (rejectedMatch) {
+      throw Object.assign(new Error('Не найдена точная аудиозапись для этого трека'), {
+        status: 422,
+        code: 'NO_ACCURATE_MATCH',
+      });
+    }
+    throw Object.assign(new Error('Трек сейчас недоступен'), { status: 502 });
   }
 
   async function resolveTrack(track, { refresh = false } = {}) {
@@ -1217,9 +1279,14 @@ export function createAudioResolver({
             return { mapping: saved, response: hit.response };
           };
 
-          if (ytCandidates[0]?.videoId) {
+          const acceptableYt = ytCandidates.filter(
+            (cand) => cand?.videoId && isAcceptableCandidate(cand, track),
+          );
+          let rejectedMatch = ytCandidates.length > 0 && acceptableYt.length === 0;
+
+          if (acceptableYt[0]?.videoId) {
             try {
-              const hit = await tryYtCandidate(ytCandidates[0]);
+              const hit = await tryYtCandidate(acceptableYt[0]);
               mapping = hit.mapping;
               upstream = hit.response;
             } catch {
@@ -1231,7 +1298,7 @@ export function createAudioResolver({
           if (!upstream) {
             const scMapping = await scPromise;
             if (controller.signal.aborted) return;
-            if (scMapping?.stream_url) {
+            if (scMapping?.stream_url && isAcceptableCandidate(scMapping, track)) {
               try {
                 const hit = await fetchUpstreamStream(scMapping, req, controller);
                 mapping = scMapping;
@@ -1244,8 +1311,8 @@ export function createAudioResolver({
 
           // If SoundCloud didn't have a clean match, try YouTube candidate #2 and #3 (different CDN shards).
           if (!upstream) {
-            for (const alt of ytCandidates.slice(1, 3)) {
-              if (!alt?.videoId || alt.score < 45 || controller.signal.aborted) continue;
+            for (const alt of acceptableYt.slice(1, 3)) {
+              if (!alt?.videoId || controller.signal.aborted) continue;
               try {
                 const hit = await tryYtCandidate(alt);
                 mapping = hit.mapping;
@@ -1260,14 +1327,27 @@ export function createAudioResolver({
           // Last-resort yt-dlp fallback ONLY if all pure-Node.js paths failed.
           if (!upstream && ytdlp && !controller.signal.aborted) {
             const query = buildSearchQuery(track, true) || buildSearchQuery(track);
-            const ytdlpRes = await resolveWithYtDlp(`ytsearch1:${query}`, { provider: 'youtube' });
-            if (controller.signal.aborted) return;
-            mapping = db.saveMapping({ track_id: track.id, ...ytdlpRes });
-            const hit = await fetchUpstreamStream(mapping, req, controller);
-            upstream = hit.response;
+            try {
+              const ytdlpRes = await resolveWithYtDlp(`ytsearch1:${query}`, {
+                provider: 'youtube',
+                matchTrack: track,
+              });
+              if (controller.signal.aborted) return;
+              mapping = db.saveMapping({ track_id: track.id, ...ytdlpRes });
+              const hit = await fetchUpstreamStream(mapping, req, controller);
+              upstream = hit.response;
+            } catch (ytdlpErr) {
+              if (ytdlpErr?.code === 'NO_ACCURATE_MATCH') rejectedMatch = true;
+            }
           }
 
           if (!upstream) {
+            if (rejectedMatch) {
+              throw Object.assign(new Error('Не найдена точная аудиозапись для этого трека'), {
+                status: 422,
+                code: 'NO_ACCURATE_MATCH',
+              });
+            }
             throw Object.assign(new Error('Трек сейчас недоступен'), { status: 502 });
           }
         }

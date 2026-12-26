@@ -413,6 +413,7 @@ export function createMusicRouter({
         history: db.getHistory(),
         searchHistory: db.getSearchHistory(),
         cachedIds: db.getCachedTrackIds(),
+        pinnedCacheIds: db.getPinnedCachedTrackIds ? db.getPinnedCachedTrackIds() : [],
       });
       return true;
     }
@@ -581,16 +582,21 @@ export function createMusicRouter({
         }
         const saved = db.saveAlbum({ ...(albumData || {}), album_id: albumId });
         if (albumTracks.length) {
-          db.upsertTracks(
-            albumTracks
-              .filter((t) => t && (t.id || t.deezer_id))
-              .map((t) => ({
-                ...t,
-                album_id: Number(t.album_id || albumId),
-                album: t.album || saved.title,
-                cover_url: t.cover_url || saved.cover_url,
-              })),
-          );
+          const normalizedAlbumTracks = albumTracks
+            .filter((t) => t && (t.id || t.deezer_id))
+            .map((t, idx) => ({
+              ...t,
+              album_id: Number(t.album_id || albumId),
+              album: t.album || saved.title,
+              cover_url: t.cover_url || saved.cover_url,
+              disc_number: Math.max(1, Number(t.disc_number ?? t.disk_number ?? 1) || 1),
+              track_position: Math.max(1, Number(t.track_position ?? idx + 1) || idx + 1),
+            }));
+          if (db.setAlbumTracks) {
+            db.setAlbumTracks(albumId, normalizedAlbumTracks);
+          } else {
+            db.upsertTracks(normalizedAlbumTracks);
+          }
         }
         json(res, 200, saved);
         return true;

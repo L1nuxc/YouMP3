@@ -500,6 +500,7 @@ export function createYaMusicPlayerUI({
 
   function queueTrackMarkup(track, index) {
     const current = index === engine.index;
+    const isUnavailable = engine.unavailableIds?.has(getTrackId(track));
     const editable = engine.canEditQueue && !current;
     const artist = escapeHtml(
       getTrackArtists(track)
@@ -507,11 +508,12 @@ export function createYaMusicPlayerUI({
         .join(', '),
     );
     const attrs = `data-index="${index}"`;
-    return `<div class="queued-row" ${editable ? 'draggable="true"' : ''} ${attrs}>
-      <button type="button" class="compact-track${current ? ' current' : ''}" data-action="play-queued" ${attrs}${current ? ' aria-current="true"' : ''}>
+    const titleAttr = isUnavailable ? ' title="Недоступен — нажмите, чтобы попробовать снова"' : '';
+    return `<div class="queued-row${isUnavailable ? ' is-unavailable' : ''}" ${editable ? 'draggable="true"' : ''} ${attrs}>
+      <button type="button" class="compact-track${current ? ' current' : ''}${isUnavailable ? ' is-unavailable' : ''}" data-action="play-queued" ${attrs}${current ? ' aria-current="true"' : ''}${titleAttr}>
         ${imageMarkup(getTrackCover(track), '', 'compact-track-cover')}
-        <span class="compact-track-label"><strong>${escapeHtml(track.title)}</strong><small>${artist}</small></span>
-        <span class="compact-track-duration">${formatTime(getTrackDuration(track))}</span>
+        <span class="compact-track-label"><strong>${escapeHtml(track.title)}</strong><small>${isUnavailable ? 'Недоступен · ' : ''}${artist}</small></span>
+        <span class="compact-track-duration">${isUnavailable ? iconMarkup('circle-alert') : formatTime(getTrackDuration(track))}</span>
       </button>
       ${
         editable
@@ -528,17 +530,19 @@ export function createYaMusicPlayerUI({
   function renderQueue() {
     if (!queuePanel.matches(':popover-open')) return;
     const start = engine.index;
+    const count = engine.queue.length - start - 1;
+    const list = engine.queue.slice(start + 1, start + 1 + queueLimit);
+    const unavailableSig = [...(engine.unavailableIds || [])].join(',');
     if (
       renderedQueue?.items === engine.queue &&
       renderedQueue.index === start &&
-      renderedQueue.limit === queueLimit
+      renderedQueue.limit === queueLimit &&
+      renderedQueue.unavailableSig === unavailableSig
     )
       return;
     const scrollTop =
       renderedQueue?.index === start ? queuePanel.querySelector('.queue-panel-list')?.scrollTop : 0;
-    renderedQueue = { items: engine.queue, index: start, limit: queueLimit };
-    const count = engine.queue.length - start - 1;
-    const list = engine.queue.slice(start + 1, start + 1 + queueLimit);
+    renderedQueue = { items: engine.queue, index: start, limit: queueLimit, unavailableSig };
     const undo = engine.queueUndo && engine.canEditQueue;
     queuePanel.innerHTML = `<header class="floating-panel-header">
       <h2>Очередь</h2>

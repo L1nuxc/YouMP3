@@ -33,7 +33,11 @@ function hydrateTrack(row) {
     job_id: row.job_id || null,
     is_favorite: Boolean(row.is_favorite),
     cached: Boolean(row.is_cached),
+    pinned_cache: Boolean(row.is_pinned_cache),
     added_at: Number(row.added_at || 0),
+    ...(row.playlist_added_at != null ? { playlist_added_at: Number(row.playlist_added_at) } : {}),
+    ...(row.disc_number != null ? { disc_number: Number(row.disc_number || 1) } : {}),
+    ...(row.track_position != null ? { track_position: Number(row.track_position || 0) } : {}),
     last_played_at: row.last_played_at != null ? Number(row.last_played_at) : null,
     play_count: Number(row.play_count || 0),
   };
@@ -195,10 +199,19 @@ export function createMusicDb(downloadsDir, mode = 'listener') {
       saved_at INTEGER NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS album_tracks (
+      album_id INTEGER NOT NULL REFERENCES saved_albums(album_id) ON DELETE CASCADE,
+      track_id TEXT NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+      disc_number INTEGER NOT NULL DEFAULT 1,
+      track_position INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (album_id, track_id)
+    );
+
     CREATE INDEX IF NOT EXISTS idx_tracks_fav ON tracks(is_favorite, added_at DESC);
     CREATE INDEX IF NOT EXISTS idx_play_history_at ON play_history(played_at DESC, id DESC);
     CREATE INDEX IF NOT EXISTS idx_playlist_tracks_pos ON playlist_tracks(playlist_id, position ASC);
     CREATE INDEX IF NOT EXISTS idx_audio_cache_lru ON audio_cache(pinned, last_accessed_at ASC);
+    CREATE INDEX IF NOT EXISTS idx_album_tracks_order ON album_tracks(album_id, disc_number ASC, track_position ASC);
   `);
 
   const stmtUpsertTrack = sqlite.prepare(`
@@ -303,8 +316,28 @@ export function createMusicDb(downloadsDir, mode = 'listener') {
   const stmtGetSavedAlbumById = sqlite.prepare(`
     SELECT * FROM saved_albums WHERE album_id = ?
   `);
+  const stmtGetAlbumTracksOrdered = sqlite.prepare(`
+    SELECT at.disc_number, at.track_position, t.*,
+           CASE WHEN ac.track_id IS NOT NULL THEN 1 ELSE 0 END AS is_cached,
+           CASE WHEN ac.pinned = 1 THEN 1 ELSE 0 END AS is_pinned_cache
+    FROM album_tracks at
+    JOIN tracks t ON t.id = at.track_id
+    LEFT JOIN audio_cache ac ON ac.track_id = t.id
+    WHERE at.album_id = ?
+    ORDER BY at.disc_number ASC, at.track_position ASC
+  `);
+  const stmtDeleteAlbumTracks = sqlite.prepare(`DELETE FROM album_tracks WHERE album_id = ?`);
+  const stmtInsertAlbumTrack = sqlite.prepare(`
+    INSERT INTO album_tracks (album_id, track_id, disc_number, track_position)
+    VALUES (?, ?, ?, ?)
+    ON CONFLICT(album_id, track_id) DO UPDATE SET
+      disc_number = excluded.disc_number,
+      track_position = excluded.track_position
+  `);
   const stmtGetAlbumTracks = sqlite.prepare(`
-    SELECT t.*, CASE WHEN ac.track_id IS NOT NULL THEN 1 ELSE 0 END AS is_cached
+    SELECT t.*,
+           CASE WHEN ac.track_id IS NOT NULL THEN 1 ELSE 0 END AS is_cached,
+           CASE WHEN ac.pinned = 1 THEN 1 ELSE 0 END AS is_pinned_cache
     FROM tracks t
     LEFT JOIN audio_cache ac ON ac.track_id = t.id
     WHERE t.album_id = ?
@@ -394,6 +427,9 @@ export function createMusicDb(downloadsDir, mode = 'listener') {
     SELECT COUNT(*) AS count, COALESCE(SUM(byte_len), 0) AS bytes FROM audio_cache
   `);
   const stmtGetCachedTrackIds = sqlite.prepare(`SELECT track_id FROM audio_cache`);
+  const stmtGetPinnedCachedTrackIds = sqlite.prepare(
+    `SELECT track_id FROM audio_cache WHERE pinned = 1`,
+  );
 
   const stmtGetLyrics = sqlite.prepare(`SELECT * FROM lyrics_cache WHERE track_id = ?`);
   const stmtSaveLyrics = sqlite.prepare(`
@@ -721,8 +757,34 @@ export function createMusicDb(downloadsDir, mode = 'listener') {
     };
   }
 
+  function setAlbumTracks(albumId, tracks = []) {
+    const aid = Number(albumId);
+    if (!aid || !Array.isArray(tracks)) return [];
+    const savedAlbum = stmtGetSavedAlbumById.get(aid);
+    if (!savedAlbum) return [];
+    runTransaction(() => {
+      stmtDeleteAlbumTracks.run(aid);
+      tracks.forEach((t, idx) => {
+        if (!t || !(t.id || t.deezer_id)) return;
+        const tid = runUpsertTrack({
+          ...t,
+          album_id: Number(t.album_id || aid),
+          album: t.album || savedAlbum.title,
+          cover_url: t.cover_url || savedAlbum.cover_url,
+        });
+        const disc = Math.max(1, Number(t.disc_number ?? t.disk_number ?? 1) || 1);
+        const pos = Math.max(1, Number(t.track_position ?? idx + 1) || idx + 1);
+        stmtInsertAlbumTrack.run(aid, tid, disc, pos);
+      });
+    });
+    return getAlbumTracks(aid);
+  }
+
   function getAlbumTracks(albumId) {
-    return stmtGetAlbumTracks.all(Number(albumId)).map(hydrateTrack);
+    const aid = Number(albumId);
+    const ordered = stmtGetAlbumTracksOrdered.all(aid);
+    if (ordered.length) return ordered.map(hydrateTrack);
+    return stmtGetAlbumTracks.all(aid).map(hydrateTrack);
   }
 
   function unsaveAlbum(albumId) {
@@ -881,6 +943,10 @@ export function createMusicDb(downloadsDir, mode = 'listener') {
     return stmtGetCachedTrackIds.all().map((r) => r.track_id);
   }
 
+  function getPinnedCachedTrackIds() {
+    return stmtGetPinnedCachedTrackIds.all().map((r) => r.track_id);
+  }
+
   function hydrateLyrics(row) {
     if (!row) return null;
     return {
@@ -975,7 +1041,7 @@ export function createMusicDb(downloadsDir, mode = 'listener') {
       );
       for (const a of data.artists)
         count += Number(artist.run(a.artist_id, a.name, a.picture_url, a.followed_at).changes);
-      for (const a of data.albums)
+      for (const a of data.albums) {
         count += Number(
           album.run(
             a.album_id,
@@ -987,6 +1053,20 @@ export function createMusicDb(downloadsDir, mode = 'listener') {
             a.saved_at,
           ).changes,
         );
+        if (Array.isArray(a.tracks) && a.tracks.length) {
+          const hasAlbumTracks = sqlite
+            .prepare('SELECT 1 FROM album_tracks WHERE album_id = ? LIMIT 1')
+            .get(a.album_id);
+          if (!hasAlbumTracks) {
+            a.tracks.forEach((ref, idx) => {
+              if (!imported.has(ref.id)) return;
+              const disc = Math.max(1, Number(ref.disc_number || 1) || 1);
+              const pos = Math.max(1, Number(ref.track_position || idx + 1) || idx + 1);
+              stmtInsertAlbumTrack.run(a.album_id, ref.id, disc, pos);
+            });
+          }
+        }
+      }
       return count;
     });
   }
@@ -1027,6 +1107,7 @@ export function createMusicDb(downloadsDir, mode = 'listener') {
     getSavedAlbums,
     getSavedAlbum,
     getAlbumTracks,
+    setAlbumTracks,
     saveAlbum,
     unsaveAlbum,
     recordPlay,
@@ -1046,6 +1127,7 @@ export function createMusicDb(downloadsDir, mode = 'listener') {
     listAudioCacheLRU,
     audioCacheStats,
     getCachedTrackIds,
+    getPinnedCachedTrackIds,
     getLyrics,
     saveLyrics,
     updateLyricsOffset,

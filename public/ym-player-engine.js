@@ -142,6 +142,8 @@ export class MusicPlayer extends EventTarget {
     this.beatInterval = 0;
     this.connectingAudio = false;
     this.errorSequence = -1;
+    this.unavailableIds = new Set();
+    this.consecutiveErrors = 0;
     this.waveLoadTimer = undefined;
     this.prefetchTimer = undefined;
     this.prefetchedSequence = -1;
@@ -215,6 +217,13 @@ export class MusicPlayer extends EventTarget {
       this.mode = 'full';
       this.playing = true;
       this.loading = false;
+      this.consecutiveErrors = 0;
+      const curId = getTrackId(this.current);
+      if (curId && this.unavailableIds.delete(curId)) {
+        this.dispatchEvent(
+          new CustomEvent('trackunavailable', { detail: { track: this.current, recovered: true } }),
+        );
+      }
       this.change();
       this.mediaState();
       this.dispatchEvent(new Event('playing'));
@@ -303,9 +312,37 @@ export class MusicPlayer extends EventTarget {
         if (resume) this.resume();
         return;
       }
-      this.unavailable(
-        'Трек сейчас недоступен. Нажмите воспроизведение, чтобы попробовать ещё раз.',
+      const failedTrack = this.current;
+      const failedId = getTrackId(failedTrack);
+      const canAdvance = this.canAutoSkipAfterError();
+      if (failedId) this.unavailableIds.add(failedId);
+      this.consecutiveErrors++;
+      if (canAdvance && this.consecutiveErrors < this.queue.length) {
+        this.clearWaveLoadTimer();
+        this.clearPrefetchTimer();
+        this.loading = false;
+        this.playing = false;
+        const msg = failedTrack?.title
+          ? `«${failedTrack.title}» недоступен — переходим к следующему.`
+          : 'Трек недоступен — переходим к следующему.';
+        this.dispatchEvent(
+          new CustomEvent('trackunavailable', {
+            detail: { track: failedTrack, index: this.index, autoSkipped: true, message: msg },
+          }),
+        );
+        this.next(true, false);
+        return;
+      }
+      const stopMsg =
+        this.queue.length > 1 && this.consecutiveErrors >= this.queue.length
+          ? 'Все треки в очереди сейчас недоступны.'
+          : 'Трек сейчас недоступен. Нажмите воспроизведение, чтобы попробовать ещё раз.';
+      this.dispatchEvent(
+        new CustomEvent('trackunavailable', {
+          detail: { track: failedTrack, index: this.index, autoSkipped: false, message: stopMsg },
+        }),
       );
+      this.unavailable(stopMsg);
     });
 
     audio.addEventListener('waiting', () => {
@@ -337,6 +374,8 @@ export class MusicPlayer extends EventTarget {
 
     const tracksList = Array.isArray(queue) && queue.length ? queue : [track];
     const targetId = getTrackId(track);
+    if (targetId) this.unavailableIds.delete(targetId);
+    this.consecutiveErrors = 0;
     const candidates = tracksList.some((t) => getTrackId(t) === targetId)
       ? tracksList
       : [track, ...tracksList];
@@ -419,6 +458,8 @@ export class MusicPlayer extends EventTarget {
     this.originalOrder = [];
     this.index = -1;
     this.context = undefined;
+    this.unavailableIds.clear();
+    this.consecutiveErrors = 0;
     this.retryTime = 0;
     this.pendingSeek = undefined;
     this.restoredPosition = undefined;
@@ -639,6 +680,18 @@ export class MusicPlayer extends EventTarget {
     if (this.errorSequence === this.sequence) return;
     this.errorSequence = this.sequence;
     this.dispatchEvent(new CustomEvent('playererror', { detail: message }));
+  }
+
+  canAutoSkipAfterError() {
+    if (this.queue.length <= 1) return false;
+    const nextIdx = nextIndex(
+      this.index,
+      this.queue.length,
+      this.context ? 'off' : this.repeat,
+      false,
+      true,
+    );
+    return nextIdx !== null && nextIdx !== this.index;
   }
 
   connectVisualAudio() {
@@ -1188,9 +1241,19 @@ export class MusicPlayer extends EventTarget {
     }
     if (!Number.isInteger(index) || index < 0 || !this.queue[index]) return;
     if (index === this.index) {
+      if (this.mode === 'unavailable') {
+        const curId = getTrackId(this.queue[index]);
+        if (curId) this.unavailableIds.delete(curId);
+        this.consecutiveErrors = 0;
+        this.load(true, 0, false);
+        return;
+      }
       this.toggle();
       return;
     }
+    const targetId = getTrackId(this.queue[index]);
+    if (targetId) this.unavailableIds.delete(targetId);
+    this.consecutiveErrors = 0;
     this.finish(false);
     this.index = index;
     this.load(true, 0, true);

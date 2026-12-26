@@ -2718,6 +2718,13 @@ scheduleRefresh();
   musicEngine.addEventListener('playererror', (ev) => {
     if (ev.detail) toast(String(ev.detail));
   });
+  musicEngine.addEventListener('trackunavailable', (ev) => {
+    const detail = ev.detail;
+    if (!detail || detail.recovered) return;
+    if (detail.autoSkipped && detail.message) {
+      toast(detail.message);
+    }
+  });
   musicEngine.addEventListener('playbacknotice', (ev) => {
     if (ev.detail) toast(String(ev.detail));
   });

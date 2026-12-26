@@ -1175,6 +1175,18 @@ dialog.full-player-dialog[open] {
   width: 16px;
   height: 16px;
 }
+.queued-row.is-unavailable .compact-track {
+  opacity: 0.56;
+}
+.queued-row.is-unavailable .compact-track-duration {
+  color: #f87171;
+  display: inline-flex;
+  align-items: center;
+}
+.queued-row.is-unavailable .compact-track-duration svg {
+  width: 15px;
+  height: 15px;
+}
 .queue-panel-list,
 .playlist-menu-list {
   min-height: 0;

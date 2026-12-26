@@ -18,26 +18,62 @@ const inFlight = new Map();
 const trackRankById = new Map();
 const curatedPlaylistCache = new Map();
 
-// Concurrency limiter to stay well under Deezer's 50 req / 5s quota.
+// Priority concurrency limiter to stay well under Deezer's 50 req / 5s quota.
+// User-initiated searches/details jump ahead of background/home requests.
 const MAX_CONCURRENT = 6;
+const PRIORITY_RANK = { high: 0, normal: 1, low: 2 };
 let activeRequests = 0;
 const requestQueue = [];
 
-function scheduleRequest(fn) {
+function dequeueNext() {
+  while (requestQueue.length) {
+    const next = requestQueue.shift();
+    if (next.signal?.aborted) {
+      next.reject(Object.assign(new Error('Request aborted'), { name: 'AbortError' }));
+      continue;
+    }
+    return next;
+  }
+  return null;
+}
+
+function scheduleRequest(fn, { priority = 'normal', signal } = {}) {
+  if (signal?.aborted) {
+    return Promise.reject(Object.assign(new Error('Request aborted'), { name: 'AbortError' }));
+  }
   return new Promise((resolve, reject) => {
-    const run = () => {
-      activeRequests++;
-      Promise.resolve()
-        .then(fn)
-        .then(resolve, reject)
-        .finally(() => {
-          activeRequests--;
-          const next = requestQueue.shift();
-          if (next) next();
-        });
+    const entry = {
+      priority: PRIORITY_RANK[priority] ?? PRIORITY_RANK.normal,
+      signal,
+      reject,
+      run: () => {
+        if (signal?.aborted) {
+          reject(Object.assign(new Error('Request aborted'), { name: 'AbortError' }));
+          return;
+        }
+        activeRequests++;
+        Promise.resolve()
+          .then(fn)
+          .then(resolve, reject)
+          .finally(() => {
+            activeRequests--;
+            const next = dequeueNext();
+            if (next) next.run();
+          });
+      },
     };
-    if (activeRequests < MAX_CONCURRENT) run();
-    else requestQueue.push(run);
+    if (activeRequests < MAX_CONCURRENT) {
+      entry.run();
+    } else {
+      let idx = requestQueue.length;
+      for (let i = 0; i < requestQueue.length; i++) {
+        if (entry.priority < requestQueue[i].priority) {
+          idx = i;
+          break;
+        }
+      }
+      requestQueue.splice(idx, 0, entry);
+    }
   });
 }
 
@@ -78,7 +114,7 @@ function setCached(key, value) {
   cache.set(key, { value, expiresAt: Date.now() + CACHE_TTL_MS });
 }
 
-async function fetchDeezer(endpoint, { bypassCache = false } = {}) {
+async function fetchDeezer(endpoint, { bypassCache = false, priority = 'normal', signal } = {}) {
   const url = `${DEEZER_API_BASE}${endpoint}`;
   if (!bypassCache) {
     const cached = getCached(url);
@@ -87,41 +123,59 @@ async function fetchDeezer(endpoint, { bypassCache = false } = {}) {
 
   let pending = inFlight.get(url);
   if (!pending) {
-    pending = scheduleRequest(async () => {
-      for (let attempt = 0; attempt < 2; attempt++) {
-        const res = await fetch(url, {
-          headers: {
-            Accept: 'application/json',
-            'Accept-Language': 'ru-RU,ru;q=0.9,en;q=0.5',
-          },
-          signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-        });
-        if (!res.ok) {
-          throw Object.assign(new Error(`Deezer API HTTP ${res.status}`), { status: res.status });
-        }
-        const data = await res.json();
-        if (data?.error) {
-          // Deezer quota limit (code 4): brief backoff and retry once.
-          if (data.error.code === 4 && attempt === 0) {
-            await new Promise((r) => setTimeout(r, 450));
-            continue;
-          }
-          const status = data.error.code === 800 ? 404 : 502;
-          throw Object.assign(new Error(data.error.message || 'Deezer API error'), {
-            status,
-            code: data.error.code,
+    pending = scheduleRequest(
+      async () => {
+        const fetchSignal = signal
+          ? AbortSignal.any([signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)])
+          : AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const res = await fetch(url, {
+            headers: {
+              Accept: 'application/json',
+              'Accept-Language': 'ru-RU,ru;q=0.9,en;q=0.5',
+            },
+            signal: fetchSignal,
           });
+          if (!res.ok) {
+            throw Object.assign(new Error(`Deezer API HTTP ${res.status}`), {
+              status: res.status,
+            });
+          }
+          const data = await res.json();
+          if (data?.error) {
+            // Deezer quota limit (code 4): brief backoff and retry once.
+            if (data.error.code === 4 && attempt === 0) {
+              await new Promise((r) => setTimeout(r, 450));
+              continue;
+            }
+            const status = data.error.code === 800 ? 404 : 502;
+            throw Object.assign(new Error(data.error.message || 'Deezer API error'), {
+              status,
+              code: data.error.code,
+            });
+          }
+          setCached(url, data);
+          return data;
         }
-        setCached(url, data);
-        return data;
-      }
-      return { data: [] };
-    }).finally(() => {
+        return { data: [] };
+      },
+      { priority, signal },
+    ).finally(() => {
       inFlight.delete(url);
     });
     inFlight.set(url, pending);
   }
   return pending;
+}
+
+// Canonicalize artist top-track requests to one cached limit=10 endpoint so limits 4/6/10 share one fetch.
+export async function fetchArtistTopTracks(artistId, limit = 10, opts = {}) {
+  const id = Number(artistId);
+  if (!Number.isFinite(id) || id <= 0) return [];
+  const fetchLimit = limit > 10 ? limit : 10;
+  const res = await fetchDeezer(`/artist/${id}/top?limit=${fetchLimit}`, opts);
+  const data = Array.isArray(res?.data) ? res.data : [];
+  return data.slice(0, limit);
 }
 
 export function normalizeDeezerTrack(raw) {
@@ -147,6 +201,12 @@ export function normalizeDeezerTrack(raw) {
     isrc: raw.isrc || '',
     is_explicit: Boolean(raw.explicit_lyrics),
     source_url: raw.link || 'https://www.deezer.com/track/' + raw.id,
+    ...(raw.disk_number != null || raw.disc_number != null
+      ? { disc_number: Math.max(1, Number(raw.disk_number ?? raw.disc_number ?? 1) || 1) }
+      : {}),
+    ...(raw.track_position != null
+      ? { track_position: Math.max(0, Number(raw.track_position) || 0) }
+      : {}),
     job_id: null,
     cached: false,
   };
@@ -694,11 +754,15 @@ async function searchExact(query, type = 'all') {
   const wantAlbums = kind === 'all' || kind === 'albums' || kind === 'album';
 
   const [tracksRes, artistsRes, albumsRes] = await Promise.allSettled([
-    wantTracks ? fetchDeezer(`/search/track?q=${encoded}&limit=25`) : Promise.resolve({ data: [] }),
-    wantArtists
-      ? fetchDeezer(`/search/artist?q=${encoded}&limit=12`)
+    wantTracks
+      ? fetchDeezer(`/search/track?q=${encoded}&limit=25`, { priority: 'high' })
       : Promise.resolve({ data: [] }),
-    wantAlbums ? fetchDeezer(`/search/album?q=${encoded}&limit=12`) : Promise.resolve({ data: [] }),
+    wantArtists
+      ? fetchDeezer(`/search/artist?q=${encoded}&limit=12`, { priority: 'high' })
+      : Promise.resolve({ data: [] }),
+    wantAlbums
+      ? fetchDeezer(`/search/album?q=${encoded}&limit=12`, { priority: 'high' })
+      : Promise.resolve({ data: [] }),
   ]);
 
   const failures = [tracksRes, artistsRes, albumsRes].filter((r) => r.status === 'rejected');
@@ -957,8 +1021,8 @@ async function buildCuratedPlaylistFromArtists({
   if (missingIds.length) {
     const fetched = await Promise.all(
       missingIds.map((aid) =>
-        fetchDeezer(`/artist/${aid}/top?limit=6`)
-          .then((res) => (res?.data || []).map(normalizeDeezerTrack))
+        fetchArtistTopTracks(aid, 10, { priority: 'low' })
+          .then((list) => list.map(normalizeDeezerTrack))
           .catch(() => []),
       ),
     );
@@ -1011,9 +1075,15 @@ export async function getCharts(userProfile = null) {
 
   const [topLists, artistDetails] = await Promise.all([
     Promise.all(
-      artistIds.map((id) => fetchDeezer(`/artist/${id}/top?limit=4`).catch(() => ({ data: [] }))),
+      artistIds.map((id) =>
+        fetchArtistTopTracks(id, 4, { priority: 'low' })
+          .then((data) => ({ data }))
+          .catch(() => ({ data: [] })),
+      ),
     ),
-    Promise.all(artistIds.map((id) => fetchDeezer(`/artist/${id}`).catch(() => null))),
+    Promise.all(
+      artistIds.map((id) => fetchDeezer(`/artist/${id}`, { priority: 'low' }).catch(() => null)),
+    ),
   ]);
 
   const ruTracks = interleaveByArtist(
@@ -1198,13 +1268,13 @@ export async function getHomeFeed(genreId = 0, options = {}) {
     playlistBlueprints.push(bp);
   }
 
-  // Deduplicate all artist top-track fetches across tracks + playlists (saves ~50 redundant calls!)
+  // Deduplicate all artist top-track fetches across tracks + playlists (capped to stay fast and lean!)
   const allTopArtistIds = [
     ...new Set([
       ...trackArtistIds,
-      ...playlistBlueprints.flatMap((bp) => bp.artistIds.slice(0, 5)),
+      ...playlistBlueprints.flatMap((bp) => bp.artistIds.slice(0, 4)),
     ]),
-  ].slice(0, 18);
+  ].slice(0, 12);
 
   const artistNameLookup = new Map(RU_ARTIST_NAME_BY_ID);
   for (const sa of seedArtists) {
@@ -1216,25 +1286,27 @@ export async function getHomeFeed(genreId = 0, options = {}) {
 
   // Only fetch artist profiles we don't already have from relatedArtists
   const relatedMap = new Map(relatedArtists.map((a) => [a.id, a]));
-  const missingArtistProfileIds = artistCardIds.filter((id) => !relatedMap.has(id)).slice(0, 8);
+  const missingArtistProfileIds = artistCardIds.filter((id) => !relatedMap.has(id)).slice(0, 6);
 
   const [topEntries, albumLists, artistDetails] = await Promise.all([
     Promise.all(
       allTopArtistIds.map((id) =>
-        fetchDeezer(`/artist/${id}/top?limit=10`)
-          .then((res) => [id, (res?.data || []).map(normalizeDeezerTrack)])
+        fetchArtistTopTracks(id, 10, { priority: 'normal' })
+          .then((list) => [id, list.map(normalizeDeezerTrack)])
           .catch(() => [id, []]),
       ),
     ),
     Promise.all(
-      albumArtistIds.slice(0, 6).map((id) =>
-        fetchDeezer(`/artist/${id}/albums?limit=6`)
+      albumArtistIds.slice(0, 4).map((id) =>
+        fetchDeezer(`/artist/${id}/albums?limit=6`, { priority: 'low' })
           .then((res) => ({ artistId: id, data: res?.data || [] }))
           .catch(() => ({ artistId: id, data: [] })),
       ),
     ),
     Promise.all(
-      missingArtistProfileIds.map((id) => fetchDeezer(`/artist/${id}`).catch(() => null)),
+      missingArtistProfileIds.map((id) =>
+        fetchDeezer(`/artist/${id}`, { priority: 'low' }).catch(() => null),
+      ),
     ),
   ]);
 
@@ -1436,7 +1508,9 @@ export async function getArtistMix(artistIds = []) {
   const sampleArtists = relatedArtists.slice(0, 4);
   const topLists = await Promise.all(
     sampleArtists.map((a) =>
-      fetchDeezer(`/artist/${a.id}/top?limit=4`).catch(() => ({ data: [] })),
+      fetchArtistTopTracks(a.id, 4, { priority: 'low' })
+        .then((data) => ({ data }))
+        .catch(() => ({ data: [] })),
     ),
   );
   const tracks = uniqueRecordings(
@@ -1460,14 +1534,20 @@ export async function getArtist(artistId) {
   if (!Number.isFinite(id) || id <= 0) {
     throw Object.assign(new Error('Invalid artist id'), { status: 400 });
   }
-  const artistRequest = fetchDeezer(`/artist/${id}`);
+  const artistRequest = fetchDeezer(`/artist/${id}`, { priority: 'high' });
   const [artistRaw, topRaw, albumsRaw, relatedRaw, searchRaw] = await Promise.all([
     artistRequest,
-    fetchDeezer(`/artist/${id}/top?limit=25`).catch(() => ({ data: [] })),
-    fetchDeezer(`/artist/${id}/albums?limit=100`).catch(() => ({ data: [] })),
-    fetchDeezer(`/artist/${id}/related?limit=10`).catch(() => ({ data: [] })),
+    fetchDeezer(`/artist/${id}/top?limit=25`, { priority: 'high' }).catch(() => ({ data: [] })),
+    fetchDeezer(`/artist/${id}/albums?limit=100`, { priority: 'normal' }).catch(() => ({
+      data: [],
+    })),
+    fetchDeezer(`/artist/${id}/related?limit=10`, { priority: 'low' }).catch(() => ({ data: [] })),
     artistRequest
-      .then((a) => fetchDeezer('/search/track?q=' + encodeURIComponent(a.name) + '&limit=100'))
+      .then((a) =>
+        fetchDeezer('/search/track?q=' + encodeURIComponent(a.name) + '&limit=100', {
+          priority: 'normal',
+        }),
+      )
       .catch(() => ({ data: [] })),
   ]);
   const artist = normalizeDeezerArtist(artistRaw);
@@ -1534,7 +1614,7 @@ export async function getAlbum(albumId) {
   if (!Number.isFinite(id) || id <= 0) {
     throw Object.assign(new Error('Invalid album id'), { status: 400 });
   }
-  const raw = await fetchDeezer(`/album/${id}`);
+  const raw = await fetchDeezer(`/album/${id}`, { priority: 'high' });
   const album = normalizeDeezerAlbum(raw);
   const albumMeta = {
     id: raw.id,
@@ -1544,9 +1624,11 @@ export async function getAlbum(albumId) {
     cover_medium: raw.cover_medium,
   };
   const tracks = Array.isArray(raw?.tracks?.data)
-    ? raw.tracks.data.map((t) =>
+    ? raw.tracks.data.map((t, index) =>
         normalizeDeezerTrack({
           ...t,
+          disk_number: t.disk_number ?? t.disc_number ?? 1,
+          track_position: t.track_position ?? index + 1,
           album: { ...albumMeta, ...(t.album || {}) },
           contributors: t.contributors?.length
             ? t.contributors
@@ -1566,6 +1648,6 @@ export async function getTrack(deezerId) {
   if (!Number.isFinite(numId) || numId <= 0) {
     throw Object.assign(new Error('Invalid track id'), { status: 400 });
   }
-  const raw = await fetchDeezer(`/track/${numId}`);
+  const raw = await fetchDeezer(`/track/${numId}`, { priority: 'high' });
   return normalizeDeezerTrack(raw);
 }

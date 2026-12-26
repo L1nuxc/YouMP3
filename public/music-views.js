@@ -105,7 +105,9 @@ export function createMusicPlatformController({
       history: [],
       searchHistory: [],
       cachedIds: [],
+      pinnedCacheIds: [],
     },
+    offlineMode: localStorage.getItem('ym.offline_mode') === 'true',
     detail: null, // { kind: 'artist'|'album'|'playlist'|'catalog-playlist', id, data, backPage }
     activePlaylistId: '',
   };
@@ -115,6 +117,7 @@ export function createMusicPlatformController({
   let searchTimer = 0;
   let searchAbort = null;
   let homeFeedRequest = 0;
+  let homeFeedAbort = null;
   let homeMixRequest = 0;
   document.addEventListener(
     'error',
@@ -160,6 +163,85 @@ export function createMusicPlatformController({
     if (!indexes.has(ids)) indexes.set(ids, new Set(ids));
     return indexes.get(ids);
   }
+  function pinnedCacheSet() {
+    const ids = state.library.pinnedCacheIds || [];
+    if (!indexes.has(ids)) indexes.set(ids, new Set(ids));
+    return indexes.get(ids);
+  }
+
+  function getTrackStorageState(track) {
+    if (!track) return 'library';
+    const localId = track.job_id || (track.source === 'local' ? track.id : null);
+    const job = localId && indexById(getLocalJobs()).get(localId);
+    if (job && job.status === 'done' && !job.deletedAt && !job.missing) return 'downloaded';
+    if (pinnedCacheSet().has(track.id)) return 'downloaded';
+    if (cachedSet().has(track.id)) return 'cached';
+    return 'library';
+  }
+
+  function isTrackDownloaded(track) {
+    return getTrackStorageState(track) === 'downloaded';
+  }
+
+  function isTrackOffline(track) {
+    const s = getTrackStorageState(track);
+    return s === 'downloaded' || s === 'cached';
+  }
+
+  function dedupeCanonicalTracks(catalogTracks = [], localTracks = []) {
+    const byId = new Map();
+    const linkedJobIds = new Set();
+    const localById = new Map();
+    for (const lt of localTracks) {
+      if (lt?.id) localById.set(lt.id, lt);
+    }
+    const result = [];
+    for (const ct of catalogTracks) {
+      if (!ct?.id || byId.has(ct.id)) continue;
+      if (ct.job_id && linkedJobIds.has(ct.job_id)) continue;
+      const linkedLocal = ct.job_id ? localById.get(ct.job_id) : null;
+      const merged = linkedLocal
+        ? {
+            ...ct,
+            job_id: linkedLocal.job_id || linkedLocal.id,
+            is_favorite: Boolean(ct.is_favorite || linkedLocal.favorite || linkedLocal.is_favorite),
+            cached: Boolean(ct.cached || linkedLocal.cached),
+            duration_sec: ct.duration_sec || linkedLocal.duration_sec || 0,
+            cover_url: ct.cover_url || linkedLocal.cover_url || '',
+          }
+        : ct;
+      byId.set(merged.id, merged);
+      if (merged.job_id) linkedJobIds.add(merged.job_id);
+      result.push(merged);
+    }
+    for (const lt of localTracks) {
+      if (!lt?.id || byId.has(lt.id) || linkedJobIds.has(lt.id)) continue;
+      byId.set(lt.id, lt);
+      result.push(lt);
+    }
+    return result;
+  }
+
+  function isOfflineModeEnabled() {
+    return Boolean(state.offlineMode);
+  }
+
+  function setOfflineMode(enabled) {
+    state.offlineMode = Boolean(enabled);
+    localStorage.setItem('ym.offline_mode', String(state.offlineMode));
+    document.body.classList.toggle('offline-mode', state.offlineMode);
+    for (const btn of document.querySelectorAll('[data-offline-mode-toggle]')) {
+      btn.classList.toggle('active', state.offlineMode);
+      btn.setAttribute('aria-pressed', String(state.offlineMode));
+    }
+    onToast?.(
+      state.offlineMode
+        ? 'Офлайн-режим включён — играют только доступные локально треки'
+        : 'Офлайн-режим выключен',
+    );
+    renderListenerLibrary();
+    renderFavoritesPage();
+  }
 
   function isSaved(track) {
     return indexById(state.library.savedTracks).has(track.id);
@@ -188,19 +270,12 @@ export function createMusicPlatformController({
 
   function isTrackLiked(track) {
     if (!track) return false;
-    if (track.source === 'local' || track._localJob) {
-      const local = indexById(getLocalJobs()).get(track.job_id || track.id);
-      return Boolean(local?.favorite);
-    }
-    return indexById(state.library.favorites).has(track.id);
-  }
-
-  function isTrackOffline(track) {
-    if (!track) return false;
     const localId = track.job_id || (track.source === 'local' ? track.id : null);
-    const job = localId && indexById(getLocalJobs()).get(localId);
-    if (job && job.status === 'done' && !job.deletedAt && !job.missing) return true;
-    return cachedSet().has(track.id);
+    const local = localId ? indexById(getLocalJobs()).get(localId) : null;
+    if (track.source === 'local' || track._localJob) {
+      return Boolean(local?.favorite || indexById(state.library.favorites).has(track.id));
+    }
+    return Boolean(indexById(state.library.favorites).has(track.id) || local?.favorite);
   }
 
   function playlistsForTrack(trackId) {
@@ -242,6 +317,7 @@ export function createMusicPlatformController({
         history: data.history || [],
         searchHistory: data.searchHistory || [],
         cachedIds: data.cachedIds || [],
+        pinnedCacheIds: data.pinnedCacheIds || [],
       };
       registerTracks([
         ...state.library.favorites,
@@ -299,47 +375,50 @@ export function createMusicPlatformController({
   async function toggleLike(track) {
     if (!track) return;
     try {
-      if (track.source === 'local' || track._localJob) {
-        const id = track.job_id || track.id;
-        const local = getLocalJobs().find((j) => j.id === id);
-        if (!local) return;
-        const nextFav = !local.favorite;
-        await api('/api/edit/' + encodeURIComponent(id), {
+      const liked = isTrackLiked(track);
+      const nextFav = !liked;
+      const mode = state.mode;
+      const linkedJobId = track.job_id || (track.source === 'local' ? track.id : null);
+      const localJob = linkedJobId ? getLocalJobs().find((j) => j.id === linkedJobId) : null;
+      const linkedCatalog =
+        track.source === 'local'
+          ? state.library.favorites.find((t) => t.job_id === track.id) ||
+            state.library.savedTracks.find((t) => t.job_id === track.id)
+          : track;
+
+      if (localJob) {
+        await api('/api/edit/' + encodeURIComponent(localJob.id), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ favorite: nextFav }),
         });
         await onRefreshLocal?.();
-        onToast?.(nextFav ? 'Добавлено в любимое' : 'Убрано из любимого');
-        syncRowLikes();
-        onLikesChanged?.();
-        renderListenerLibrary();
-        renderFavoritesPage();
-        if (homeRoot && !homeRoot.hidden) void renderHomePage();
-        return;
       }
-      const mode = state.mode;
-      const liked = isTrackLiked(track);
-      if (liked) {
-        await api('/api/music/favorites/' + encodeURIComponent(track.id), { method: 'DELETE' });
-        if (state.mode !== mode) return;
-        libraryRequest++;
-        state.library.favorites = state.library.favorites.filter((t) => t.id !== track.id);
-        onToast?.('Убрано из любимого');
-      } else {
-        await api('/api/music/favorites/' + encodeURIComponent(track.id), {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ track }),
-        });
-        if (state.mode !== mode) return;
-        libraryRequest++;
-        state.library.favorites = [
-          track,
-          ...state.library.favorites.filter((t) => t.id !== track.id),
-        ];
-        onToast?.('Добавлено в любимое');
+      if (linkedCatalog && linkedCatalog.source !== 'local') {
+        if (!nextFav) {
+          await api('/api/music/favorites/' + encodeURIComponent(linkedCatalog.id), {
+            method: 'DELETE',
+          });
+          if (state.mode !== mode) return;
+          libraryRequest++;
+          state.library.favorites = state.library.favorites.filter(
+            (t) => t.id !== linkedCatalog.id,
+          );
+        } else {
+          await api('/api/music/favorites/' + encodeURIComponent(linkedCatalog.id), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ track: linkedCatalog }),
+          });
+          if (state.mode !== mode) return;
+          libraryRequest++;
+          state.library.favorites = [
+            { ...linkedCatalog, is_favorite: true },
+            ...state.library.favorites.filter((t) => t.id !== linkedCatalog.id),
+          ];
+        }
       }
+      onToast?.(nextFav ? 'Добавлено в любимое' : 'Убрано из любимого');
       syncRowLikes();
       onLikesChanged?.();
       renderListenerLibrary();
@@ -556,7 +635,7 @@ export function createMusicPlatformController({
   ) {
     registerTracks([track]);
     const liked = isTrackLiked(track);
-    const offline = isTrackOffline(track);
+    const storageState = getTrackStorageState(track);
     const playing = engine.current?.id === track.id;
     const cover = track.cover_url
       ? `<img src="${esc(artworkSize(track.cover_url, 56))}" alt="" loading="lazy" referrerpolicy="no-referrer" />`
@@ -570,7 +649,13 @@ export function createMusicPlatformController({
       ? `В плейлистах: ${inPlaylists.map((p) => p.title).join(', ')}`
       : inAnyCollection
         ? 'Сохранено в библиотеке · добавить в плейлист'
-        : 'В библиотеку или плейлист';
+        : 'В плейлист или библиотеку';
+    const storageDot =
+      storageState === 'downloaded'
+        ? '<span class="offline-dot is-downloaded" title="Скачано на устройство"></span>'
+        : storageState === 'cached'
+          ? '<span class="offline-dot is-cached" title="Во временном кеше"></span>'
+          : '';
 
     return `<div class="music-track-row${compact ? ' compact' : ''}${playing ? ' is-playing' : ''}" data-track-id="${esc(track.id)}" draggable="true">
       ${compact ? '' : `<span class="music-track-num">${index + 1}</span>`}
@@ -582,7 +667,7 @@ export function createMusicPlatformController({
         <div class="music-track-title">
           <button type="button" data-play-track="${esc(track.id)}">${esc(track.title)}</button>
           ${track.is_explicit ? '<span class="explicit-tag" title="Explicit">E</span>' : ''}
-          ${offline ? '<span class="offline-dot" title="Доступно локально / в кеше"></span>' : ''}
+          ${storageDot}
         </div>
         <div class="music-track-sub">${artistHtml}</div>
       </div>
@@ -631,7 +716,18 @@ export function createMusicPlatformController({
         event.stopPropagation();
         const track = trackRegistry.get(playBtn.dataset.playTrack);
         if (track && track.id === engine.current?.id) engine.toggle();
-        else if (track) onPlayTrack?.(track, queueList?.length ? queueList : [track]);
+        else if (track) {
+          if (state.offlineMode) {
+            if (!isTrackOffline(track)) {
+              onToast?.('Офлайн-режим: этот трек не скачан и не в кеше.');
+              return;
+            }
+            const offlineQueue = (queueList?.length ? queueList : [track]).filter(isTrackOffline);
+            onPlayTrack?.(track, offlineQueue.length ? offlineQueue : [track]);
+          } else {
+            onPlayTrack?.(track, queueList?.length ? queueList : [track]);
+          }
+        }
         return;
       }
       const likeBtn = event.target.closest('[data-like-id]');
@@ -902,14 +998,7 @@ export function createMusicPlatformController({
     const localFavs = (state.mode === 'studio' ? [] : getLocalJobs())
       .filter((j) => j.status === 'done' && !j.deletedAt && j.favorite)
       .map(jobToMusicTrack);
-    const seen = new Set();
-    const list = [];
-    for (const t of [...state.library.favorites, ...localFavs]) {
-      if (!t?.id || seen.has(t.id)) continue;
-      seen.add(t.id);
-      list.push(t);
-    }
-    return list;
+    return dedupeCanonicalTracks(state.library.favorites, localFavs);
   }
 
   async function loadHomeFeed(genreId = state.homeGenre, force = false) {
@@ -919,14 +1008,22 @@ export function createMusicPlatformController({
       registerTracks(cached.tracks || []);
       return cached;
     }
+    homeFeedAbort?.abort();
+    const controller = new AbortController();
+    homeFeedAbort = controller;
     const req = ++homeFeedRequest;
     try {
-      const data = await api(`/api/catalog/home?genre=${gid}${force ? '&refresh=1' : ''}`);
-      if (req !== homeFeedRequest && gid === state.homeGenre) return data;
+      const data = await api(`/api/catalog/home?genre=${gid}${force ? '&refresh=1' : ''}`, {
+        signal: controller.signal,
+      });
+      if (req !== homeFeedRequest || gid !== state.homeGenre) return null;
       state.homeFeeds.set(gid, data);
       registerTracks(data.tracks || []);
       return data;
-    } catch {
+    } catch (err) {
+      if (err?.name === 'AbortError' || req !== homeFeedRequest || gid !== state.homeGenre) {
+        return null;
+      }
       return state.homeFeeds.get(gid) || null;
     }
   }
@@ -981,8 +1078,12 @@ export function createMusicPlatformController({
       homeRoot.innerHTML = `<div class="home-shell"><div class="home-header"><div><h1>${timeGreeting()}</h1><p class="home-subtitle">Загружаем подборки и чарты…</p></div></div><div class="music-empty-box"><p>Загружаем главную…</p></div></div>`;
     }
 
-    const feed = await loadHomeFeed(state.homeGenre, forceRefresh);
-    if (!homeRoot) return;
+    const requestedGenre = state.homeGenre;
+    const requestedToken = homeFeedRequest + 1;
+    const feed = await loadHomeFeed(requestedGenre, forceRefresh);
+    if (!homeRoot || requestedGenre !== state.homeGenre) return;
+    if (feed === null && homeFeedAbort?.signal.aborted && homeFeedRequest !== requestedToken)
+      return;
 
     const genres = feed?.genres || [
       { id: 0, name: 'Всё' },
@@ -1268,17 +1369,24 @@ export function createMusicPlatformController({
   }
 
   // --- Dedicated Favorites Page (Listener Mode) ---
+  function getFilteredFavorites() {
+    const allFavs = getAllFavoriteTracks();
+    const q = state.favoritesQuery.trim().toLowerCase();
+    const matches = libraryMatcher(q);
+    return allFavs.filter(
+      (t) =>
+        (!q || matches(t.title, t.artist, t.album, ...getTrackArtists(t).map((a) => a.name))) &&
+        (!state.favoritesOfflineOnly || isTrackOffline(t)),
+    );
+  }
+
   function renderFavoritesPage() {
     if (!favoritesRoot) return;
     const allFavs = getAllFavoriteTracks();
     registerTracks(allFavs);
     const q = state.favoritesQuery.trim().toLowerCase();
-    const matches = libraryMatcher(q);
-    const filtered = allFavs.filter(
-      (t) =>
-        (!q || matches(t.title, t.artist, t.album, ...getTrackArtists(t).map((a) => a.name))) &&
-        (!state.favoritesOfflineOnly || isTrackOffline(t)),
-    );
+    const filtered = getFilteredFavorites();
+    const isFiltered = Boolean(q || state.favoritesOfflineOnly);
 
     const existingSearch = favoritesRoot.querySelector('#favorites-search-input');
     const keepFocus = existingSearch && document.activeElement === existingSearch;
@@ -1322,11 +1430,11 @@ export function createMusicPlatformController({
         renderFavoritesPage();
       });
       favoritesRoot.querySelector('#favorites-play-all').addEventListener('click', () => {
-        const list = getAllFavoriteTracks();
+        const list = getFilteredFavorites();
         if (list[0]) onPlayTrack?.(list[0], list);
       });
       favoritesRoot.querySelector('#favorites-shuffle-all').addEventListener('click', () => {
-        const list = [...getAllFavoriteTracks()];
+        const list = [...getFilteredFavorites()];
         if (!list.length) return;
         for (let i = list.length - 1; i > 0; i--) {
           const j = Math.floor(Math.random() * (i + 1));
@@ -1336,10 +1444,11 @@ export function createMusicPlatformController({
       });
     }
 
-    favoritesRoot.querySelector('#favorites-meta-sub').textContent =
-      pluralTracks(allFavs.length) + collectionDuration(allFavs);
-    favoritesRoot.querySelector('#favorites-play-all').disabled = !allFavs.length;
-    favoritesRoot.querySelector('#favorites-shuffle-all').disabled = allFavs.length < 2;
+    favoritesRoot.querySelector('#favorites-meta-sub').textContent = isFiltered
+      ? `${pluralTracks(filtered.length)} из ${allFavs.length}${collectionDuration(filtered)}`
+      : pluralTracks(allFavs.length) + collectionDuration(allFavs);
+    favoritesRoot.querySelector('#favorites-play-all').disabled = !filtered.length;
+    favoritesRoot.querySelector('#favorites-shuffle-all').disabled = filtered.length < 2;
     const searchEl = favoritesRoot.querySelector('#favorites-search-input');
     if (searchEl && searchEl.value !== state.favoritesQuery) searchEl.value = state.favoritesQuery;
     const offBtn = favoritesRoot.querySelector('#favorites-offline-toggle');
@@ -2325,15 +2434,7 @@ export function createMusicPlatformController({
     const localTracks = (state.mode === 'studio' ? [] : getLocalJobs())
       .filter((j) => j.status === 'done' && !j.deletedAt)
       .map(jobToMusicTrack);
-    const seen = new Set(localTracks.map((t) => t.id));
-    const merged = [...localTracks];
-    for (const t of [...state.library.savedTracks, ...state.library.favorites]) {
-      if (!seen.has(t.id) && !seen.has(t.job_id)) {
-        seen.add(t.id);
-        merged.push(t);
-      }
-    }
-    return merged;
+    return dedupeCanonicalTracks(state.library.savedTracks, localTracks);
   }
 
   function historyPaused() {
