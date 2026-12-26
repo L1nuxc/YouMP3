@@ -172,47 +172,14 @@
           <div id="listener-library-view" class="listener-only">
             <div class="library-page-head">
               <h1>Библиотека</h1>
-            </div>
-            <div class="music-library-toolbar">
-              <div
-                class="music-library-tabs tab-pill-group"
-                role="tablist"
-                aria-label="Разделы библиотеки"
-              >
-                <button
-                  type="button"
-                  class="pill-chip active selected"
-                  data-lib-tab="tracks"
-                  aria-pressed="true"
-                >
-                  Сохранённые
-                </button>
-                <button
-                  type="button"
-                  class="pill-chip"
-                  data-lib-tab="playlists"
-                  aria-pressed="false"
-                >
-                  Плейлисты
-                </button>
-                <button type="button" class="pill-chip" data-lib-tab="albums" aria-pressed="false">
-                  Альбомы
-                </button>
-                <button type="button" class="pill-chip" data-lib-tab="artists" aria-pressed="false">
-                  Артисты
-                </button>
-                <button type="button" class="pill-chip" data-lib-tab="history" aria-pressed="false">
-                  История
-                </button>
-              </div>
-              <div class="music-library-filters">
+              <div class="library-head-actions">
                 <div class="music-inline-search">
                   <span data-icon="search"></span>
                   <input
                     id="listener-library-search"
                     spellcheck="false"
                     type="search"
-                    placeholder="Фильтр…"
+                    placeholder="Найти в библиотеке…"
                     aria-label="Фильтр по библиотеке"
                   />
                 </div>
@@ -225,12 +192,25 @@
                 >
                   <span data-icon="hard-drive"></span>Офлайн
                 </button>
+                <button
+                  type="button"
+                  id="listener-offline-mode-btn"
+                  class="pill-chip"
+                  data-offline-mode-toggle
+                  aria-pressed="false"
+                  title="Воспроизводить только локально доступные треки"
+                >
+                  <span data-icon="circle-alert"></span>Только локально
+                </button>
+                <button type="button" id="lib-header-new-playlist" class="pill-chip">
+                  <span data-icon="plus"></span>Плейлист
+                </button>
                 <label class="pill-chip" for="import" style="cursor: pointer">
                   <span data-icon="plus"></span>Файл
                 </label>
               </div>
             </div>
-            <div id="listener-library-body"></div>
+            <div id="listener-library-body" class="library-dashboard"></div>
           </div>
           <div id="studio-library-view" class="studio-only">
             <div class="page-heading">

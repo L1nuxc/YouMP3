@@ -735,12 +735,27 @@ dialog.full-player-dialog[open] {
 .expanded-cover-art {
   position: absolute;
   inset: -5%;
+  cursor: pointer;
+}
+.cover-ripple-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 1;
+  opacity: 0;
+  transition: opacity 160ms ease;
+}
+.cover-ripple-canvas.is-active {
+  opacity: 1;
 }
 .expanded-cover-art::after {
   content: '';
   position: absolute;
   inset: 0;
   pointer-events: none;
+  z-index: 2;
   background: linear-gradient(180deg, transparent 26%, #000d);
 }
 .expanded-cover-art .art-placeholder > .icon {
@@ -767,6 +782,7 @@ dialog.full-player-dialog[open] {
   position: absolute;
   inset: auto 16px 16px;
   min-width: 0;
+  z-index: 3;
   color: #f4f4f3;
 }
 .expanded-artwork h1 {
@@ -1174,6 +1190,49 @@ dialog.full-player-dialog[open] {
 .floating-panel-header .icon {
   width: 16px;
   height: 16px;
+}
+.expanded-side-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+.expanded-side-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.expanded-side-header .lyrics-tools {
+  margin: 0;
+}
+.lyrics-panel-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.lyrics-panel-body[hidden],
+.expanded-queue-body[hidden] {
+  display: none;
+}
+.expanded-queue-body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding-right: 4px;
+}
+.expanded-queue-items {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.expanded-queue-items .queued-row {
+  background: rgba(255, 255, 255, 0.03);
+  border-radius: 12px;
+}
+.expanded-queue-items .queued-row:hover {
+  background: rgba(255, 255, 255, 0.07);
 }
 .queued-row.is-unavailable .compact-track {
   opacity: 0.56;

@@ -1767,6 +1767,10 @@ export function installWorkspace(ctx) {
       const editing = e.target.matches('input,textarea,select') || e.target.isContentEditable;
       if ((e.ctrlKey || e.metaKey) && e.code === 'KeyK' && !e.altKey) {
         e.preventDefault();
+        if (typeof window.yoump3QuickSearch === 'function') {
+          window.yoump3QuickSearch();
+          return;
+        }
         ctx.openCatalog();
         if ($('#catalog-mode-box').hidden) $('[data-search-source=catalog]').click();
         const input = $('#catalog-search-input');

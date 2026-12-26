@@ -10,6 +10,7 @@ import {
   stopLyricsScroll,
 } from './ym-player-motion.js';
 import { mountCoverParallax } from './ym-cover-parallax.js';
+import { mountCoverRipple } from './ym-cover-ripple.js';
 import {
   formatTime,
   mountPlayerRanges,
@@ -164,6 +165,8 @@ export function createYaMusicPlayerUI({
   let lyricOffsetMs = 0;
   let renderedQueue;
   let queueLimit = 60;
+  let disposeCoverRipple = null;
+  let expandedSideTab = 'lyrics'; // 'lyrics' | 'queue'
   let queueDrag;
   let queueTrigger;
   let playlistMenuTrigger;
@@ -381,6 +384,7 @@ export function createYaMusicPlayerUI({
     }
 
     renderQueue();
+    if (dialogEl.open && expandedSideTab === 'queue') renderExpandedQueue();
     updateLikes();
   }
 
@@ -627,6 +631,7 @@ export function createYaMusicPlayerUI({
     renderedQueue = undefined;
     queueLimit = 60;
     renderQueue();
+    if (dialogEl.open && expandedSideTab === 'queue') renderExpandedQueue();
     updateQueueButtons();
     queuePanel.querySelector('[data-action="close-queue"]')?.focus({ preventScroll: true });
     queuePanel.dataset.side = 'above';
@@ -1012,6 +1017,7 @@ export function createYaMusicPlayerUI({
           'Текст пока не найден',
           'В LRCLIB пока нет текста именно этой версии песни.',
           'mic-2',
+          '<button type="button" class="secondary-button" data-action="expanded-side-tab" data-tab="queue">Открыть очередь</button>',
         );
       }
       updateLyrics();
@@ -1055,6 +1061,42 @@ export function createYaMusicPlayerUI({
         );
       }
     }
+  }
+
+  function renderExpandedQueue() {
+    const listEl = dialogEl.querySelector('[data-expanded-queue-list]');
+    if (!listEl) return;
+    const start = engine.index;
+    const items = engine.queue.slice(start + 1, start + 61);
+    if (!items.length) {
+      listEl.innerHTML = emptyMarkup(
+        'Очередь пуста',
+        'Добавьте треки из поиска, альбома или плейлиста.',
+        'list-music',
+      );
+      return;
+    }
+    listEl.innerHTML = `<div class="expanded-queue-items">${items
+      .map((tr, offset) => queueTrackMarkup(tr, start + offset + 1))
+      .join('')}</div>`;
+  }
+
+  function setExpandedSideTab(tab) {
+    expandedSideTab = tab === 'queue' ? 'queue' : 'lyrics';
+    const lyricsBody = dialogEl.querySelector('.lyrics-panel-body');
+    const queueBody = dialogEl.querySelector('.expanded-queue-body');
+    if (lyricsBody) lyricsBody.hidden = expandedSideTab !== 'lyrics';
+    if (queueBody) queueBody.hidden = expandedSideTab !== 'queue';
+    for (const btn of dialogEl.querySelectorAll('[data-action="expanded-side-tab"]')) {
+      if (!btn.closest('.expanded-side-tabs')) continue;
+      const active = btn.dataset.tab === expandedSideTab;
+      btn.classList.toggle('selected', active);
+      btn.setAttribute('aria-selected', String(active));
+    }
+    const tools = dialogEl.querySelector('.lyrics-tools');
+    if (tools) tools.hidden = expandedSideTab !== 'lyrics';
+    updateOffsetUI(expandedSideTab === 'lyrics' && lyricLines.length > 0);
+    if (expandedSideTab === 'queue') renderExpandedQueue();
   }
 
   function openFullPlayer(lyrics = callbacks?.getMode?.() !== 'compact') {
@@ -1134,20 +1176,29 @@ export function createYaMusicPlayerUI({
             </span>
           </div>
         </div>
-        <section id="player-lyrics" class="lyrics-panel" aria-label="Текст песни" ${lyrics ? '' : 'hidden'}>
-          <div class="lyrics-tools">
-            <span class="follow-lyrics-control" tabindex="0">
-              <button type="button" class="icon-button follow-lyrics" data-action="follow-lyrics" aria-label="Вернуться к текущей строке" aria-pressed="true" disabled>
-                ${iconMarkup('locate-fixed')}
-              </button>
-              <span class="lyrics-tooltip" aria-hidden="true">К текущей строке</span>
-            </span>
+        <section id="player-lyrics" class="lyrics-panel" aria-label="Текст и очередь" ${lyrics ? '' : 'hidden'}>
+          <div class="expanded-side-header">
+            <div class="expanded-side-tabs" role="tablist" aria-label="Панель плеера">
+              <button type="button" role="tab" class="chip${expandedSideTab === 'lyrics' ? ' selected' : ''}" data-action="expanded-side-tab" data-tab="lyrics" aria-selected="${expandedSideTab === 'lyrics'}">Текст</button>
+              <button type="button" role="tab" class="chip${expandedSideTab === 'queue' ? ' selected' : ''}" data-action="expanded-side-tab" data-tab="queue" aria-selected="${expandedSideTab === 'queue'}">Очередь</button>
+            </div>
+            <div class="lyrics-tools"${expandedSideTab !== 'lyrics' ? ' hidden' : ''}>
+              <span class="follow-lyrics-control" tabindex="0">
+                <button type="button" class="icon-button follow-lyrics" data-action="follow-lyrics" aria-label="Вернуться к текущей строке" aria-pressed="true" disabled>
+                  ${iconMarkup('locate-fixed')}
+                </button>
+                <span class="lyrics-tooltip" aria-hidden="true">К текущей строке</span>
+              </span>
+            </div>
           </div>
-          <div class="lyrics-scroll" tabindex="0" aria-label="Строки песни">${loadingMarkup()}</div>
-          <div class="lyrics-footer">
-            <span class="lyrics-credit">Тексты · LRCLIB</span>
-            <span class="lyrics-credit" data-lyrics-sync hidden>Текст без синхронизации</span>
+          <div class="lyrics-panel-body"${expandedSideTab !== 'lyrics' ? ' hidden' : ''}>
+            <div class="lyrics-scroll" tabindex="0" aria-label="Строки песни">${loadingMarkup()}</div>
+            <div class="lyrics-footer">
+              <span class="lyrics-credit">Тексты · LRCLIB</span>
+              <span class="lyrics-credit" data-lyrics-sync hidden>Текст без синхронизации</span>
+            </div>
           </div>
+          <div class="expanded-queue-body" data-expanded-queue-list${expandedSideTab !== 'queue' ? ' hidden' : ''}></div>
         </section>
       </div>
       <div class="expanded-audio-status">
@@ -1158,10 +1209,14 @@ export function createYaMusicPlayerUI({
     mountWindowControls(dialogEl.querySelector('.expanded-header'));
     dialogEl.setAttribute('aria-label', 'Полноэкранный плеер');
     if (!alreadyOpen) dialogEl.showModal();
-    mountCoverParallax(dialogEl.querySelector('.expanded-cover-frame'));
+    disposeCoverRipple?.();
+    const coverStage = dialogEl.querySelector('.expanded-cover-frame');
+    mountCoverParallax(coverStage);
+    disposeCoverRipple = mountCoverRipple(coverStage);
     mountPlayerRanges(dialogEl);
     updatePlayerControls();
     updateProgress();
+    if (expandedSideTab === 'queue') renderExpandedQueue();
     void loadLyrics();
   }
 
@@ -1419,6 +1474,7 @@ export function createYaMusicPlayerUI({
         const firstNew = engine.index + queueLimit + 1;
         queueLimit += 60;
         renderQueue();
+        if (dialogEl.open && expandedSideTab === 'queue') renderExpandedQueue();
         queuePanel.querySelector(`[data-action="play-queued"][data-index="${firstNew}"]`)?.focus();
       } else if (action === 'queue-clear' || action === 'queue-undo') {
         if (action === 'queue-clear') engine.clearUpcoming();
@@ -1451,6 +1507,8 @@ export function createYaMusicPlayerUI({
         collapseFullPlayer();
       } else if (action === 'lyrics-view') {
         toggleLyricsView(target);
+      } else if (action === 'expanded-side-tab') {
+        setExpandedSideTab(target.dataset.tab);
       } else if (action === 'lyrics-offset') {
         const delta = Number(target.dataset.delta) || 0;
         const trackKey = getTrackId(engine.current);
@@ -1657,6 +1715,8 @@ export function createYaMusicPlayerUI({
     () => {
       if (!dialogEl.open) {
         lyricsRequest?.abort();
+        disposeCoverRipple?.();
+        disposeCoverRipple = null;
         hideTooltip();
         if (dialogEl.contains(songActions)) closeSongActions();
         if (dialogEl.contains(queuePanel)) closeQueue();

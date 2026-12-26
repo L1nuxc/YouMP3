@@ -673,6 +673,47 @@ export function createMusicDb(downloadsDir, mode = 'listener') {
     return getPlaylist(playlistId);
   }
 
+  function reorderPlaylistTracks(playlistId, orderedIds) {
+    const pid = String(playlistId);
+    if (!stmtGetPlaylistById.get(pid) || !Array.isArray(orderedIds)) return null;
+    const currentIds = sqlite
+      .prepare('SELECT track_id FROM playlist_tracks WHERE playlist_id=? ORDER BY position')
+      .all(pid)
+      .map((row) => row.track_id);
+    const currentSet = new Set(currentIds);
+    const nextIds = [];
+    const seen = new Set();
+    for (const rawId of orderedIds) {
+      const id = String(rawId || '');
+      if (currentSet.has(id) && !seen.has(id)) {
+        seen.add(id);
+        nextIds.push(id);
+      }
+    }
+    for (const id of currentIds) {
+      if (!seen.has(id)) nextIds.push(id);
+    }
+    const change = sqlite.prepare(
+      'UPDATE playlist_tracks SET position=? WHERE playlist_id=? AND track_id=?',
+    );
+    runTransaction(() => {
+      nextIds.forEach((id, index) => change.run(index, pid, id));
+      stmtTouchPlaylist.run(Date.now(), pid);
+    });
+    return getPlaylist(pid);
+  }
+
+  function duplicatePlaylist(playlistId) {
+    const source = getPlaylist(playlistId);
+    if (!source) return null;
+    return createPlaylist({
+      title: `${source.title} (копия)`,
+      description: source.description || '',
+      cover_url: source.cover_url || '',
+      trackIds: (source.tracks || []).map((t) => t.id),
+    });
+  }
+
   function removeTrackFromPlaylist(playlistId, trackId) {
     const existing = stmtGetPlaylistById.get(String(playlistId));
     if (!existing) return null;
@@ -1101,6 +1142,8 @@ export function createMusicDb(downloadsDir, mode = 'listener') {
     addTrackToPlaylist,
     removeTrackFromPlaylist,
     movePlaylistTrack,
+    reorderPlaylistTracks,
+    duplicatePlaylist,
     getFollowedArtists,
     followArtist,
     unfollowArtist,

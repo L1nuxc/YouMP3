@@ -1,4 +1,6 @@
 import { Readable } from 'node:stream';
+import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
+import path from 'node:path';
 
 const COVER_ALLOWLIST = [
   'https://e-cdns-images.dzcdn.net/',
@@ -500,6 +502,130 @@ export function createMusicRouter({
           return true;
         }
         json(res, 200, { ok: true });
+        return true;
+      }
+      json(res, 405, { error: 'Метод не поддерживается' });
+      return true;
+    }
+
+    const playlistCoverServeMatch = pathname.match(/^\/api\/music\/playlist-cover\/([^/]+)$/);
+    if (playlistCoverServeMatch) {
+      if (!['GET', 'HEAD'].includes(req.method)) {
+        json(res, 405, { error: 'Метод не поддерживается' });
+        return true;
+      }
+      const rawName = decodeSegment(playlistCoverServeMatch[1]);
+      if (!/^[a-zA-Z0-9_-]{1,80}\.(jpg|png|webp)$/.test(rawName) || !downloads) {
+        json(res, 404, { error: 'Обложка не найдена' });
+        return true;
+      }
+      const coverPath = path.join(downloads, 'playlist-covers', rawName);
+      try {
+        const buf = await readFile(coverPath);
+        const mime = rawName.endsWith('.png')
+          ? 'image/png'
+          : rawName.endsWith('.webp')
+            ? 'image/webp'
+            : 'image/jpeg';
+        res.writeHead(200, {
+          'Content-Type': mime,
+          'Content-Length': buf.length,
+          'Cache-Control': 'public, max-age=3600',
+        });
+        res.end(req.method === 'HEAD' ? undefined : buf);
+      } catch {
+        json(res, 404, { error: 'Обложка не найдена' });
+      }
+      return true;
+    }
+
+    const playlistOrderMatch = pathname.match(/^\/api\/music\/playlists\/([^/]+)\/tracks\/order$/);
+    if (playlistOrderMatch) {
+      if (req.method !== 'PUT') {
+        json(res, 405, { error: 'Метод не поддерживается' });
+        return true;
+      }
+      const playlistId = decodeSegment(playlistOrderMatch[1]);
+      const body = await bodyJSON(req);
+      if (!Array.isArray(body.trackIds)) {
+        json(res, 400, { error: 'Ожидается массив trackIds' });
+        return true;
+      }
+      const updated = db.reorderPlaylistTracks(playlistId, body.trackIds);
+      if (!updated) {
+        json(res, 404, { error: 'Плейлист не найден' });
+        return true;
+      }
+      json(res, 200, updated);
+      return true;
+    }
+
+    const playlistDuplicateMatch = pathname.match(/^\/api\/music\/playlists\/([^/]+)\/duplicate$/);
+    if (playlistDuplicateMatch) {
+      if (req.method !== 'POST') {
+        json(res, 405, { error: 'Метод не поддерживается' });
+        return true;
+      }
+      const playlistId = decodeSegment(playlistDuplicateMatch[1]);
+      const duplicated = db.duplicatePlaylist(playlistId);
+      if (!duplicated) {
+        json(res, 404, { error: 'Плейлист не найден' });
+        return true;
+      }
+      json(res, 201, duplicated);
+      return true;
+    }
+
+    const playlistCoverUploadMatch = pathname.match(/^\/api\/music\/playlists\/([^/]+)\/cover$/);
+    if (playlistCoverUploadMatch) {
+      const playlistId = decodeSegment(playlistCoverUploadMatch[1]);
+      if (!/^[a-zA-Z0-9_-]{1,80}$/.test(playlistId)) {
+        json(res, 400, { error: 'Некорректный ID плейлиста' });
+        return true;
+      }
+      if (req.method === 'DELETE') {
+        const coversDir = path.join(downloads, 'playlist-covers');
+        for (const ext of ['jpg', 'png', 'webp']) {
+          await unlink(path.join(coversDir, `${playlistId}.${ext}`)).catch(() => {});
+        }
+        const updated = db.updatePlaylist(playlistId, { cover_url: '' });
+        if (!updated) {
+          json(res, 404, { error: 'Плейлист не найден' });
+          return true;
+        }
+        json(res, 200, updated);
+        return true;
+      }
+      if (req.method === 'POST') {
+        const body = await bodyJSON(req, 3 * 1024 * 1024);
+        const dataUrl = String(body.dataUrl || '');
+        const match = dataUrl.match(/^data:image\/(jpeg|png|webp);base64,([A-Za-z0-9+/=]+)$/);
+        if (!match) {
+          json(res, 400, { error: 'Поддерживаются изображения JPEG, PNG или WebP' });
+          return true;
+        }
+        const ext = match[1] === 'jpeg' ? 'jpg' : match[1];
+        const buf = Buffer.from(match[2], 'base64');
+        if (!buf.length || buf.length > 2 * 1024 * 1024) {
+          json(res, 413, { error: 'Размер обложки не должен превышать 2 МБ' });
+          return true;
+        }
+        const coversDir = path.join(downloads, 'playlist-covers');
+        await mkdir(coversDir, { recursive: true });
+        for (const other of ['jpg', 'png', 'webp']) {
+          if (other !== ext) {
+            await unlink(path.join(coversDir, `${playlistId}.${other}`)).catch(() => {});
+          }
+        }
+        const fileName = `${playlistId}.${ext}`;
+        await writeFile(path.join(coversDir, fileName), buf);
+        const coverUrl = `/api/music/playlist-cover/${fileName}?v=${Date.now()}`;
+        const updated = db.updatePlaylist(playlistId, { cover_url: coverUrl });
+        if (!updated) {
+          json(res, 404, { error: 'Плейлист не найден' });
+          return true;
+        }
+        json(res, 200, updated);
         return true;
       }
       json(res, 405, { error: 'Метод не поддерживается' });
