@@ -1,0 +1,547 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// YouMP3 Local-First Cross-Platform Sync (Windows Desktop + Android)
+// All user data is strictly isolated under /users/{uid}/...
+// Audio files and local caches are never stored in Firestore.
+// Conflict resolution uses client-side Last-Write-Wins (epoch ms)
+// with soft-delete tombstones (`deletedAt: int | null`).
+//
+// Note on timestamps:
+//   Epoch millisecond integers (`int`) are used for cross-platform
+//   offline-first LWW compatibility across SQLite, Electron, and Android.
+//   Bounds check [0, 4102444800000] (1970-01-01 to 2100-01-01 UTC)
+//   prevents negative values and unreasonable overflows while allowing
+//   offline writes synced later.
+//
+// Note on immutability & tombstones:
+//   Primary entity identifiers (`trackId`, `id`, `albumId`, `artistId`,
+//   `itemKey`, `kind`) are immutable on update. Timestamps like `addedAt`,
+//   `createdAt`, `savedAt`, and `followedAt` remain mutable on tombstone
+//   collections so re-adding a previously soft-deleted item via LWW update
+//   succeeds cleanly. On `history/{entryId}`, both `trackId` and `playedAt`
+//   are immutable on update.
+//
+// Document: users/{uid}/profile/meta
+//   PII: contains `email` — strictly owner-only read/write.
+//   Fields:
+//     - schemaVersion: int (required, must equal 1)
+//     - displayName: string (optional, <= 120 chars)
+//     - email: string (optional, <= 254 chars, empty or valid email format)
+//     - photoURL: string (optional, <= 2048 chars, empty or http(s) URL)
+//     - updatedAt: int (required, epoch ms)
+//     - lastDevice: string (optional, <= 80 chars)
+//
+// Collection: users/{uid}/favorites/{docId}
+//   Document ID: 1..180 chars (e.g., encodeSafeId(trackId))
+//   Fields:
+//     - trackId: string (required, immutable, 1..160 chars)
+//     - title: string (optional, <= 300 chars)
+//     - artist: string (optional, <= 300 chars)
+//     - artistId: int (optional, >= 0)
+//     - album: string (optional, <= 300 chars)
+//     - albumId: int (optional, >= 0)
+//     - durationSec: number (optional, >= 0 and <= 864000)
+//     - coverUrl: string (optional, <= 2048 chars, empty or http(s) URL)
+//     - source: string (optional, enum: 'deezer'|'youtube'|'soundcloud'|'local')
+//     - sourceUrl: string (optional, <= 2048 chars, empty or http(s) URL)
+//     - isFavorite: bool (required)
+//     - addedAt: int (optional, epoch ms)
+//     - updatedAt: int (required, epoch ms)
+//     - deletedAt: int | null (optional, epoch ms or null tombstone)
+//
+// Collection: users/{uid}/playlists/{playlistId}
+//   Document ID: 1..180 chars
+//   Fields:
+//     - id: string (required, immutable, 1..160 chars)
+//     - title: string (required, 1..200 chars)
+//     - description: string (optional, <= 1000 chars)
+//     - coverUrl: string (optional, <= 2048 chars, empty or http(s) URL)
+//     - trackIds: list<string> (optional, size <= 5000; first item checked 1..160 chars)
+//     - tracks: list<map> (optional, size <= 5000; first item checked as map)
+//     - createdAt: int (optional, epoch ms)
+//     - updatedAt: int (required, epoch ms)
+//     - deletedAt: int | null (optional, epoch ms or null tombstone)
+//
+// Collection: users/{uid}/savedAlbums/{albumId}
+//   Document ID: 1..180 chars
+//   Fields:
+//     - albumId: int (required, immutable, > 0)
+//     - title: string (required, 1..300 chars)
+//     - artist: string (optional, <= 300 chars)
+//     - artistId: int (optional, >= 0)
+//     - coverUrl: string (optional, <= 2048 chars, empty or http(s) URL)
+//     - releaseDate: string (optional, <= 40 chars)
+//     - tracks: list<map> (optional, size <= 500; first item checked as map)
+//     - savedAt: int (optional, epoch ms)
+//     - updatedAt: int (required, epoch ms)
+//     - deletedAt: int | null (optional, epoch ms or null tombstone)
+//
+// Collection: users/{uid}/followedArtists/{artistId}
+//   Document ID: 1..180 chars
+//   Fields:
+//     - artistId: int (required, immutable, > 0)
+//     - name: string (required, 1..200 chars)
+//     - pictureUrl: string (optional, <= 2048 chars, empty or http(s) URL)
+//     - followedAt: int (optional, epoch ms)
+//     - updatedAt: int (required, epoch ms)
+//     - deletedAt: int | null (optional, epoch ms or null tombstone)
+//
+// Collection: users/{uid}/dislikes/{docId}
+//   Document ID: 1..180 chars
+//   Fields:
+//     - itemKey: string (required, immutable, 1..200 chars)
+//     - kind: string (required, immutable, enum: 'track'|'artist')
+//     - trackId: string (optional, <= 160 chars)
+//     - artistId: int (optional, >= 0)
+//     - title: string (optional, <= 300 chars)
+//     - artist: string (optional, <= 300 chars)
+//     - createdAt: int (optional, epoch ms)
+//     - updatedAt: int (required, epoch ms)
+//     - deletedAt: int | null (optional, epoch ms or null tombstone)
+//
+// Collection: users/{uid}/history/{entryId}
+//   Document ID: 1..180 chars
+//   Fields:
+//     - trackId: string (required, immutable, 1..160 chars)
+//     - title: string (optional, <= 300 chars)
+//     - artist: string (optional, <= 300 chars)
+//     - artistId: int (optional, >= 0)
+//     - album: string (optional, <= 300 chars)
+//     - albumId: int (optional, >= 0)
+//     - coverUrl: string (optional, <= 2048 chars, empty or http(s) URL)
+//     - durationSec: number (optional, >= 0 and <= 864000)
+//     - playedAt: int (required, immutable, epoch ms)
+//     - outcome: string (required, enum: 'started'|'early_skip'|'mid_skip'|'played'|'completed')
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Check if the request is authenticated
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Check if the authenticated user owns the path-scoped user resource
+    function isOwner(uid) {
+      return isAuthenticated() && request.auth.uid == uid;
+    }
+
+    // Verify uid field hasn't been tampered with on create (if present)
+    function uidUnchanged() {
+      return !('uid' in request.resource.data) ||
+             request.resource.data.uid == request.auth.uid;
+    }
+
+    // Ensure uid field is not modified on update (if present)
+    function uidNotModified() {
+      return !('uid' in request.resource.data) ||
+             request.resource.data.uid == resource.data.uid;
+    }
+
+    // Validate document ID bounds (1..180 chars)
+    function isValidDocId(docId) {
+      return docId is string && docId.size() > 0 && docId.size() <= 180;
+    }
+
+    // Validate required fields exist in post-write document
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    // Validate document contains only explicitly allowed fields
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    // Ensure specified immutable fields are unchanged on update
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // Validate required string with length bounds
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    // Validate optional string (if present, must be string within bounds)
+    function isValidOptionalString(data, field, minLen, maxLen) {
+      return !(field in data) || isValidString(data[field], minLen, maxLen);
+    }
+
+    // Validate HTTP/HTTPS URL format
+    function isValidUrl(url) {
+      return url is string &&
+             (url.matches("^https://.*") || url.matches("^http://.*"));
+    }
+
+    // Validate optional URL (absent, empty string, or http(s) URL within maxLen)
+    function isValidOptionalUrl(data, field, maxLen) {
+      return !(field in data) ||
+             (data[field] is string &&
+              data[field].size() <= maxLen &&
+              (data[field] == "" || isValidUrl(data[field])));
+    }
+
+    // Validate email format
+    function isValidEmail(email) {
+      return email is string &&
+             email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    // Validate optional email (absent, empty string, or valid email within maxLen)
+    function isValidOptionalEmail(data, field, maxLen) {
+      return !(field in data) ||
+             (data[field] is string &&
+              data[field].size() <= maxLen &&
+              (data[field] == "" || isValidEmail(data[field])));
+    }
+
+    // Validate epoch millisecond timestamp integer (1970-01-01 to 2100-01-01 UTC)
+    function isValidTimestampMs(val) {
+      return val is int && val >= 0 && val <= 4102444800000;
+    }
+
+    // Validate optional epoch ms timestamp
+    function isValidOptionalTimestampMs(data, field) {
+      return !(field in data) || isValidTimestampMs(data[field]);
+    }
+
+    // Validate optional nullable epoch ms tombstone timestamp
+    function isValidOptionalNullableTimestampMs(data, field) {
+      return !(field in data) ||
+             data[field] == null ||
+             isValidTimestampMs(data[field]);
+    }
+
+    // Validate optional non-negative integer
+    function isValidOptionalNonNegInt(data, field) {
+      return !(field in data) || (data[field] is int && data[field] >= 0);
+    }
+
+    // Validate optional non-negative duration in seconds (max 240 hours)
+    function isValidOptionalDurationSec(data, field) {
+      return !(field in data) ||
+             (data[field] is number && data[field] >= 0 && data[field] <= 864000);
+    }
+
+    // Validate optional list of track IDs (bounded size, sample first element)
+    function isValidOptionalTrackIdList(data, field, maxSize) {
+      return !(field in data) ||
+             (data[field] is list &&
+              data[field].size() <= maxSize &&
+              (data[field].size() == 0 || isValidString(data[field][0], 1, 160)));
+    }
+
+    // Validate optional list of track metadata objects (bounded size, sample first element)
+    function isValidOptionalTrackObjectList(data, field, maxSize) {
+      return !(field in data) ||
+             (data[field] is list &&
+              data[field].size() <= maxSize &&
+              (data[field].size() == 0 || data[field][0] is map));
+    }
+
+    // ===============================================================
+    // Domain Validators (called in BOTH create and update)
+    // ===============================================================
+
+    function isValidProfileMeta(data) {
+      return hasOnlyAllowedFields([
+               'schemaVersion',
+               'displayName',
+               'email',
+               'photoURL',
+               'updatedAt',
+               'lastDevice'
+             ]) &&
+             hasRequiredFields(['schemaVersion', 'updatedAt']) &&
+             data.schemaVersion is int && data.schemaVersion == 1 &&
+             isValidOptionalString(data, 'displayName', 0, 120) &&
+             isValidOptionalEmail(data, 'email', 254) &&
+             isValidOptionalUrl(data, 'photoURL', 2048) &&
+             isValidTimestampMs(data.updatedAt) &&
+             isValidOptionalString(data, 'lastDevice', 0, 80);
+    }
+
+    function isValidFavorite(data) {
+      return hasOnlyAllowedFields([
+               'trackId',
+               'title',
+               'artist',
+               'artistId',
+               'album',
+               'albumId',
+               'durationSec',
+               'coverUrl',
+               'source',
+               'sourceUrl',
+               'isFavorite',
+               'addedAt',
+               'updatedAt',
+               'deletedAt'
+             ]) &&
+             hasRequiredFields(['trackId', 'isFavorite', 'updatedAt']) &&
+             isValidString(data.trackId, 1, 160) &&
+             isValidOptionalString(data, 'title', 0, 300) &&
+             isValidOptionalString(data, 'artist', 0, 300) &&
+             isValidOptionalNonNegInt(data, 'artistId') &&
+             isValidOptionalString(data, 'album', 0, 300) &&
+             isValidOptionalNonNegInt(data, 'albumId') &&
+             isValidOptionalDurationSec(data, 'durationSec') &&
+             isValidOptionalUrl(data, 'coverUrl', 2048) &&
+             (!('source' in data) ||
+              (data.source is string &&
+               data.source in ['deezer', 'youtube', 'soundcloud', 'local'])) &&
+             isValidOptionalUrl(data, 'sourceUrl', 2048) &&
+             data.isFavorite is bool &&
+             isValidOptionalTimestampMs(data, 'addedAt') &&
+             isValidTimestampMs(data.updatedAt) &&
+             isValidOptionalNullableTimestampMs(data, 'deletedAt');
+    }
+
+    function isValidPlaylist(data) {
+      return hasOnlyAllowedFields([
+               'id',
+               'title',
+               'description',
+               'coverUrl',
+               'trackIds',
+               'tracks',
+               'createdAt',
+               'updatedAt',
+               'deletedAt'
+             ]) &&
+             hasRequiredFields(['id', 'title', 'updatedAt']) &&
+             isValidString(data.id, 1, 160) &&
+             isValidString(data.title, 1, 200) &&
+             isValidOptionalString(data, 'description', 0, 1000) &&
+             isValidOptionalUrl(data, 'coverUrl', 2048) &&
+             isValidOptionalTrackIdList(data, 'trackIds', 5000) &&
+             isValidOptionalTrackObjectList(data, 'tracks', 5000) &&
+             isValidOptionalTimestampMs(data, 'createdAt') &&
+             isValidTimestampMs(data.updatedAt) &&
+             isValidOptionalNullableTimestampMs(data, 'deletedAt');
+    }
+
+    function isValidSavedAlbum(data) {
+      return hasOnlyAllowedFields([
+               'albumId',
+               'title',
+               'artist',
+               'artistId',
+               'coverUrl',
+               'releaseDate',
+               'tracks',
+               'savedAt',
+               'updatedAt',
+               'deletedAt'
+             ]) &&
+             hasRequiredFields(['albumId', 'title', 'updatedAt']) &&
+             data.albumId is int && data.albumId > 0 &&
+             isValidString(data.title, 1, 300) &&
+             isValidOptionalString(data, 'artist', 0, 300) &&
+             isValidOptionalNonNegInt(data, 'artistId') &&
+             isValidOptionalUrl(data, 'coverUrl', 2048) &&
+             isValidOptionalString(data, 'releaseDate', 0, 40) &&
+             isValidOptionalTrackObjectList(data, 'tracks', 500) &&
+             isValidOptionalTimestampMs(data, 'savedAt') &&
+             isValidTimestampMs(data.updatedAt) &&
+             isValidOptionalNullableTimestampMs(data, 'deletedAt');
+    }
+
+    function isValidFollowedArtist(data) {
+      return hasOnlyAllowedFields([
+               'artistId',
+               'name',
+               'pictureUrl',
+               'followedAt',
+               'updatedAt',
+               'deletedAt'
+             ]) &&
+             hasRequiredFields(['artistId', 'name', 'updatedAt']) &&
+             data.artistId is int && data.artistId > 0 &&
+             isValidString(data.name, 1, 200) &&
+             isValidOptionalUrl(data, 'pictureUrl', 2048) &&
+             isValidOptionalTimestampMs(data, 'followedAt') &&
+             isValidTimestampMs(data.updatedAt) &&
+             isValidOptionalNullableTimestampMs(data, 'deletedAt');
+    }
+
+    function isValidDislike(data) {
+      return hasOnlyAllowedFields([
+               'itemKey',
+               'kind',
+               'trackId',
+               'artistId',
+               'title',
+               'artist',
+               'createdAt',
+               'updatedAt',
+               'deletedAt'
+             ]) &&
+             hasRequiredFields(['itemKey', 'kind', 'updatedAt']) &&
+             isValidString(data.itemKey, 1, 200) &&
+             data.kind is string && data.kind in ['track', 'artist'] &&
+             isValidOptionalString(data, 'trackId', 0, 160) &&
+             isValidOptionalNonNegInt(data, 'artistId') &&
+             isValidOptionalString(data, 'title', 0, 300) &&
+             isValidOptionalString(data, 'artist', 0, 300) &&
+             isValidOptionalTimestampMs(data, 'createdAt') &&
+             isValidTimestampMs(data.updatedAt) &&
+             isValidOptionalNullableTimestampMs(data, 'deletedAt');
+    }
+
+    function isValidHistoryEntry(data) {
+      return hasOnlyAllowedFields([
+               'trackId',
+               'title',
+               'artist',
+               'artistId',
+               'album',
+               'albumId',
+               'coverUrl',
+               'durationSec',
+               'playedAt',
+               'outcome'
+             ]) &&
+             hasRequiredFields(['trackId', 'playedAt', 'outcome']) &&
+             isValidString(data.trackId, 1, 160) &&
+             isValidOptionalString(data, 'title', 0, 300) &&
+             isValidOptionalString(data, 'artist', 0, 300) &&
+             isValidOptionalNonNegInt(data, 'artistId') &&
+             isValidOptionalString(data, 'album', 0, 300) &&
+             isValidOptionalNonNegInt(data, 'albumId') &&
+             isValidOptionalUrl(data, 'coverUrl', 2048) &&
+             isValidOptionalDurationSec(data, 'durationSec') &&
+             isValidTimestampMs(data.playedAt) &&
+             data.outcome is string &&
+             data.outcome in ['started', 'early_skip', 'mid_skip', 'played', 'completed'];
+    }
+
+    // ===============================================================
+    // User-Scoped Sync Collections
+    // ===============================================================
+
+    match /users/{uid} {
+
+      // Profile metadata (contains PII: email) — strictly owner-only
+      match /profile/meta {
+        allow read: if isOwner(uid);
+        allow create: if isOwner(uid) &&
+                         uidUnchanged() &&
+                         isValidProfileMeta(request.resource.data);
+        allow update: if isOwner(uid) &&
+                         uidNotModified() &&
+                         isValidProfileMeta(request.resource.data);
+        allow delete: if isOwner(uid);
+      }
+
+      // Favorites (supports LWW soft deletes via deletedAt)
+      match /favorites/{docId} {
+        allow read: if isOwner(uid);
+        allow create: if isOwner(uid) &&
+                         isValidDocId(docId) &&
+                         uidUnchanged() &&
+                         isValidFavorite(request.resource.data);
+        allow update: if isOwner(uid) &&
+                         isValidDocId(docId) &&
+                         uidNotModified() &&
+                         areImmutableFieldsUnchanged(['trackId']) &&
+                         isValidFavorite(request.resource.data);
+        allow delete: if isOwner(uid);
+      }
+
+      // Playlists (supports LWW soft deletes via deletedAt)
+      match /playlists/{playlistId} {
+        allow read: if isOwner(uid);
+        allow create: if isOwner(uid) &&
+                         isValidDocId(playlistId) &&
+                         uidUnchanged() &&
+                         isValidPlaylist(request.resource.data);
+        allow update: if isOwner(uid) &&
+                         isValidDocId(playlistId) &&
+                         uidNotModified() &&
+                         areImmutableFieldsUnchanged(['id']) &&
+                         isValidPlaylist(request.resource.data);
+        allow delete: if isOwner(uid);
+      }
+
+      // Saved albums (supports LWW soft deletes via deletedAt)
+      match /savedAlbums/{albumId} {
+        allow read: if isOwner(uid);
+        allow create: if isOwner(uid) &&
+                         isValidDocId(albumId) &&
+                         uidUnchanged() &&
+                         isValidSavedAlbum(request.resource.data);
+        allow update: if isOwner(uid) &&
+                         isValidDocId(albumId) &&
+                         uidNotModified() &&
+                         areImmutableFieldsUnchanged(['albumId']) &&
+                         isValidSavedAlbum(request.resource.data);
+        allow delete: if isOwner(uid);
+      }
+
+      // Followed artists (supports LWW soft deletes via deletedAt)
+      match /followedArtists/{artistId} {
+        allow read: if isOwner(uid);
+        allow create: if isOwner(uid) &&
+                         isValidDocId(artistId) &&
+                         uidUnchanged() &&
+                         isValidFollowedArtist(request.resource.data);
+        allow update: if isOwner(uid) &&
+                         isValidDocId(artistId) &&
+                         uidNotModified() &&
+                         areImmutableFieldsUnchanged(['artistId']) &&
+                         isValidFollowedArtist(request.resource.data);
+        allow delete: if isOwner(uid);
+      }
+
+      // Dislikes (supports LWW soft deletes via deletedAt)
+      match /dislikes/{docId} {
+        allow read: if isOwner(uid);
+        allow create: if isOwner(uid) &&
+                         isValidDocId(docId) &&
+                         uidUnchanged() &&
+                         isValidDislike(request.resource.data);
+        allow update: if isOwner(uid) &&
+                         isValidDocId(docId) &&
+                         uidNotModified() &&
+                         areImmutableFieldsUnchanged(['itemKey', 'kind']) &&
+                         isValidDislike(request.resource.data);
+        allow delete: if isOwner(uid);
+      }
+
+      // Playback history (rolling window; immutable entry identity)
+      match /history/{entryId} {
+        allow read: if isOwner(uid);
+        allow create: if isOwner(uid) &&
+                         isValidDocId(entryId) &&
+                         uidUnchanged() &&
+                         isValidHistoryEntry(request.resource.data);
+        allow update: if isOwner(uid) &&
+                         isValidDocId(entryId) &&
+                         uidNotModified() &&
+                         areImmutableFieldsUnchanged(['trackId', 'playedAt']) &&
+                         isValidHistoryEntry(request.resource.data);
+        allow delete: if isOwner(uid);
+      }
+    }
+
+    // ===============================================================
+    // Default Deny — Block all other paths and operations
+    // ===============================================================
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

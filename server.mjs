@@ -40,6 +40,7 @@ import * as catalog from './src/catalog.mjs';
 import { createAudioResolver } from './src/fast-resolver.mjs';
 import * as lyrics from './src/lyrics.mjs';
 import { createMusicRouter } from './src/music-routes.mjs';
+import { createFirebaseSync } from './src/firebase-sync.mjs';
 const root = path.dirname(fileURLToPath(import.meta.url)),
   downloads = process.env.YOUMP3_DOWNLOADS || path.join(root, 'downloads');
 await mkdir(downloads, { recursive: true });
@@ -83,6 +84,7 @@ function stopWorker(worker) {
   worker.terminate().catch(() => {});
 }
 export function stopWorkers() {
+  firebaseSync?.stopTimers?.();
   for (const profile of Object.values(profiles)) profile.resolver.close();
   for (const child of children) terminateProcess(child);
   for (const worker of workers) stopWorker(worker);
@@ -173,6 +175,7 @@ function createProfile(mode, dir) {
     downloads,
     settings,
     enqueueDownload: (options) => enqueueCatalogDownload({ ...options, mode }),
+    onLibraryMutate: mode === 'listener' ? () => firebaseSync?.schedulePush?.() : undefined,
   });
   return { db, resolver, handle };
 }
@@ -180,6 +183,10 @@ const profiles = {
   listener: createProfile('listener', downloads),
   studio: createProfile('studio', downloads),
 };
+const firebaseSync = createFirebaseSync({
+  downloadsDir: downloads,
+  db: profiles.listener.db,
+});
 if (process.env.YOUMP3_SEARCH_PLUGINS)
   profiles[preferences['app-mode'] === 'studio' ? 'studio' : 'listener'].resolver.warmup();
 
@@ -718,6 +725,41 @@ export const server = http.createServer(async (req, res) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     const u = new URL(req.url, 'http://localhost');
+    if (u.pathname.startsWith('/api/auth/')) {
+      if (u.pathname === '/api/auth/state' && req.method === 'GET') {
+        return json(res, 200, firebaseSync.getState());
+      }
+      if (u.pathname === '/api/auth/web-config' && req.method === 'GET') {
+        const cfg = firebaseSync.getWebConfig();
+        if (!cfg) return json(res, 404, { error: 'Firebase ещё не настроен' });
+        return json(res, 200, cfg);
+      }
+      if (u.pathname === '/api/auth/config' && req.method === 'POST') {
+        const body = await bodyJSON(req);
+        return json(res, 200, firebaseSync.saveConfig(body.config ?? body));
+      }
+      if (u.pathname === '/api/auth/google/start' && req.method === 'POST') {
+        if (!firebaseSync.getState().configured) {
+          return json(res, 400, { error: 'Сначала подключите firebaseConfig' });
+        }
+        const nonce = firebaseSync.createAuthState();
+        const port = server.address()?.port || Number(process.env.PORT || 3210);
+        return json(res, 200, {
+          authUrl: `http://localhost:${port}/auth-google.html?state=${encodeURIComponent(nonce)}`,
+        });
+      }
+      if (u.pathname === '/api/auth/google/callback' && req.method === 'POST') {
+        const body = await bodyJSON(req);
+        return json(res, 200, await firebaseSync.completeGoogleLogin(body));
+      }
+      if (u.pathname === '/api/auth/sync' && req.method === 'POST') {
+        return json(res, 200, await firebaseSync.syncNow());
+      }
+      if (u.pathname === '/api/auth/logout' && req.method === 'POST') {
+        return json(res, 200, firebaseSync.logout());
+      }
+      return json(res, 404, { error: 'Не найдено' });
+    }
     const requestedMode = req.headers['x-yoump3-mode'] || u.searchParams.get('mode');
     const mode = requestedMode === 'studio' ? 'studio' : 'listener';
     const jobScope = requestedMode === 'listener' || requestedMode === 'studio' ? mode : null;
@@ -1420,6 +1462,10 @@ export const server = http.createServer(async (req, res) => {
       '/ym-lyrics.js': 'ym-lyrics.js',
       '/ym-player-motion.js': 'ym-player-motion.js',
       '/ym-cover-parallax.js': 'ym-cover-parallax.js',
+      '/ym-cover-ripple.js': 'ym-cover-ripple.js',
+      '/quick-search.js': 'quick-search.js',
+      '/account-widget.js': 'account-widget.js',
+      '/auth-google.html': 'auth-google.html',
       '/ym-player-range.js': 'ym-player-range.js',
       '/ym-player-engine.js': 'ym-player-engine.js',
       '/ym-player-ui.js': 'ym-player-ui.js',

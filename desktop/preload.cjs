@@ -12,6 +12,7 @@ contextBridge.exposeInMainWorld('desktop', {
   readClipboard: () => ipcRenderer.invoke('clipboard-read'),
   writeClipboard: (text) => ipcRenderer.invoke('clipboard-write', text),
   openSource: (url) => ipcRenderer.invoke('open-source', url),
+  openAuthUrl: (url) => ipcRenderer.invoke('open-auth-url', url),
   exportTracks: (ids) => ipcRenderer.invoke('export-tracks', ids),
   showFile: (id) => ipcRenderer.invoke('show-file', id),
   createBackup: () => ipcRenderer.invoke('backup-create'),

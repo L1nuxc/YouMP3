@@ -221,6 +221,20 @@ else {
         if (r.canceled) return null;
         return backend.restoreFrom(r.filePaths[0]);
       });
+      ipcMain.handle('open-auth-url', async (event, value) => {
+        trusted(event);
+        const u = new URL(String(value));
+        if (
+          u.protocol !== 'http:' ||
+          u.hostname !== 'localhost' ||
+          u.port !== String(port) ||
+          u.pathname !== '/auth-google.html' ||
+          u.username ||
+          u.password
+        )
+          throw new Error('Недопустимая ссылка авторизации');
+        await shell.openExternal(u.href);
+      });
       ipcMain.handle('open-source', async (event, value) => {
         trusted(event);
         const u = new URL(String(value));

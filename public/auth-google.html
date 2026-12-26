@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>YouMP3 — Вход через Google</title>
+    <style>
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: grid;
+        place-items: center;
+        background: #101113;
+        color: #f4f4f3;
+        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
+      }
+      .card {
+        width: min(380px, calc(100vw - 32px));
+        padding: 32px 28px;
+        border-radius: 20px;
+        background: #181a1d;
+        border: 1px solid rgba(255, 255, 255, 0.1);
+        text-align: center;
+        box-shadow: 0 24px 60px rgba(0, 0, 0, 0.5);
+      }
+      h1 {
+        margin: 0 0 8px;
+        font-size: 20px;
+      }
+      p {
+        margin: 0 0 22px;
+        font-size: 13px;
+        color: rgba(255, 255, 255, 0.65);
+        line-height: 1.5;
+      }
+      button {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 10px;
+        width: 100%;
+        padding: 12px 18px;
+        border-radius: 999px;
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        background: #fff;
+        color: #111;
+        font-size: 14px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      button:disabled {
+        opacity: 0.6;
+        cursor: wait;
+      }
+      .status {
+        margin-top: 16px;
+        font-size: 13px;
+        color: rgba(255, 255, 255, 0.72);
+      }
+      .ok {
+        color: #4ade80;
+      }
+      .err {
+        color: #f87171;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="card">
+      <h1>YouMP3</h1>
+      <p>Войдите через аккаунт Google, чтобы синхронизировать лайки, плейлисты и библиотеку.</p>
+      <button type="button" id="google-btn">
+        <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
+          <path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/>
+          <path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"/>
+          <path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l3.66-2.84z"/>
+          <path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"/>
+        </svg>
+        Продолжить с Google
+      </button>
+      <div class="status" id="status"></div>
+    </main>
+    <script type="module">
+      const stateNonce = new URLSearchParams(location.search).get('state') || '';
+      const btn = document.getElementById('google-btn');
+      const statusEl = document.getElementById('status');
+
+      function setStatus(text, cls = '') {
+        statusEl.textContent = text;
+        statusEl.className = 'status ' + cls;
+      }
+
+      async function run() {
+        btn.disabled = true;
+        setStatus('Открываем окно входа Google…');
+        try {
+          if (!stateNonce) throw new Error('Отсутствует параметр state.');
+          const cfgRes = await fetch('/api/auth/web-config');
+          if (!cfgRes.ok) throw new Error('Firebase ещё не настроен в YouMP3.');
+          const firebaseConfig = await cfgRes.json();
+
+          const { initializeApp } = await import(
+            'https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js'
+          );
+          const { getAuth, GoogleAuthProvider, signInWithPopup } = await import(
+            'https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js'
+          );
+
+          const app = initializeApp(firebaseConfig);
+          const auth = getAuth(app);
+          const provider = new GoogleAuthProvider();
+          const result = await signInWithPopup(auth, provider);
+          const user = result.user;
+          const idToken = await user.getIdToken();
+          const tokenData = user.stsTokenManager || {};
+
+          const cbRes = await fetch('/api/auth/google/callback', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              state: stateNonce,
+              uid: user.uid,
+              email: user.email || '',
+              displayName: user.displayName || '',
+              photoURL: user.photoURL || '',
+              idToken,
+              refreshToken: tokenData.refreshToken || user.refreshToken || '',
+              expiresIn: 3600,
+            }),
+          });
+          if (!cbRes.ok) {
+            const err = await cbRes.json().catch(() => ({}));
+            throw new Error(err.error || 'Не удалось завершить вход.');
+          }
+          btn.hidden = true;
+          setStatus('Вход выполнен! Можно закрыть эту вкладку и вернуться в YouMP3.', 'ok');
+        } catch (err) {
+          btn.disabled = false;
+          setStatus(err?.message || 'Ошибка входа через Google.', 'err');
+        }
+      }
+
+      btn.addEventListener('click', run);
+    </script>
+  </body>
+</html>

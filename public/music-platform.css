@@ -3707,3 +3707,186 @@ body.music-platform #toast:popover-open {
     align-items: flex-start;
   }
 }
+
+/* --- Phase 4: Minimal Google-Only Account Widget --- */
+.account-widget-slot {
+  display: inline-flex;
+  align-items: center;
+  -webkit-app-region: no-drag;
+}
+.account-widget-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 30px;
+  padding: 0 11px 0 7px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.06);
+  color: #f4f4f3;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition:
+    background 140ms ease,
+    border-color 140ms ease;
+}
+.account-widget-pill:hover {
+  background: rgba(255, 255, 255, 0.12);
+  border-color: rgba(255, 255, 255, 0.22);
+}
+.aw-avatar {
+  position: relative;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.14);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+.aw-avatar.is-lg {
+  width: 40px;
+  height: 40px;
+  font-size: 16px;
+}
+.aw-avatar img {
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  object-fit: cover;
+  display: block;
+}
+.aw-dot {
+  position: absolute;
+  right: -1px;
+  bottom: -1px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  border: 1.5px solid #121314;
+  background: #4ade80;
+}
+.aw-dot.is-syncing {
+  background: #60a5fa;
+}
+.aw-dot.is-error {
+  background: #f87171;
+}
+.aw-pill-name {
+  max-width: 110px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.account-widget-popover {
+  width: min(320px, calc(100vw - 24px));
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.account-widget-popover:not(:popover-open) {
+  display: none;
+}
+.aw-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.aw-hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: rgba(255, 255, 255, 0.62);
+}
+.aw-hint code {
+  font-size: 11px;
+  background: rgba(255, 255, 255, 0.08);
+  padding: 1px 4px;
+  border-radius: 4px;
+}
+.account-widget-popover textarea {
+  width: 100%;
+  box-sizing: border-box;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.05);
+  color: #f4f4f3;
+  padding: 8px 10px;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 11px;
+  resize: vertical;
+}
+.aw-google-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  width: 100%;
+  padding: 10px 14px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: #fff;
+  color: #111;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.aw-google-btn:hover {
+  background: #f1f5f9;
+}
+.aw-user-card {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.aw-user-meta {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.aw-user-meta strong,
+.aw-user-meta small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.aw-user-meta small {
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.56);
+}
+.aw-sync-line {
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.65);
+}
+.aw-sync-line.is-error {
+  color: #f87171;
+}
+.aw-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.aw-foot {
+  display: flex;
+  justify-content: center;
+}
+.aw-link {
+  border: 0;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.6);
+  font-size: 12px;
+  cursor: pointer;
+  padding: 2px 4px;
+}
+.aw-link:hover {
+  color: #fff;
+  text-decoration: underline;
+}

@@ -11,6 +11,7 @@ import { mountFloatingSidebar } from './ym-sidebar.js';
 import { mountJellySlider } from './ym-jelly-slider.js';
 import { mountPillGroups, selectPillButton, syncTabPill } from './ym-tab-pill.js';
 import { createMusicPlatformController, jobToMusicTrack } from './music-views.js';
+import { mountAccountWidget } from './account-widget.js';
 const $ = (s) => document.querySelector(s);
 mountWindowControls($('.titlebar'));
 document.body.dataset.mode = localStorage.getItem('app-mode') === 'studio' ? 'studio' : 'listener';
@@ -3098,6 +3099,12 @@ scheduleRefresh();
   });
   musicPlatform.mountDetailRoot($('#detail-page'));
   musicPlatform.mountListenerLibrary($('#listener-library-view'));
+  mountAccountWidget({
+    slot: $('#account-widget-slot'),
+    api,
+    onToast: toast,
+    onSynced: () => void musicPlatform.refreshMusicLibrary(),
+  });
 
   // Titlebar Mode Pill & Context Panel Toggle
   $('#mode-toggle-pill')?.addEventListener('click', () => void musicPlatform.openModePicker());

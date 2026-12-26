@@ -584,8 +584,11 @@ export function createMusicDb(downloadsDir, mode = 'listener') {
     if (trackId && typeof trackId === 'object') {
       id = runUpsertTrack(trackId);
     }
-    stmtSetFavorite.run(fav ? 1 : 0, String(id));
-    return getTrack(id);
+    const sid = String(id);
+    stmtSetFavorite.run(fav ? 1 : 0, sid);
+    if (fav) stmtClearTombstone.run(`favorites:${sid}`);
+    else stmtRecordTombstone.run(`favorites:${sid}`, 'favorites', sid, Date.now());
+    return getTrack(sid);
   }
 
   function getFavorites() {
@@ -625,6 +628,7 @@ export function createMusicDb(downloadsDir, mode = 'listener') {
   }
 
   function createPlaylist({
+    id: requestedId = '',
     title,
     description = '',
     cover_url = '',
@@ -633,7 +637,10 @@ export function createMusicDb(downloadsDir, mode = 'listener') {
   } = {}) {
     const cleanTitle = String(title || '').trim();
     if (!cleanTitle) throw new Error('Playlist title is required');
-    const id = randomUUID();
+    const id =
+      requestedId && /^[a-zA-Z0-9_-]{1,120}$/.test(String(requestedId))
+        ? String(requestedId)
+        : randomUUID();
     const now = Date.now();
     runTransaction(() => {
       stmtInsertPlaylist.run(
@@ -644,6 +651,7 @@ export function createMusicDb(downloadsDir, mode = 'listener') {
         now,
         now,
       );
+      stmtClearTombstone.run(`playlists:${id}`);
       const orderedIds = [];
       const seen = new Set();
       if (Array.isArray(tracks)) {
@@ -693,7 +701,9 @@ export function createMusicDb(downloadsDir, mode = 'listener') {
   }
 
   function deletePlaylist(id) {
-    const info = stmtDeletePlaylist.run(String(id));
+    const pid = String(id);
+    const info = stmtDeletePlaylist.run(pid);
+    if (info.changes > 0) stmtRecordTombstone.run(`playlists:${pid}`, 'playlists', pid, Date.now());
     return info.changes > 0;
   }
 
@@ -800,11 +810,16 @@ export function createMusicDb(downloadsDir, mode = 'listener') {
     );
     const now = Number(artist?.followed_at || Date.now());
     stmtUpsertFollowedArtist.run(artistId, name, pictureUrl, now);
+    stmtClearTombstone.run(`followedArtists:${artistId}`);
     return { artist_id: artistId, name, picture_url: pictureUrl, followed_at: now };
   }
 
   function unfollowArtist(artistId) {
-    const info = stmtDeleteFollowedArtist.run(Number(artistId));
+    const aid = Number(artistId);
+    const info = stmtDeleteFollowedArtist.run(aid);
+    if (info.changes > 0) {
+      stmtRecordTombstone.run(`followedArtists:${aid}`, 'followedArtists', String(aid), Date.now());
+    }
     return info.changes > 0;
   }
 
@@ -832,6 +847,7 @@ export function createMusicDb(downloadsDir, mode = 'listener') {
     const releaseDate = String(album?.release_date || '');
     const now = Number(album?.saved_at || Date.now());
     stmtUpsertSavedAlbum.run(albumId, title, artist, artistId, coverUrl, releaseDate, now);
+    stmtClearTombstone.run(`savedAlbums:${albumId}`);
     return {
       album_id: albumId,
       title,
@@ -889,7 +905,11 @@ export function createMusicDb(downloadsDir, mode = 'listener') {
   }
 
   function unsaveAlbum(albumId) {
-    const info = stmtDeleteSavedAlbum.run(Number(albumId));
+    const aid = Number(albumId);
+    const info = stmtDeleteSavedAlbum.run(aid);
+    if (info.changes > 0) {
+      stmtRecordTombstone.run(`savedAlbums:${aid}`, 'savedAlbums', String(aid), Date.now());
+    }
     return info.changes > 0;
   }
 

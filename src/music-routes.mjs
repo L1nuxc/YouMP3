@@ -67,6 +67,7 @@ export function createMusicRouter({
   downloads,
   enqueueDownload,
   settings,
+  onLibraryMutate,
 }) {
   async function resolveTrackRecord(id, bodyTrack = null, searchParams = null) {
     if (bodyTrack && typeof bodyTrack === 'object') {
@@ -201,6 +202,15 @@ export function createMusicRouter({
     const pathname = u.pathname;
     if (!pathname.startsWith('/api/catalog/') && !pathname.startsWith('/api/music/')) {
       return false;
+    }
+    if (
+      onLibraryMutate &&
+      ['POST', 'PATCH', 'PUT', 'DELETE'].includes(req.method) &&
+      /^\/api\/music\/(favorites|playlists|albums|artists|dislikes)(\/|$)/.test(pathname)
+    ) {
+      res.once?.('finish', () => {
+        if (res.statusCode >= 200 && res.statusCode < 300) onLibraryMutate();
+      });
     }
 
     if (pathname === '/api/catalog/search') {
