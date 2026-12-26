@@ -5,6 +5,15 @@ import path from 'node:path';
 const REQUIRED_CONFIG_KEYS = ['apiKey', 'authDomain', 'projectId'];
 const STATE_TTL_MS = 5 * 60 * 1000;
 
+export const DEFAULT_FIREBASE_CONFIG = {
+  apiKey: 'AIzaSyBU7VUpsaSvjcpfEq1aPrnc9Og7G31EJAs',
+  authDomain: 'yoump3-sync-eec2c.firebaseapp.com',
+  projectId: 'yoump3-sync-eec2c',
+  storageBucket: 'yoump3-sync-eec2c.firebasestorage.app',
+  messagingSenderId: '997800534925',
+  appId: '1:997800534925:web:7a6096ff434241f90153c4',
+};
+
 export function safeDocId(raw) {
   return String(raw || '')
     .replace(/[^a-zA-Z0-9_-]/g, '_')
@@ -180,10 +189,10 @@ export function createFirebaseSync({
         try {
           return parseFirebaseConfig(process.env.YOUMP3_FIREBASE_CONFIG);
         } catch {
-          return null;
+          return { ...DEFAULT_FIREBASE_CONFIG };
         }
       })()
-    : readJsonSafe(configPath);
+    : readJsonSafe(configPath) || { ...DEFAULT_FIREBASE_CONFIG };
 
   let session = readJsonSafe(sessionPath);
   const pendingStates = new Map();

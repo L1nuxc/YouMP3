@@ -767,7 +767,9 @@ export const server = http.createServer(async (req, res) => {
       return json(res, 409, { error: 'Дождитесь завершения резервного копирования.' });
     res.setHeader(
       'Content-Security-Policy',
-      "default-src 'self'; script-src 'self' https://w.soundcloud.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://*.ytimg.com https://*.sndcdn.com https://*.dzcdn.net https://*.googleusercontent.com https://api.deezer.com; media-src 'self' blob:; frame-src https://www.youtube-nocookie.com https://w.soundcloud.com; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+      u.pathname === '/auth-google.html'
+        ? "default-src 'self'; script-src 'self' 'unsafe-inline' https://www.gstatic.com https://apis.google.com https://*.firebaseapp.com https://accounts.google.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://*.googleusercontent.com; frame-src 'self' https://*.firebaseapp.com https://accounts.google.com; connect-src 'self' https://*.googleapis.com https://*.firebaseapp.com https://www.gstatic.com; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+        : "default-src 'self'; script-src 'self' https://w.soundcloud.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://*.ytimg.com https://*.sndcdn.com https://*.dzcdn.net https://*.googleusercontent.com https://api.deezer.com; media-src 'self' blob:; frame-src https://www.youtube-nocookie.com https://w.soundcloud.com; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
     );
     if (
       (u.pathname.startsWith('/api/catalog/') || u.pathname.startsWith('/api/music/')) &&
