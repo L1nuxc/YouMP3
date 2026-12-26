@@ -794,8 +794,10 @@ app.whenReady().then(async () => {
       get('.player-art').click();
       await wait(550);
       assert(
-        get('#ym-full-player').open && get('.expanded-cover-frame').offsetWidth > 100,
-        'expanded desktop player',
+        get('#ym-full-player').open &&
+          get('.expanded-cover-frame').offsetWidth > 100 &&
+          get('.cover-ripple-canvas'),
+        'expanded desktop player with water ripple canvas',
       );
       get('[data-action=collapse-player]').click();
       for (let i = 0; i < 60 && get('#ym-full-player').open; i++) await wait(50);
@@ -849,9 +851,11 @@ app.whenReady().then(async () => {
         await wait(40);
       assert(
         !get('#home-page').hidden &&
+          get('.home-wave-hero') &&
+          get('.account-widget-pill') &&
           get('#home-page [data-open-catalog-playlist="500"]') &&
           get('#home-page [data-home-genre="132"]'),
-        'home page renders curated playlists and genres',
+        'home page renders My Wave, account widget, curated playlists and genres',
       );
       // Return to Artist -> Album for existing album download assertions
       get('[data-page=discover]').click();
@@ -897,31 +901,31 @@ app.whenReady().then(async () => {
       get('[data-page=library]').click();
       await wait(150);
       assert(
-        get('#listener-library-view').offsetWidth > 0 && !get('#studio-library-view').offsetWidth,
-        'listener library',
+        get('#listener-library-view').offsetWidth > 0 &&
+          !get('#studio-library-view').offsetWidth &&
+          !get('.music-library-tabs'),
+        'single-page listener library without legacy tab bar',
       );
-      get('[data-lib-tab=history]').click();
       for (let i = 0; i < 60 && !get('#listener-library-body time'); i++) await wait(50);
       assert(get('#listener-library-body time'), 'listening date');
-      get('[data-history-pause]').click();
+      get('#lib-history-pause').click();
       assert(
         localStorage.getItem('history-paused-listener') === 'true' &&
           localStorage.getItem('history-paused-studio') !== 'true',
         'independent history pause',
       );
-      get('[data-history-clear]').click();
+      get('#lib-history-clear').click();
       get('.history-confirm [data-dismiss]').click();
       await wait(50);
       assert(get('#listener-library-body time'), 'cancel clearing history');
-      get('[data-history-clear]').click();
+      get('#lib-history-clear').click();
       get('.history-confirm [data-confirm]').click();
       for (let i = 0; i < 60 && get('#listener-library-body time'); i++) await wait(50);
       assert(
-        !get('#listener-library-body time') && get('[data-history-clear]').disabled,
+        !get('#listener-library-body time') && get('#lib-history-clear').disabled,
         'clear history',
       );
-      get('[data-history-pause]').click();
-      get('[data-lib-tab=playlists]').click();
+      get('#lib-history-pause').click();
       get('#lib-new-playlist-card').click();
       const panel = get('.playlist-name-panel');
       assert(panel?.matches(':popover-open') && !get('dialog[open]'), 'non-modal playlist editor');
@@ -1042,9 +1046,15 @@ app.whenReady().then(async () => {
       hotkey('KeyM');
       assert(volume.valueAsNumber === initialVolume, 'catalogue unmute');
       hotkey('KeyK', document.body, true);
-      assert(document.activeElement === get('#catalog-search-input'), 'global search shortcut');
+      assert(
+        get('.quick-search-modal')?.open && document.activeElement === get('#quick-search-input'),
+        'global Ctrl+K opens floating quick search palette',
+      );
       hotkey('KeyM', document.activeElement);
       assert(volume.valueAsNumber === initialVolume, 'typing in search leaves audio alone');
+      get('.quick-search-modal').close();
+      get('[data-page=discover]').click();
+      await wait(80);
       const field = get('#catalog-search-input');
       field.value = 'Тест каталога';
       field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
@@ -1172,19 +1182,15 @@ app.whenReady().then(async () => {
       controller.mountListenerLibrary(root);
       const renderMs = Math.round(performance.now() - start);
       if (
-        root.querySelectorAll('.music-track-row').length !== 60 ||
-        root.querySelectorAll('.music-row-btn.liked').length !== 30
+        root.querySelectorAll('.lib-fav-list .music-track-row').length !== 6 ||
+        root.querySelectorAll('.lib-saved-list .music-track-row').length !== 12
       )
-        throw Error('large library missing data');
-      root.querySelector('[data-play-track]').click();
-      if (queueSize !== 2500) throw Error('pagination truncated the playback queue');
-      root.querySelector('[data-library-more]').click();
-      if (
-        root.querySelectorAll('.music-track-row').length !== 120 ||
-        !root.querySelector('[data-track-id="perf-119"]')
-      )
-        throw Error('next page missing');
-      engine.current = { id: 'perf-110' };
+        throw Error('large library dashboard preview counts mismatch');
+      root.querySelector('.lib-fav-list [data-play-track]').click();
+      if (queueSize !== 1250) throw Error('favorites preview truncated the playback queue');
+      root.querySelector('.lib-saved-list [data-play-track]').click();
+      if (queueSize !== 2500) throw Error('saved preview truncated the playback queue');
+      engine.current = { id: 'perf-1' };
       engine.playing = true;
       engine.dispatchEvent(new Event('change'));
       const original = document.querySelectorAll;

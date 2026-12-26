@@ -1086,7 +1086,7 @@ export function createMusicPlatformController({
 
     const hasCached = state.homeFeeds.has(state.homeGenre);
     if (!hasCached && !homeRoot.querySelector('.home-shell')) {
-      homeRoot.innerHTML = `<div class="home-shell"><div class="home-header"><div><h1>${timeGreeting()}</h1><p class="home-subtitle">Загружаем подборки и чарты…</p></div></div><div class="music-empty-box"><p>Загружаем главную…</p></div></div>`;
+      homeRoot.innerHTML = `<div class="home-shell"><div class="home-header"><div><h1>${timeGreeting()}</h1></div></div><div class="music-empty-box"><p>Загружаем главную…</p></div></div>`;
     }
 
     const requestedGenre = state.homeGenre;
@@ -2459,7 +2459,7 @@ export function createMusicPlatformController({
       filterInput?.addEventListener('input', () => {
         const pos = filterInput.selectionStart;
         state.playlistFilter = filterInput.value;
-        renderDetailPage();
+        renderDetail();
         const nextInput = detailRoot.querySelector('#playlist-filter-input');
         if (nextInput) {
           nextInput.focus({ preventScroll: true });
@@ -2468,7 +2468,7 @@ export function createMusicPlatformController({
       });
       detailRoot.querySelector('#playlist-sort-select')?.addEventListener('change', (e) => {
         state.playlistSort = e.currentTarget.value;
-        renderDetailPage();
+        renderDetail();
       });
       detailRoot.querySelector('#playlist-save-order')?.addEventListener('click', async () => {
         try {
@@ -2487,11 +2487,11 @@ export function createMusicPlatformController({
       detailRoot.querySelector('#playlist-select-toggle')?.addEventListener('click', () => {
         state.playlistSelectMode = !state.playlistSelectMode;
         if (!state.playlistSelectMode) state.playlistSelectedIds.clear();
-        renderDetailPage();
+        renderDetail();
       });
       detailRoot.querySelector('#pl-batch-clear')?.addEventListener('click', () => {
         state.playlistSelectedIds.clear();
-        renderDetailPage();
+        renderDetail();
       });
       detailRoot.querySelector('#pl-batch-remove')?.addEventListener('click', async () => {
         const toRemove = [...state.playlistSelectedIds];
@@ -2512,7 +2512,7 @@ export function createMusicPlatformController({
           const tid = cb.dataset.plCheck;
           if (cb.checked) state.playlistSelectedIds.add(tid);
           else state.playlistSelectedIds.delete(tid);
-          renderDetailPage();
+          renderDetail();
         });
       }
       for (const btn of detailRoot.querySelectorAll('[data-pl-move-up]')) {
@@ -2885,17 +2885,17 @@ export function createMusicPlatformController({
             <button type="button" class="music-row-btn" data-dismiss aria-label="Закрыть">${iconMarkup('close')}</button>
           </header>
           <div class="pl-editor-body">
-            <div class="pl-editor-cover-col">
-              <div class="pl-editor-cover-preview" id="pl-editor-preview">${isEdit ? renderPlaylistCoverArt(existing, 250) : iconMarkup('list-music')}</div>
-              <label class="pill-chip pl-cover-pick" for="pl-editor-cover-file">${iconMarkup('plus')}Обложка</label>
-              <input id="pl-editor-cover-file" type="file" accept="image/jpeg,image/png,image/webp" hidden />
-              ${isEdit && existing?.cover_url ? `<button type="button" class="pill-chip" id="pl-editor-cover-clear">Сбросить</button>` : ''}
-            </div>
             <div class="pl-editor-fields">
               <label class="pl-field-label" for="pl-name-input">Название</label>
               <input id="pl-name-input" type="text" maxlength="100" required placeholder="Например: Ночной драйв" />
               <label class="pl-field-label" for="pl-desc-input">Описание</label>
               <textarea id="pl-desc-input" rows="3" maxlength="300" placeholder="Необязательно — настроение или тема"></textarea>
+            </div>
+            <div class="pl-editor-cover-col">
+              <div class="pl-editor-cover-preview" id="pl-editor-preview">${isEdit ? renderPlaylistCoverArt(existing, 250) : iconMarkup('list-music')}</div>
+              <label class="pill-chip pl-cover-pick" for="pl-editor-cover-file">${iconMarkup('plus')}Обложка</label>
+              <input id="pl-editor-cover-file" type="file" accept="image/jpeg,image/png,image/webp" hidden />
+              ${isEdit && existing?.cover_url ? `<button type="button" class="pill-chip" id="pl-editor-cover-clear">Сбросить</button>` : ''}
             </div>
           </div>
           <div class="pl-editor-footer">
