@@ -1,0 +1,1601 @@
+use crate::db::{MusicDb, PlayMeta};
+use crate::models::{Contributor, SeedArtist, Track, UserProfile};
+use crate::services::lyrics;
+use crate::{AppState, ProfileState};
+use axum::body::Body;
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::{header, HeaderMap, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use base64::Engine;
+use futures_util::StreamExt;
+use once_cell::sync::Lazy;
+use regex::Regex;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use tokio::fs;
+use url::Url;
+
+const COVER_ALLOWLIST: &[&str] = &[
+    "https://e-cdns-images.dzcdn.net/",
+    "https://cdns-images.dzcdn.net/",
+    "https://cdn-images.dzcdn.net/",
+    "https://api.deezer.com/",
+    "https://i.ytimg.com/",
+    "https://lh3.googleusercontent.com/",
+    "https://i1.sndcdn.com/",
+];
+
+static PL_COVER_FILE_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"^[a-zA-Z0-9_-]{1,80}\.(jpg|png|webp)$").unwrap());
+static PL_ID_SAFE_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^[a-zA-Z0-9_-]{1,80}$").unwrap());
+static DATA_URL_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"^data:image/(jpeg|jpg|png|webp);base64,([A-Za-z0-9+/=]+)$").unwrap());
+
+fn json_err(status: StatusCode, msg: impl Into<String>) -> Response {
+    (status, Json(json!({ "error": msg.into() }))).into_response()
+}
+
+fn pick_mode<'a>(headers: &'a HeaderMap, params: &'a HashMap<String, String>) -> &'static str {
+    let req_mode = headers
+        .get("x-yoump3-mode")
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| params.get("mode").map(|s| s.as_str()));
+    if req_mode == Some("studio") {
+        "studio"
+    } else {
+        "listener"
+    }
+}
+
+fn get_profile<'a>(state: &'a AppState, mode: &str) -> &'a ProfileState {
+    if mode == "studio" {
+        &state.studio
+    } else {
+        &state.listener
+    }
+}
+
+fn maybe_schedule_sync(state: &AppState, mode: &str) {
+    if mode == "listener" {
+        state.firebase_sync.schedule_push();
+    }
+}
+
+fn parse_json_body(bytes: &[u8], optional: bool) -> Result<Value, Response> {
+    if bytes.is_empty() && optional {
+        return Ok(json!({}));
+    }
+    let v: Value = serde_json::from_slice(bytes)
+        .map_err(|_| json_err(StatusCode::BAD_REQUEST, "Ожидается объект JSON"))?;
+    if !v.is_object() {
+        return Err(json_err(StatusCode::BAD_REQUEST, "Ожидается объект JSON"));
+    }
+    Ok(v)
+}
+
+fn track_from_json(v: &Value, fallback_id: Option<&str>) -> Option<Track> {
+    let obj = v.as_object()?;
+    let id = obj
+        .get("id")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .or_else(|| {
+            obj.get("deezer_id")
+                .and_then(|x| x.as_i64())
+                .filter(|&n| n > 0)
+                .map(|n| format!("dz:{n}"))
+        })
+        .or_else(|| fallback_id.map(|s| s.to_string()))?;
+    let source = obj
+        .get("source")
+        .and_then(|x| x.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| {
+            if id.starts_with("dz:") {
+                "deezer".into()
+            } else if id.starts_with("yt:") {
+                "youtube".into()
+            } else if id.starts_with("sc:") {
+                "soundcloud".into()
+            } else {
+                "local".into()
+            }
+        });
+    let contributors = obj
+        .get("contributors")
+        .and_then(|x| x.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|c| {
+                    let name = c.get("name")?.as_str()?.trim().to_string();
+                    if name.is_empty() {
+                        None
+                    } else {
+                        Some(Contributor {
+                            id: c.get("id").and_then(|i| i.as_i64()).unwrap_or(0),
+                            name,
+                        })
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Some(Track {
+        id: id.clone(),
+        source,
+        deezer_id: obj
+            .get("deezer_id")
+            .and_then(|x| x.as_i64())
+            .unwrap_or_else(|| id.strip_prefix("dz:").and_then(|s| s.parse().ok()).unwrap_or(0)),
+        title: obj
+            .get("title")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string(),
+        artist: obj
+            .get("artist")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string(),
+        artist_id: obj.get("artist_id").and_then(|x| x.as_i64()).unwrap_or(0),
+        contributors,
+        album: obj
+            .get("album")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string(),
+        album_id: obj.get("album_id").and_then(|x| x.as_i64()).unwrap_or(0),
+        duration_sec: obj
+            .get("duration_sec")
+            .and_then(|x| x.as_f64())
+            .unwrap_or(0.0),
+        cover_url: obj
+            .get("cover_url")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string(),
+        isrc: obj
+            .get("isrc")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string(),
+        is_explicit: obj
+            .get("is_explicit")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false),
+        source_url: obj
+            .get("source_url")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string(),
+        job_id: obj
+            .get("job_id")
+            .and_then(|x| x.as_str())
+            .map(|s| s.to_string()),
+        is_favorite: obj
+            .get("is_favorite")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false),
+        added_at: obj.get("added_at").and_then(|x| x.as_i64()).unwrap_or(0),
+        disc_number: obj
+            .get("disc_number")
+            .or_else(|| obj.get("disk_number"))
+            .and_then(|x| x.as_i64()),
+        track_position: obj.get("track_position").and_then(|x| x.as_i64()),
+        ..Default::default()
+    })
+}
+
+async fn resolve_track_record(
+    state: &AppState,
+    db: &MusicDb,
+    id: &str,
+    body_track: Option<&Value>,
+    params: &HashMap<String, String>,
+) -> Option<Track> {
+    if let Some(bt) = body_track {
+        if let Some(t) = track_from_json(bt, Some(id)) {
+            if let Ok(saved) = db.upsert_track(&t) {
+                return Some(saved);
+            }
+        }
+    }
+    if let Some(existing) = db.get_track(id) {
+        return Some(existing);
+    }
+    let title = params.get("title").map(|s| s.as_str()).unwrap_or("");
+    let source_url = params.get("source_url").map(|s| s.as_str()).unwrap_or("");
+    if !title.is_empty() || !source_url.is_empty() {
+        let source = if id.starts_with("dz:") {
+            "deezer"
+        } else if id.starts_with("sc:") {
+            "soundcloud"
+        } else if id.starts_with("yt:") {
+            "youtube"
+        } else if source_url.contains("soundcloud.com") {
+            "soundcloud"
+        } else {
+            "youtube"
+        };
+        let dur = params
+            .get("duration")
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|d| d.is_finite())
+            .unwrap_or(0.0);
+        let t = Track {
+            id: id.to_string(),
+            source: source.to_string(),
+            deezer_id: id.strip_prefix("dz:").and_then(|s| s.parse().ok()).unwrap_or(0),
+            title: if title.is_empty() {
+                "Без названия".to_string()
+            } else {
+                title.to_string()
+            },
+            artist: params.get("artist").cloned().unwrap_or_default(),
+            album: params.get("album").cloned().unwrap_or_default(),
+            duration_sec: dur,
+            source_url: source_url.to_string(),
+            ..Default::default()
+        };
+        if let Ok(saved) = db.upsert_track(&t) {
+            return Some(saved);
+        }
+    }
+    if let Some(rest) = id.strip_prefix("dz:") {
+        if let Ok(fetched) = state.catalog.get_track(rest).await {
+            if let Ok(saved) = db.upsert_track(&fetched) {
+                return Some(saved);
+            }
+        }
+    }
+    None
+}
+
+pub fn build_user_profile(db: &MusicDb) -> UserProfile {
+    let mut artist_map: HashMap<i64, SeedArtist> = HashMap::new();
+    let mut add_artist = |id: i64, name: &str, weight: i64| {
+        if id <= 0 {
+            return;
+        }
+        artist_map
+            .entry(id)
+            .and_modify(|e| {
+                e.weight += weight;
+                if e.name.is_empty() && !name.is_empty() {
+                    e.name = name.to_string();
+                }
+            })
+            .or_insert_with(|| SeedArtist {
+                id,
+                name: name.to_string(),
+                weight,
+            });
+    };
+
+    let mut album_ids = Vec::new();
+    let mut seen_alb = HashSet::new();
+    let mut add_album = |id: i64| {
+        if id > 0 && seen_alb.insert(id) {
+            album_ids.push(id);
+        }
+    };
+
+    let favorites = db.get_favorites();
+    let followed = db.get_followed_artists();
+    let saved_albums = db.get_saved_albums();
+    let history = db.get_history(80);
+    let dislikes = db.get_dislikes();
+
+    let disliked_track_ids: Vec<String> = dislikes
+        .iter()
+        .filter(|d| d.kind == "track" && !d.track_id.is_empty())
+        .map(|d| d.track_id.clone())
+        .collect();
+    let disliked_artist_ids: Vec<i64> = dislikes
+        .iter()
+        .filter(|d| d.kind == "artist" && d.artist_id > 0)
+        .map(|d| d.artist_id)
+        .collect();
+    let disliked_artist_set: HashSet<i64> = disliked_artist_ids.iter().copied().collect();
+
+    for a in &followed {
+        add_artist(a.artist_id, &a.name, 7);
+    }
+    for t in &favorites {
+        add_artist(t.artist_id, &t.artist, 5);
+        add_album(t.album_id);
+    }
+    for alb in &saved_albums {
+        add_artist(alb.artist_id, &alb.artist, 3);
+        add_album(alb.album_id);
+    }
+
+    let mut completed_counts: HashMap<String, usize> = HashMap::new();
+    for (i, h) in history.iter().enumerate() {
+        let aid = h.track.artist_id;
+        if aid <= 0 {
+            continue;
+        }
+        match h.outcome.as_str() {
+            "early_skip" => add_artist(aid, &h.track.artist, -3),
+            "mid_skip" => add_artist(aid, &h.track.artist, -1),
+            "completed" => {
+                let c = completed_counts.entry(h.track.id.clone()).or_insert(0);
+                *c += 1;
+                add_artist(aid, &h.track.artist, if *c > 1 { 3 } else { 2 });
+                if i < 12 {
+                    add_album(h.track.album_id);
+                }
+            }
+            "played" => {
+                add_artist(aid, &h.track.artist, 1);
+                if i < 12 {
+                    add_album(h.track.album_id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut seed_artists: Vec<SeedArtist> = artist_map
+        .into_values()
+        .filter(|a| a.weight > 0 && !disliked_artist_set.contains(&a.id))
+        .collect();
+    seed_artists.sort_by(|a, b| b.weight.cmp(&a.weight));
+    seed_artists.truncate(10);
+    album_ids.truncate(6);
+
+    UserProfile {
+        seed_artists,
+        seed_album_ids: album_ids,
+        liked_track_ids: favorites.into_iter().map(|t| t.id).collect(),
+        recent_track_ids: history.into_iter().take(40).map(|h| h.track.id).collect(),
+        disliked_track_ids,
+        disliked_artist_ids,
+    }
+}
+
+fn is_allowed_cover_url(raw: &str) -> bool {
+    let Ok(u) = Url::parse(raw) else {
+        return false;
+    };
+    if u.scheme() != "https" || !u.username().is_empty() || u.password().is_some() || u.port().is_some() {
+        return false;
+    }
+    let href = u.as_str();
+    COVER_ALLOWLIST.iter().any(|p| href.starts_with(p))
+}
+
+// --- Catalog endpoints ---
+
+pub async fn catalog_search(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let mode = pick_mode(&headers, &params);
+    let profile = get_profile(&state, mode);
+    let q = params.get("q").map(|s| s.trim()).unwrap_or("");
+    let kind = params.get("type").map(|s| s.as_str()).unwrap_or("all");
+    if q.chars().count() >= 2 && params.get("record").map(|s| s.as_str()) != Some("0") {
+        profile.db.record_search(q);
+    }
+    match state.catalog.search_catalog(q, kind).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+pub async fn catalog_charts(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let profile = get_profile(&state, pick_mode(&headers, &params));
+    let up = build_user_profile(&profile.db);
+    match state.catalog.get_charts(&up).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+pub async fn catalog_home(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let profile = get_profile(&state, pick_mode(&headers, &params));
+    let up = build_user_profile(&profile.db);
+    let gid = params
+        .get("genre")
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0);
+    let refresh = params.get("refresh").map(|s| s.as_str()) == Some("1");
+    match state.catalog.get_home_feed(gid, &up, refresh).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+pub async fn catalog_mix(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let ids: Vec<String> = params
+        .get("artists")
+        .map(|s| {
+            s.split(',')
+                .map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    match state.catalog.get_artist_mix(&ids).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+pub async fn catalog_wave(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let profile = get_profile(&state, pick_mode(&headers, &params));
+    let up = build_user_profile(&profile.db);
+    let exclude: Vec<String> = params
+        .get("exclude")
+        .map(|s| {
+            s.split(',')
+                .map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mood = params.get("mood").map(|s| s.as_str()).unwrap_or("mix");
+    match state.catalog.get_personal_wave(&up, &exclude, mood).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+pub async fn catalog_playlist(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let profile = get_profile(&state, pick_mode(&headers, &params));
+    let up = build_user_profile(&profile.db);
+    match state.catalog.get_catalog_playlist(&id, &up).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(StatusCode::NOT_FOUND, e.to_string()),
+    }
+}
+
+pub async fn catalog_artist(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    match state.catalog.get_artist(&id).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+pub async fn catalog_album(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let profile = get_profile(&state, pick_mode(&headers, &params));
+    match state.catalog.get_album(&id).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => {
+            if let Ok(aid) = id.parse::<i64>() {
+                if let Some(saved) = profile.db.get_saved_album(aid) {
+                    let tracks = profile.db.get_album_tracks(aid);
+                    return Json(json!({ "album": saved, "tracks": tracks, "offline": true }))
+                        .into_response();
+                }
+            }
+            json_err(StatusCode::BAD_GATEWAY, e.to_string())
+        }
+    }
+}
+
+pub async fn catalog_track(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    match state.catalog.get_track(&id).await {
+        Ok(t) => Json(t).into_response(),
+        Err(e) => json_err(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+// --- Music endpoints ---
+
+pub async fn music_prepare(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+    body: axum::body::Bytes,
+) -> Response {
+    let profile = get_profile(&state, pick_mode(&headers, &params));
+    let val = match parse_json_body(&body, false) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let Some(arr) = val.get("tracks").and_then(|v| v.as_array()) else {
+        return json_err(StatusCode::BAD_REQUEST, "Ожидается массив tracks");
+    };
+    let tracks: Vec<Track> = arr.iter().filter_map(|v| track_from_json(v, None)).collect();
+    profile.resolver.prepare_tracks(tracks);
+    (StatusCode::ACCEPTED, Json(json!({ "ok": true }))).into_response()
+}
+
+pub async fn music_stream(
+    State(state): State<Arc<AppState>>,
+    method: Method,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let profile = get_profile(&state, pick_mode(&headers, &params));
+    let Some(track) = resolve_track_record(&state, &profile.db, &id, None, &params).await else {
+        return json_err(StatusCode::NOT_FOUND, "Трек не найден");
+    };
+    let refresh = params.get("refresh").map(|s| s.as_str()) == Some("1");
+    match profile
+        .resolver
+        .stream_track(&method, &headers, &track, refresh)
+        .await
+    {
+        Ok(resp) => resp,
+        Err((st, msg)) => json_err(st, msg),
+    }
+}
+
+pub async fn music_sources_get(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let profile = get_profile(&state, pick_mode(&headers, &params));
+    let Some(track) = resolve_track_record(&state, &profile.db, &id, None, &params).await else {
+        return json_err(StatusCode::NOT_FOUND, "Трек не найден");
+    };
+    match profile.resolver.list_candidates(&track).await {
+        Ok(candidates) => Json(json!({ "candidates": candidates })).into_response(),
+        Err(e) => json_err(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+pub async fn music_sources_post(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+    AxumPath(id): AxumPath<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    let profile = get_profile(&state, pick_mode(&headers, &params));
+    let val = match parse_json_body(&body, false) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let Some(track) =
+        resolve_track_record(&state, &profile.db, &id, val.get("track"), &params).await
+    else {
+        return json_err(StatusCode::NOT_FOUND, "Трек не найден");
+    };
+    match profile.resolver.set_override(&track, &val).await {
+        Ok(_) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => json_err(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+pub async fn music_download(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+    AxumPath(id): AxumPath<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    let mode = pick_mode(&headers, &params);
+    let profile = get_profile(&state, mode);
+    let val = match parse_json_body(&body, true) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let Some(track) =
+        resolve_track_record(&state, &profile.db, &id, val.get("track"), &params).await
+    else {
+        return json_err(StatusCode::NOT_FOUND, "Трек не найден");
+    };
+
+    let (page_url, service) = if track.source == "soundcloud"
+        || track.source_url.to_lowercase().contains("soundcloud.com")
+    {
+        (track.source_url.clone(), "soundcloud".to_string())
+    } else if track.source == "youtube" && track.source_url.contains("youtube.com/watch?v=") {
+        (track.source_url.clone(), "youtube".to_string())
+    } else {
+        let mapping = profile
+            .resolver
+            .resolve_track(&track, false)
+            .await
+            .ok()
+            .or_else(|| profile.db.get_mapping(&track.id));
+        let url = mapping
+            .as_ref()
+            .map(|m| m.page_url.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| track.source_url.clone());
+        let srv = if mapping.as_ref().map(|m| m.provider.as_str()) == Some("soundcloud") {
+            "soundcloud"
+        } else {
+            "youtube"
+        };
+        (url, srv.to_string())
+    };
+
+    if page_url.is_empty() {
+        return json_err(
+            StatusCode::NOT_FOUND,
+            "Не удалось найти источник для скачивания",
+        );
+    }
+
+    let format = val.get("format").and_then(|v| v.as_str()).unwrap_or("mp3");
+    let quality = val
+        .get("quality")
+        .and_then(|v| {
+            v.as_str()
+                .map(|s| s.to_string())
+                .or_else(|| v.as_i64().map(|n| n.to_string()))
+        })
+        .unwrap_or_else(|| "320".to_string());
+
+    match state
+        .enqueue_catalog_download(
+            mode,
+            &page_url,
+            &service,
+            format,
+            &quality,
+            Some(track.title.clone()),
+            Some(track.artist.clone()),
+            Some(track.album.clone()),
+            Some(track.cover_url.clone()),
+        )
+        .await
+    {
+        Ok((job_id, duplicate)) => {
+            profile.db.set_track_job_id(&track.id, Some(&job_id));
+            (
+                StatusCode::ACCEPTED,
+                Json(json!({ "id": job_id, "duplicate": duplicate })),
+            )
+                .into_response()
+        }
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+pub async fn music_lyrics_get(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let profile = get_profile(&state, pick_mode(&headers, &params));
+    let Some(track) = resolve_track_record(&state, &profile.db, &id, None, &params).await else {
+        return json_err(StatusCode::NOT_FOUND, "Трек не найден");
+    };
+    let force = params.get("force").map(|s| s.as_str()) == Some("1");
+    match lyrics::get_lyrics(&state.http_client, &profile.db, &track, force).await {
+        Ok(res) => Json(res).into_response(),
+        Err(e) => json_err(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+pub async fn music_lyrics_patch(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+    AxumPath(id): AxumPath<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    let profile = get_profile(&state, pick_mode(&headers, &params));
+    let val = match parse_json_body(&body, false) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let offset = val
+        .get("offset_ms")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(f64::NAN);
+    match lyrics::update_lyrics_offset(&profile.db, &id, offset) {
+        Ok(updated) => Json(updated).into_response(),
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+pub async fn music_library(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let profile = get_profile(&state, pick_mode(&headers, &params));
+    let db = &profile.db;
+    Json(json!({
+        "favorites": db.get_favorites(),
+        "savedTracks": db.get_saved_tracks(),
+        "playlists": db.get_playlists(),
+        "savedAlbums": db.get_saved_albums(),
+        "followedArtists": db.get_followed_artists(),
+        "history": db.get_history(50),
+        "searchHistory": db.get_search_history(15),
+        "dislikes": db.get_dislikes(),
+        "cachedIds": db.get_cached_track_ids(),
+        "pinnedCacheIds": db.get_pinned_cached_track_ids(),
+    }))
+    .into_response()
+}
+
+pub async fn music_saved_post(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+    AxumPath(id): AxumPath<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    let profile = get_profile(&state, pick_mode(&headers, &params));
+    let val = match parse_json_body(&body, false) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let Some(track) = val.get("track").and_then(|t| track_from_json(t, None)) else {
+        return json_err(StatusCode::BAD_REQUEST, "Не удалось определить трек");
+    };
+    if id.is_empty() || track.id != id || track.title.is_empty() {
+        return json_err(StatusCode::BAD_REQUEST, "Не удалось определить трек");
+    }
+    match profile.db.set_saved_track(&track, true) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+pub async fn music_saved_delete(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let profile = get_profile(&state, pick_mode(&headers, &params));
+    if id.is_empty() {
+        return json_err(StatusCode::BAD_REQUEST, "Не удалось определить трек");
+    }
+    let t = Track {
+        id,
+        ..Default::default()
+    };
+    let _ = profile.db.set_saved_track(&t, false);
+    Json(json!({ "ok": true })).into_response()
+}
+
+pub async fn music_favorites_post(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+    AxumPath(id): AxumPath<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    let mode = pick_mode(&headers, &params);
+    let profile = get_profile(&state, mode);
+    let val = match parse_json_body(&body, true) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let Some(track) =
+        resolve_track_record(&state, &profile.db, &id, val.get("track"), &params).await
+    else {
+        return json_err(StatusCode::NOT_FOUND, "Трек не найден");
+    };
+    let updated = profile.db.set_favorite(&track.id, true);
+    maybe_schedule_sync(&state, mode);
+    Json(updated).into_response()
+}
+
+pub async fn music_favorites_delete(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let mode = pick_mode(&headers, &params);
+    let profile = get_profile(&state, mode);
+    let updated = profile.db.set_favorite(&id, false);
+    maybe_schedule_sync(&state, mode);
+    match updated {
+        Some(t) => Json(json!(t)).into_response(),
+        None => Json(json!({ "ok": true, "id": id, "is_favorite": false })).into_response(),
+    }
+}
+
+pub async fn music_playlists_get(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let profile = get_profile(&state, pick_mode(&headers, &params));
+    Json(profile.db.get_playlists()).into_response()
+}
+
+pub async fn music_playlists_post(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+    body: axum::body::Bytes,
+) -> Response {
+    let mode = pick_mode(&headers, &params);
+    let profile = get_profile(&state, mode);
+    let val = match parse_json_body(&body, false) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let title = val.get("title").and_then(|v| v.as_str()).unwrap_or("");
+    if title.trim().is_empty() {
+        return json_err(StatusCode::BAD_REQUEST, "Укажите название плейлиста");
+    }
+    let desc = val
+        .get("description")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let cover_url = val.get("cover_url").and_then(|v| v.as_str()).unwrap_or("");
+    let tracks: Vec<Track> = val
+        .get("tracks")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| track_from_json(x, None)).collect())
+        .unwrap_or_default();
+    let track_ids: Vec<String> = val
+        .get("trackIds")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    match profile
+        .db
+        .create_playlist(None, title, desc, cover_url, &tracks, &track_ids)
+    {
+        Ok(pl) => {
+            maybe_schedule_sync(&state, mode);
+            (StatusCode::CREATED, Json(pl)).into_response()
+        }
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+pub async fn music_playlist_patch(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+    AxumPath(id): AxumPath<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    let mode = pick_mode(&headers, &params);
+    let profile = get_profile(&state, mode);
+    let val = match parse_json_body(&body, false) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let updated = profile.db.update_playlist(
+        &id,
+        val.get("title").and_then(|v| v.as_str()),
+        val.get("description").and_then(|v| v.as_str()),
+        val.get("cover_url").and_then(|v| v.as_str()),
+    );
+    match updated {
+        Some(pl) => {
+            maybe_schedule_sync(&state, mode);
+            Json(pl).into_response()
+        }
+        None => json_err(StatusCode::NOT_FOUND, "Плейлист не найден"),
+    }
+}
+
+pub async fn music_playlist_delete(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let mode = pick_mode(&headers, &params);
+    let profile = get_profile(&state, mode);
+    if !profile.db.delete_playlist(&id) {
+        return json_err(StatusCode::NOT_FOUND, "Плейлист не найден");
+    }
+    maybe_schedule_sync(&state, mode);
+    Json(json!({ "ok": true })).into_response()
+}
+
+pub async fn music_playlist_cover_get(
+    State(state): State<Arc<AppState>>,
+    method: Method,
+    headers: HeaderMap,
+    AxumPath(name): AxumPath<String>,
+) -> Response {
+    let clean_name = name.split('?').next().unwrap_or(&name);
+    if !PL_COVER_FILE_RE.is_match(clean_name) {
+        return json_err(StatusCode::NOT_FOUND, "Обложка не найдена");
+    }
+    let path = state.downloads_dir.join("playlist-covers").join(clean_name);
+    let Ok(meta) = fs::metadata(&path).await else {
+        return json_err(StatusCode::NOT_FOUND, "Обложка не найдена");
+    };
+    let mtime_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let etag = format!("\"{}-{}\"", meta.len(), mtime_ms);
+    if headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        == Some(etag.as_str())
+    {
+        return Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .header(header::ETAG, etag)
+            .header(header::CACHE_CONTROL, "public, max-age=3600")
+            .body(Body::empty())
+            .unwrap();
+    }
+    let Ok(bytes) = fs::read(&path).await else {
+        return json_err(StatusCode::NOT_FOUND, "Обложка не найдена");
+    };
+    let mime = if clean_name.ends_with(".png") {
+        "image/png"
+    } else if clean_name.ends_with(".webp") {
+        "image/webp"
+    } else {
+        "image/jpeg"
+    };
+    let b = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, mime)
+        .header(header::CONTENT_LENGTH, bytes.len().to_string())
+        .header(header::ETAG, etag)
+        .header(header::CACHE_CONTROL, "public, max-age=3600");
+    if method == Method::HEAD {
+        b.body(Body::empty()).unwrap()
+    } else {
+        b.body(Body::from(bytes)).unwrap()
+    }
+}
+
+pub async fn music_playlist_order_put(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+    AxumPath(id): AxumPath<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    let mode = pick_mode(&headers, &params);
+    let profile = get_profile(&state, mode);
+    let val = match parse_json_body(&body, false) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let Some(arr) = val.get("trackIds").and_then(|v| v.as_array()) else {
+        return json_err(StatusCode::BAD_REQUEST, "Ожидается массив trackIds");
+    };
+    let ids: Vec<String> = arr
+        .iter()
+        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+        .collect();
+    match profile.db.reorder_playlist_tracks(&id, &ids) {
+        Some(pl) => {
+            maybe_schedule_sync(&state, mode);
+            Json(pl).into_response()
+        }
+        None => json_err(StatusCode::NOT_FOUND, "Плейлист не найден"),
+    }
+}
+
+pub async fn music_playlist_duplicate(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let mode = pick_mode(&headers, &params);
+    let profile = get_profile(&state, mode);
+    match profile.db.duplicate_playlist(&id) {
+        Ok(Some(pl)) => {
+            maybe_schedule_sync(&state, mode);
+            (StatusCode::CREATED, Json(pl)).into_response()
+        }
+        Ok(None) => json_err(StatusCode::NOT_FOUND, "Плейлист не найден"),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+pub async fn music_playlist_cover_post(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+    AxumPath(id): AxumPath<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    let mode = pick_mode(&headers, &params);
+    let profile = get_profile(&state, mode);
+    if !PL_ID_SAFE_RE.is_match(&id) {
+        return json_err(StatusCode::BAD_REQUEST, "Некорректный ID плейлиста");
+    }
+    if body.len() > 3 * 1024 * 1024 {
+        return json_err(StatusCode::PAYLOAD_TOO_LARGE, "Слишком большой запрос");
+    }
+    let val = match parse_json_body(&body, false) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let data_url = val.get("dataUrl").and_then(|v| v.as_str()).unwrap_or("");
+    let Some(caps) = DATA_URL_RE.captures(data_url) else {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "Поддерживаются изображения JPEG, PNG или WebP",
+        );
+    };
+    let ext = if &caps[1] == "jpeg" || &caps[1] == "jpg" {
+        "jpg"
+    } else {
+        &caps[1]
+    };
+    let Ok(buf) = base64::engine::general_purpose::STANDARD.decode(&caps[2]) else {
+        return json_err(StatusCode::BAD_REQUEST, "Некорректные данные изображения");
+    };
+    if buf.is_empty() || buf.len() > 2 * 1024 * 1024 {
+        return json_err(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Размер обложки не должен превышать 2 МБ",
+        );
+    }
+    let covers_dir = state.downloads_dir.join("playlist-covers");
+    let _ = fs::create_dir_all(&covers_dir).await;
+    for other in ["jpg", "png", "webp"] {
+        if other != ext {
+            let _ = fs::remove_file(covers_dir.join(format!("{id}.{other}"))).await;
+        }
+    }
+    let file_name = format!("{id}.{ext}");
+    if fs::write(covers_dir.join(&file_name), buf).await.is_err() {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, "Не удалось сохранить обложку");
+    }
+    let cover_url = format!("/api/music/playlist-cover/{file_name}?v={}", crate::utils::now_ms());
+    match profile.db.update_playlist(&id, None, None, Some(&cover_url)) {
+        Some(pl) => {
+            maybe_schedule_sync(&state, mode);
+            Json(pl).into_response()
+        }
+        None => json_err(StatusCode::NOT_FOUND, "Плейлист не найден"),
+    }
+}
+
+pub async fn music_playlist_cover_delete(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let mode = pick_mode(&headers, &params);
+    let profile = get_profile(&state, mode);
+    if !PL_ID_SAFE_RE.is_match(&id) {
+        return json_err(StatusCode::BAD_REQUEST, "Некорректный ID плейлиста");
+    }
+    let covers_dir = state.downloads_dir.join("playlist-covers");
+    for ext in ["jpg", "png", "webp"] {
+        let _ = fs::remove_file(covers_dir.join(format!("{id}.{ext}"))).await;
+    }
+    match profile.db.update_playlist(&id, None, None, Some("")) {
+        Some(pl) => {
+            maybe_schedule_sync(&state, mode);
+            Json(pl).into_response()
+        }
+        None => json_err(StatusCode::NOT_FOUND, "Плейлист не найден"),
+    }
+}
+
+pub async fn music_playlist_tracks_post(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+    AxumPath(id): AxumPath<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    let mode = pick_mode(&headers, &params);
+    let profile = get_profile(&state, mode);
+    let val = match parse_json_body(&body, false) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let track_obj = val.get("track").and_then(|t| track_from_json(t, None));
+    let track_id = val.get("trackId").and_then(|v| v.as_str());
+    if track_obj.is_none() && track_id.is_none() {
+        return json_err(StatusCode::BAD_REQUEST, "Укажите трек для добавления");
+    }
+    match profile
+        .db
+        .add_track_to_playlist(&id, track_obj.as_ref(), track_id)
+    {
+        Ok(Some(pl)) => {
+            maybe_schedule_sync(&state, mode);
+            Json(pl).into_response()
+        }
+        Ok(None) => json_err(StatusCode::NOT_FOUND, "Плейлист не найден"),
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+pub async fn music_playlist_tracks_patch(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+    AxumPath(id): AxumPath<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    let mode = pick_mode(&headers, &params);
+    let profile = get_profile(&state, mode);
+    let val = match parse_json_body(&body, false) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let (Some(track_id), Some(target_id)) = (
+        val.get("trackId").and_then(|v| v.as_str()),
+        val.get("targetId").and_then(|v| v.as_str()),
+    ) else {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "Укажите трек и новое место в списке.",
+        );
+    };
+    match profile.db.move_playlist_track(&id, track_id, target_id) {
+        Some(pl) => {
+            maybe_schedule_sync(&state, mode);
+            Json(pl).into_response()
+        }
+        None => json_err(
+            StatusCode::CONFLICT,
+            "Состав плейлиста изменился. Повторите перемещение.",
+        ),
+    }
+}
+
+pub async fn music_playlist_track_delete(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+    AxumPath((playlist_id, track_id)): AxumPath<(String, String)>,
+) -> Response {
+    let mode = pick_mode(&headers, &params);
+    let profile = get_profile(&state, mode);
+    match profile.db.remove_track_from_playlist(&playlist_id, &track_id) {
+        Some(pl) => {
+            maybe_schedule_sync(&state, mode);
+            Json(pl).into_response()
+        }
+        None => json_err(StatusCode::NOT_FOUND, "Плейлист не найден"),
+    }
+}
+
+pub async fn music_album_post(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+    AxumPath(id_str): AxumPath<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    let mode = pick_mode(&headers, &params);
+    let profile = get_profile(&state, mode);
+    let Ok(album_id) = id_str.parse::<i64>() else {
+        return json_err(StatusCode::BAD_REQUEST, "Некорректный ID альбома");
+    };
+    if album_id <= 0 {
+        return json_err(StatusCode::BAD_REQUEST, "Некорректный ID альбома");
+    }
+    let val = match parse_json_body(&body, true) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let mut album_data = val.get("album").cloned();
+    let mut tracks: Vec<Track> = val
+        .get("tracks")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|t| track_from_json(t, None)).collect())
+        .unwrap_or_default();
+
+    if album_data.is_none() || tracks.is_empty() {
+        if let Ok(fetched) = state.catalog.get_album(&album_id.to_string()).await {
+            if album_data.is_none() {
+                album_data = fetched.get("album").cloned();
+            }
+            if tracks.is_empty() {
+                if let Some(arr) = fetched.get("tracks").and_then(|v| v.as_array()) {
+                    tracks = arr.iter().filter_map(|t| track_from_json(t, None)).collect();
+                }
+            }
+        }
+    }
+
+    let ad = album_data.as_ref();
+    let title = ad
+        .and_then(|a| a.get("title"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let artist = ad
+        .and_then(|a| {
+            a.pointer("/artist/name")
+                .or_else(|| a.get("artist"))
+                .and_then(|v| v.as_str())
+        })
+        .unwrap_or("");
+    let artist_id = ad
+        .and_then(|a| {
+            a.get("artist_id")
+                .or_else(|| a.pointer("/artist/id"))
+                .and_then(|v| v.as_i64())
+        })
+        .unwrap_or(0);
+    let cover_url = ad
+        .and_then(|a| {
+            a.get("cover_url")
+                .or_else(|| a.get("cover_xl"))
+                .or_else(|| a.get("cover_big"))
+                .or_else(|| a.get("cover_medium"))
+                .and_then(|v| v.as_str())
+        })
+        .unwrap_or("");
+    let release_date = ad
+        .and_then(|a| a.get("release_date"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+
+    match profile
+        .db
+        .save_album(album_id, title, artist, artist_id, cover_url, release_date, None)
+    {
+        Ok(saved) => {
+            if !tracks.is_empty() {
+                profile.db.set_album_tracks(album_id, &tracks);
+            }
+            maybe_schedule_sync(&state, mode);
+            Json(saved).into_response()
+        }
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+pub async fn music_album_delete(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+    AxumPath(id_str): AxumPath<String>,
+) -> Response {
+    let mode = pick_mode(&headers, &params);
+    let profile = get_profile(&state, mode);
+    let Ok(album_id) = id_str.parse::<i64>() else {
+        return json_err(StatusCode::BAD_REQUEST, "Некорректный ID альбома");
+    };
+    if album_id <= 0 {
+        return json_err(StatusCode::BAD_REQUEST, "Некорректный ID альбома");
+    }
+    profile.db.unsave_album(album_id);
+    maybe_schedule_sync(&state, mode);
+    Json(json!({ "ok": true })).into_response()
+}
+
+pub async fn music_artist_post(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+    AxumPath(id_str): AxumPath<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    let mode = pick_mode(&headers, &params);
+    let profile = get_profile(&state, mode);
+    let Ok(artist_id) = id_str.parse::<i64>() else {
+        return json_err(StatusCode::BAD_REQUEST, "Некорректный ID исполнителя");
+    };
+    if artist_id <= 0 {
+        return json_err(StatusCode::BAD_REQUEST, "Некорректный ID исполнителя");
+    }
+    let val = match parse_json_body(&body, true) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let mut artist_data = val.get("artist").cloned();
+    if artist_data.is_none() {
+        if let Ok(fetched) = state.catalog.get_artist(&artist_id.to_string()).await {
+            artist_data = fetched.get("artist").cloned();
+        }
+    }
+    let ad = artist_data.as_ref();
+    let name = ad
+        .and_then(|a| a.get("name"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let pic = ad
+        .and_then(|a| {
+            a.get("picture_url")
+                .or_else(|| a.get("picture_xl"))
+                .or_else(|| a.get("picture_big"))
+                .or_else(|| a.get("picture"))
+                .and_then(|v| v.as_str())
+        })
+        .unwrap_or("");
+    match profile.db.follow_artist(artist_id, name, pic, None) {
+        Ok(f) => {
+            maybe_schedule_sync(&state, mode);
+            Json(f).into_response()
+        }
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+pub async fn music_artist_delete(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+    AxumPath(id_str): AxumPath<String>,
+) -> Response {
+    let mode = pick_mode(&headers, &params);
+    let profile = get_profile(&state, mode);
+    let Ok(artist_id) = id_str.parse::<i64>() else {
+        return json_err(StatusCode::BAD_REQUEST, "Некорректный ID исполнителя");
+    };
+    if artist_id <= 0 {
+        return json_err(StatusCode::BAD_REQUEST, "Некорректный ID исполнителя");
+    }
+    profile.db.unfollow_artist(artist_id);
+    maybe_schedule_sync(&state, mode);
+    Json(json!({ "ok": true })).into_response()
+}
+
+pub async fn music_history_post(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+    body: axum::body::Bytes,
+) -> Response {
+    let profile = get_profile(&state, pick_mode(&headers, &params));
+    let val = match parse_json_body(&body, false) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let track_obj = val.get("track").and_then(|t| track_from_json(t, None));
+    let track_id = val.get("trackId").and_then(|v| v.as_str());
+    if track_obj.is_none() && track_id.is_none() {
+        return json_err(StatusCode::BAD_REQUEST, "Укажите трек");
+    }
+    let meta = PlayMeta {
+        duration_played_sec: val
+            .get("durationPlayedSec")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0),
+        track_duration_sec: val
+            .get("trackDurationSec")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0),
+        completion_ratio: val.get("completionRatio").and_then(|v| v.as_f64()),
+        outcome: val
+            .get("outcome")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()),
+    };
+    let update_outcome = val
+        .get("updateOutcome")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let res = if update_outcome {
+        profile
+            .db
+            .record_play_outcome(track_obj.as_ref(), track_id, &meta)
+    } else {
+        profile.db.record_play(track_obj.as_ref(), track_id, &meta)
+    };
+    match res {
+        Ok(recorded) => Json(recorded).into_response(),
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+pub async fn music_history_delete(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let profile = get_profile(&state, pick_mode(&headers, &params));
+    profile.db.clear_history();
+    Json(json!({ "ok": true })).into_response()
+}
+
+pub async fn music_dislikes_get(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let profile = get_profile(&state, pick_mode(&headers, &params));
+    Json(profile.db.get_dislikes()).into_response()
+}
+
+pub async fn music_dislikes_post(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+    body: axum::body::Bytes,
+) -> Response {
+    let mode = pick_mode(&headers, &params);
+    let profile = get_profile(&state, mode);
+    let val = match parse_json_body(&body, false) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if val.get("kind").and_then(|v| v.as_str()) == Some("artist") {
+        let aid = val
+            .pointer("/artist/artist_id")
+            .or_else(|| val.pointer("/artist/id"))
+            .or_else(|| val.get("artistId"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        if aid > 0 {
+            let name = val
+                .pointer("/artist/name")
+                .or_else(|| val.pointer("/artist/artist"))
+                .or_else(|| val.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if let Ok(item) = profile.db.dislike_artist(aid, name) {
+                maybe_schedule_sync(&state, mode);
+                return Json(item).into_response();
+            }
+        }
+    }
+    if let Some(tid) = val.pointer("/track/id").and_then(|v| v.as_str()) {
+        if !tid.is_empty() {
+            let title = val
+                .pointer("/track/title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let artist = val
+                .pointer("/track/artist")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let aid = val
+                .pointer("/track/artist_id")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            if let Ok(item) = profile.db.dislike_track(tid, title, artist, aid) {
+                maybe_schedule_sync(&state, mode);
+                return Json(item).into_response();
+            }
+        }
+    }
+    json_err(StatusCode::BAD_REQUEST, "Укажите трек или исполнителя")
+}
+
+pub async fn music_dislikes_delete(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+    AxumPath(item_key): AxumPath<String>,
+) -> Response {
+    let mode = pick_mode(&headers, &params);
+    let profile = get_profile(&state, mode);
+    profile.db.remove_dislike(&item_key);
+    maybe_schedule_sync(&state, mode);
+    Json(json!({ "ok": true })).into_response()
+}
+
+pub async fn music_search_history_delete(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let profile = get_profile(&state, pick_mode(&headers, &params));
+    if let Some(q) = params.get("q") {
+        profile.db.remove_search_history(q);
+    } else {
+        profile.db.clear_search_history();
+    }
+    Json(json!({ "ok": true })).into_response()
+}
+
+pub async fn music_cache_get(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let profile = get_profile(&state, pick_mode(&headers, &params));
+    Json(profile.resolver.cache_stats()).into_response()
+}
+
+pub async fn music_cache_clear(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let profile = get_profile(&state, pick_mode(&headers, &params));
+    let (ok, cleared) = profile.resolver.clear_cache().await;
+    Json(json!({ "ok": ok, "cleared": cleared })).into_response()
+}
+
+pub async fn music_cover_proxy(
+    State(state): State<Arc<AppState>>,
+    method: Method,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let target = params.get("url").map(|s| s.as_str()).unwrap_or("");
+    if !is_allowed_cover_url(target) {
+        return json_err(StatusCode::BAD_REQUEST, "Недопустимый URL обложки");
+    }
+    let Ok(upstream) = state
+        .http_client
+        .get(target)
+        .timeout(std::time::Duration::from_secs(8))
+        .send()
+        .await
+    else {
+        return json_err(StatusCode::BAD_GATEWAY, "Не удалось загрузить обложку");
+    };
+    if !is_allowed_cover_url(upstream.url().as_str()) {
+        return json_err(StatusCode::FORBIDDEN, "Недопустимый редирект обложки");
+    }
+    if !upstream.status().is_success() {
+        let code = if upstream.status().as_u16() == 404 {
+            StatusCode::NOT_FOUND
+        } else {
+            StatusCode::BAD_GATEWAY
+        };
+        return json_err(code, "Не удалось загрузить обложку");
+    }
+    let ct = upstream
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("image/jpeg")
+        .to_string();
+    if !ct.to_lowercase().starts_with("image/") {
+        return json_err(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Ответ не является изображением",
+        );
+    }
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, ct)
+        .header(header::CACHE_CONTROL, "public, max-age=86400");
+    if let Some(cl) = upstream.headers().get("content-length") {
+        if let Ok(v) = cl.to_str() {
+            builder = builder.header(header::CONTENT_LENGTH, v);
+        }
+    }
+    if method == Method::HEAD {
+        return builder.body(Body::empty()).unwrap();
+    }
+    let stream = upstream
+        .bytes_stream()
+        .map(|r| r.map_err(std::io::Error::other));
+    builder.body(Body::from_stream(stream)).unwrap()
+}

@@ -1,49 +1,35 @@
 # Сборка YouMP3 для Windows
 
-Для готового установщика эта инструкция не нужна.
-
-## Подготовка
-
-1. Установите Node.js 22+ и FFmpeg для Windows x64 с MP3, AAC, FLAC, Opus и PCM.
-2. Выполните npm ci. Если Electron не установлен автоматически: node node_modules/electron/install.js.
-3. Запустите powershell -ExecutionPolicy Bypass -File setup.ps1.
-4. Положите node.exe и ffmpeg.exe в tools/; yt-dlp.exe загрузит setup.ps1.
-5. Положите лицензии компонентов в tools/licenses/. См. [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
-
-Бинарные инструменты не хранятся в Git.
-
-## Проверка и сборка
+Для настольной версии нужны Rust MSVC x64, Visual Studio Build Tools с C++, WebView2, Node.js 22+ и npm. Выполните `npm ci`. Положите Windows-сборки yt-dlp.exe и ffmpeg.exe в `tools/`, а их лицензии с именами `yt-dlp*.txt` и `FFmpeg*.txt` в `tools/licenses/`. Пример подготовки есть в [.github/workflows/release.yml](.github/workflows/release.yml).
 
 ```powershell
+cargo test --locked --manifest-path src-tauri/Cargo.toml
 npm test
-npm run test:ui
-npm run format:check
-npm run dist
+npm run tauri:bundle
 ```
 
-Результат: `release/YouMP3-Setup-<version>-x64.exe`.
-В установщик включаются runtime, кодеки и resources/YouMP3-source.zip.
-Перед сборкой исходники собираются по списку разрешённых файлов. Пользовательские данные и локальные инструменты в архив не входят.
+Установщик NSIS появится в `src-tauri/target/release/bundle/nsis/`. Для запуска теста `npm run test:listener:desktop` нужен Playwright Core.
 
 ## Выпуск
 
-Повышайте version в package.json и package-lock.json.
-Workflow .github/workflows/release.yml проверяет код, собирает приложение и публикует установщик, blockmap, yoump3-v1.yml и архив исходников.
-Достаточно стандартного GITHUB_TOKEN с правом contents: write. Существующий тег не перезаписывается.
+Синхронизируйте версии в package.json, package-lock.json, src-tauri/Cargo.toml, src-tauri/Cargo.lock, src-tauri/tauri.conf.json и public/index.html. Зафиксируйте изменения перед упаковкой. Архив исходников формируется из HEAD.
 
-Для серии сборок используется канал yoump3-v1. Имя манифеста в конфигурации сборщика, runtime и workflow должно совпадать.
-Проверка обновления не запускает скачивание. Скачивание и установка выполняются отдельными действиями пользователя.
-Установка ждёт завершения активных задач.
+При локальной публикации укажите путь к существующему закрытому ключу в `TAURI_SIGNING_PRIVATE_KEY_PATH`. Используйте ключ, соответствующий открытому ключу в конфигурации установленной версии. Храните резервную копию отдельно от Git.
 
-Установщик пока не подписан сертификатом издателя.
+```powershell
+$version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+npm exec --yes --package=@tauri-apps/cli@2.13.1 -- tauri signer sign --app-version $version "src-tauri/target/release/bundle/nsis/YouMP3_${version}_x64-setup.exe"
+if ($LASTEXITCODE) { throw 'Signing failed' }
+node scripts/release-assets.mjs
+if ($LASTEXITCODE) { throw 'Packaging failed' }
+$assets = (Get-ChildItem "release/v$version" -File).FullName
+gh release create "v$version" --target (git rev-parse HEAD) --latest --title "YouMP3 $version" --generate-notes @assets
+```
+
+Для автоматической публикации из main в GitHub Actions нужен секрет TAURI_SIGNING_PRIVATE_KEY и, при наличии пароля, TAURI_SIGNING_PRIVATE_KEY_PASSWORD. Без ключа публикация выполняется локально. Подпись пакета обновления Tauri и подпись издателя Windows независимы. Сертификат Authenticode в этой сборке не используется.
+
+Tauri читает latest.json. Старые клиенты Electron читают yoump3-v1.yml или latest.yml. Только эти два файла показывают переходную версию 1.9.1, чтобы клиенты до 1.9.0 включительно могли перейти на новую нумерацию. Все три файла указывают на один установщик.
 
 ## Данные
 
-Desktop выбирает случайный свободный порт на 127.0.0.1.
-Данные хранятся в %APPDATA%\yoump3-local\audio; настройки интерфейса сохраняются сервером независимо от выбранного порта.
-При запуске исходников используется downloads/.
-
-Доступны PORT, YTDLP_PATH, FFMPEG_PATH, YOUMP3_NODE, YOUMP3_DOWNLOADS, YOUMP3_EXPORTS и YOUMP3_SEARCH_PLUGINS.
-EXE задаёт пути инструментов автоматически.
-
-При замене FFmpeg обновляйте лицензии и сведения об исходниках сборки.
+Сервер слушает случайный порт на 127.0.0.1. Обе настольные версии используют `%APPDATA%\yoump3-local\audio`. Установщик Tauri по умолчанию использует собственную папку в локальном профиле Windows. При переходе с Electron прежняя установка может остаться отдельно.

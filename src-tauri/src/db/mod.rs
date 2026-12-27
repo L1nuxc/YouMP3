@@ -1,0 +1,1969 @@
+pub mod backup;
+
+use crate::models::{
+    AudioCacheEntry, Contributor, DislikedItem, FollowedArtist, HistoryEntry, LyricsEntry,
+    Playlist, SavedAlbum, SearchHistoryEntry, SourceMapping, Tombstone, Track,
+};
+use crate::utils::now_ms;
+use anyhow::{anyhow, Result};
+use once_cell::sync::Lazy;
+use parking_lot::Mutex;
+use regex::Regex;
+use rusqlite::{params, Connection, OptionalExtension, Row};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+
+static PLAYLIST_ID_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^[a-zA-Z0-9_-]{1,120}$").unwrap());
+
+fn parse_contributors(json: Option<String>) -> Vec<Contributor> {
+    let Some(s) = json else {
+        return vec![];
+    };
+    serde_json::from_str::<Vec<Contributor>>(&s).unwrap_or_default()
+}
+
+fn hydrate_track(row: &Row<'_>) -> rusqlite::Result<Track> {
+    let contributors_json: Option<String> = row.get("contributors_json").ok();
+    let is_cached: i64 = row.get("is_cached").unwrap_or(0);
+    let is_pinned_cache: i64 = row.get("is_pinned_cache").unwrap_or(0);
+    let playlist_added_at: Option<i64> = row.get("playlist_added_at").ok().flatten();
+    let disc_number: Option<i64> = row.get("disc_number").ok().flatten();
+    let track_position: Option<i64> = row.get("track_position").ok().flatten();
+    Ok(Track {
+        id: row.get("id")?,
+        source: row.get("source")?,
+        deezer_id: row.get::<_, Option<i64>>("deezer_id")?.unwrap_or(0),
+        title: row.get("title")?,
+        artist: row.get::<_, Option<String>>("artist")?.unwrap_or_default(),
+        artist_id: row.get::<_, Option<i64>>("artist_id")?.unwrap_or(0),
+        contributors: parse_contributors(contributors_json),
+        album: row.get::<_, Option<String>>("album")?.unwrap_or_default(),
+        album_id: row.get::<_, Option<i64>>("album_id")?.unwrap_or(0),
+        duration_sec: row.get::<_, Option<f64>>("duration_sec")?.unwrap_or(0.0),
+        cover_url: row.get::<_, Option<String>>("cover_url")?.unwrap_or_default(),
+        isrc: row.get::<_, Option<String>>("isrc")?.unwrap_or_default(),
+        is_explicit: row.get::<_, Option<i64>>("is_explicit")?.unwrap_or(0) != 0,
+        source_url: row.get::<_, Option<String>>("source_url")?.unwrap_or_default(),
+        job_id: row.get("job_id")?,
+        is_favorite: row.get::<_, Option<i64>>("is_favorite")?.unwrap_or(0) != 0,
+        cached: is_cached != 0,
+        pinned_cache: is_pinned_cache != 0,
+        added_at: row.get::<_, Option<i64>>("added_at")?.unwrap_or(0),
+        playlist_added_at,
+        disc_number,
+        track_position,
+        last_played_at: row.get("last_played_at")?,
+        play_count: row.get::<_, Option<i64>>("play_count")?.unwrap_or(0),
+    })
+}
+
+fn normalize_track_for_upsert(track: &Track) -> Result<(Track, String)> {
+    let id = if !track.id.trim().is_empty() {
+        track.id.trim().to_string()
+    } else if track.deezer_id > 0 {
+        format!("dz:{}", track.deezer_id)
+    } else {
+        return Err(anyhow!("Track id is required"));
+    };
+    let source = if !track.source.is_empty() {
+        track.source.clone()
+    } else if id.starts_with("dz:") {
+        "deezer".to_string()
+    } else if id.starts_with("yt:") {
+        "youtube".to_string()
+    } else if id.starts_with("sc:") {
+        "soundcloud".to_string()
+    } else {
+        "local".to_string()
+    };
+    let deezer_id = if track.deezer_id > 0 {
+        track.deezer_id
+    } else if let Some(rest) = id.strip_prefix("dz:") {
+        rest.parse::<i64>().unwrap_or(0)
+    } else {
+        0
+    };
+    let contributors: Vec<Contributor> = track
+        .contributors
+        .iter()
+        .filter_map(|c| {
+            let name = c.name.trim().to_string();
+            if name.is_empty() {
+                None
+            } else {
+                Some(Contributor { id: c.id, name })
+            }
+        })
+        .collect();
+    let contributors_json = serde_json::to_string(&contributors).unwrap_or_else(|_| "[]".into());
+    let added_at = if track.added_at > 0 {
+        track.added_at
+    } else {
+        now_ms()
+    };
+    let mut norm = track.clone();
+    norm.id = id;
+    norm.source = source;
+    norm.deezer_id = deezer_id;
+    norm.contributors = contributors;
+    norm.added_at = added_at;
+    Ok((norm, contributors_json))
+}
+
+fn upsert_track_conn(conn: &Connection, track: &Track) -> Result<String> {
+    let (n, contributors_json) = normalize_track_for_upsert(track)?;
+    conn.execute(
+        r#"
+        INSERT INTO tracks (
+            id, source, deezer_id, title, artist, artist_id, contributors_json,
+            album, album_id, duration_sec, cover_url, isrc, is_explicit,
+            source_url, job_id, is_favorite, added_at
+        ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+            ?8, ?9, ?10, ?11, ?12, ?13,
+            ?14, ?15, ?16, ?17
+        )
+        ON CONFLICT(id) DO UPDATE SET
+            source = excluded.source,
+            deezer_id = CASE WHEN excluded.deezer_id > 0 THEN excluded.deezer_id ELSE tracks.deezer_id END,
+            title = CASE WHEN excluded.title != '' THEN excluded.title ELSE tracks.title END,
+            artist = CASE WHEN excluded.artist != '' THEN excluded.artist ELSE tracks.artist END,
+            artist_id = CASE WHEN excluded.artist_id > 0 THEN excluded.artist_id ELSE tracks.artist_id END,
+            contributors_json = CASE WHEN json_array_length(excluded.contributors_json) > 0 AND json_array_length(excluded.contributors_json) >= json_array_length(tracks.contributors_json) THEN excluded.contributors_json ELSE tracks.contributors_json END,
+            album = CASE WHEN excluded.album != '' THEN excluded.album ELSE tracks.album END,
+            album_id = CASE WHEN excluded.album_id > 0 THEN excluded.album_id ELSE tracks.album_id END,
+            duration_sec = CASE WHEN excluded.duration_sec > 0 THEN excluded.duration_sec ELSE tracks.duration_sec END,
+            cover_url = CASE WHEN excluded.cover_url != '' THEN excluded.cover_url ELSE tracks.cover_url END,
+            isrc = CASE WHEN excluded.isrc != '' THEN excluded.isrc ELSE tracks.isrc END,
+            is_explicit = MAX(tracks.is_explicit, excluded.is_explicit),
+            source_url = CASE WHEN excluded.source_url != '' THEN excluded.source_url ELSE tracks.source_url END,
+            job_id = COALESCE(excluded.job_id, tracks.job_id)
+        "#,
+        params![
+            n.id,
+            n.source,
+            n.deezer_id,
+            n.title,
+            n.artist,
+            n.artist_id,
+            contributors_json,
+            n.album,
+            n.album_id,
+            n.duration_sec,
+            n.cover_url,
+            n.isrc,
+            i64::from(n.is_explicit),
+            n.source_url,
+            n.job_id,
+            i64::from(n.is_favorite),
+            n.added_at,
+        ],
+    )?;
+    Ok(n.id)
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PlayMeta {
+    pub duration_played_sec: f64,
+    pub track_duration_sec: f64,
+    pub completion_ratio: Option<f64>,
+    pub outcome: Option<String>,
+}
+
+pub struct MusicDb {
+    pub db_path: PathBuf,
+    conn: Mutex<Connection>,
+}
+
+impl MusicDb {
+    pub fn open(downloads_dir: &Path, mode: &str) -> Result<Self> {
+        std::fs::create_dir_all(downloads_dir)?;
+        let db_path = downloads_dir.join(if mode == "studio" {
+            "music-studio.db"
+        } else {
+            "music.db"
+        });
+        let conn = Connection::open(&db_path)?;
+        conn.execute_batch(
+            r#"
+            PRAGMA journal_mode = WAL;
+            PRAGMA foreign_keys = ON;
+            PRAGMA busy_timeout = 5000;
+
+            CREATE TABLE IF NOT EXISTS tracks (
+              id TEXT PRIMARY KEY,
+              source TEXT NOT NULL,
+              deezer_id INTEGER DEFAULT 0,
+              title TEXT NOT NULL,
+              artist TEXT NOT NULL DEFAULT '',
+              artist_id INTEGER DEFAULT 0,
+              contributors_json TEXT DEFAULT '[]',
+              album TEXT DEFAULT '',
+              album_id INTEGER DEFAULT 0,
+              duration_sec REAL DEFAULT 0,
+              cover_url TEXT DEFAULT '',
+              isrc TEXT DEFAULT '',
+              is_explicit INTEGER DEFAULT 0,
+              source_url TEXT DEFAULT '',
+              job_id TEXT,
+              is_favorite INTEGER DEFAULT 0,
+              added_at INTEGER NOT NULL,
+              last_played_at INTEGER,
+              play_count INTEGER DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS playlists (
+              id TEXT PRIMARY KEY,
+              title TEXT NOT NULL,
+              description TEXT DEFAULT '',
+              cover_url TEXT DEFAULT '',
+              created_at INTEGER NOT NULL,
+              updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS playlist_tracks (
+              playlist_id TEXT NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
+              track_id TEXT NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+              position INTEGER NOT NULL,
+              added_at INTEGER NOT NULL,
+              PRIMARY KEY (playlist_id, track_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS source_mappings (
+              track_id TEXT PRIMARY KEY,
+              provider TEXT NOT NULL,
+              video_id TEXT DEFAULT '',
+              page_url TEXT NOT NULL,
+              stream_url TEXT DEFAULT '',
+              content_type TEXT DEFAULT '',
+              byte_len INTEGER DEFAULT 0,
+              duration_sec REAL DEFAULT 0,
+              score INTEGER DEFAULT 0,
+              pinned INTEGER DEFAULT 0,
+              expires_at INTEGER DEFAULT 0,
+              updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS audio_cache (
+              track_id TEXT PRIMARY KEY,
+              file_name TEXT NOT NULL,
+              content_type TEXT NOT NULL,
+              byte_len INTEGER NOT NULL,
+              duration_sec REAL DEFAULT 0,
+              last_accessed_at INTEGER NOT NULL,
+              pinned INTEGER DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS lyrics_cache (
+              track_id TEXT PRIMARY KEY,
+              synced_lrc TEXT,
+              plain_lyrics TEXT,
+              instrumental INTEGER DEFAULT 0,
+              status TEXT NOT NULL,
+              offset_ms INTEGER DEFAULT 0,
+              source TEXT DEFAULT 'lrclib',
+              updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS saved_tracks (
+              track_id TEXT PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+              saved_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS play_history (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              track_id TEXT NOT NULL,
+              played_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS search_history (
+              query TEXT PRIMARY KEY,
+              updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS followed_artists (
+              artist_id INTEGER PRIMARY KEY,
+              name TEXT NOT NULL,
+              picture_url TEXT DEFAULT '',
+              followed_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS saved_albums (
+              album_id INTEGER PRIMARY KEY,
+              title TEXT NOT NULL,
+              artist TEXT NOT NULL DEFAULT '',
+              artist_id INTEGER DEFAULT 0,
+              cover_url TEXT DEFAULT '',
+              release_date TEXT DEFAULT '',
+              saved_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS album_tracks (
+              album_id INTEGER NOT NULL REFERENCES saved_albums(album_id) ON DELETE CASCADE,
+              track_id TEXT NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+              disc_number INTEGER NOT NULL DEFAULT 1,
+              track_position INTEGER NOT NULL DEFAULT 0,
+              PRIMARY KEY (album_id, track_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS disliked_items (
+              item_key TEXT PRIMARY KEY,
+              kind TEXT NOT NULL,
+              track_id TEXT DEFAULT '',
+              artist_id INTEGER DEFAULT 0,
+              title TEXT DEFAULT '',
+              artist TEXT DEFAULT '',
+              created_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS sync_meta (
+              key TEXT PRIMARY KEY,
+              value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS sync_tombstones (
+              entity_key TEXT PRIMARY KEY,
+              collection TEXT NOT NULL,
+              doc_id TEXT NOT NULL,
+              deleted_at INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_tracks_fav ON tracks(is_favorite, added_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_play_history_at ON play_history(played_at DESC, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_playlist_tracks_pos ON playlist_tracks(playlist_id, position ASC);
+            CREATE INDEX IF NOT EXISTS idx_audio_cache_lru ON audio_cache(pinned, last_accessed_at ASC);
+            CREATE INDEX IF NOT EXISTS idx_album_tracks_order ON album_tracks(album_id, disc_number ASC, track_position ASC);
+            "#,
+        )?;
+
+        // Idempotent soft migrations for play_history behavioral columns
+        let mut hist_cols = HashSet::new();
+        {
+            let mut stmt = conn.prepare("PRAGMA table_info(play_history)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            for name in rows.flatten() {
+                hist_cols.insert(name);
+            }
+        }
+        if !hist_cols.contains("duration_played_sec") {
+            conn.execute_batch(
+                "ALTER TABLE play_history ADD COLUMN duration_played_sec REAL DEFAULT 0",
+            )?;
+        }
+        if !hist_cols.contains("track_duration_sec") {
+            conn.execute_batch(
+                "ALTER TABLE play_history ADD COLUMN track_duration_sec REAL DEFAULT 0",
+            )?;
+        }
+        if !hist_cols.contains("completion_ratio") {
+            conn.execute_batch(
+                "ALTER TABLE play_history ADD COLUMN completion_ratio REAL DEFAULT 0",
+            )?;
+        }
+        if !hist_cols.contains("outcome") {
+            conn.execute_batch(
+                "ALTER TABLE play_history ADD COLUMN outcome TEXT DEFAULT 'started'",
+            )?;
+        }
+
+        Ok(Self {
+            db_path,
+            conn: Mutex::new(conn),
+        })
+    }
+
+    pub fn linked_job_ids(&self) -> HashSet<String> {
+        let conn = self.conn.lock();
+        let mut out = HashSet::new();
+        if let Ok(mut stmt) =
+            conn.prepare("SELECT job_id FROM tracks WHERE job_id IS NOT NULL AND source = 'deezer'")
+        {
+            if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                for id in rows.flatten() {
+                    out.insert(id);
+                }
+            }
+        }
+        out
+    }
+
+    fn get_track_conn(conn: &Connection, id: &str) -> Option<Track> {
+        conn.query_row(
+            r#"
+            SELECT t.*, CASE WHEN ac.track_id IS NOT NULL THEN 1 ELSE 0 END AS is_cached
+            FROM tracks t
+            LEFT JOIN audio_cache ac ON ac.track_id = t.id
+            WHERE t.id = ?1
+            "#,
+            params![id],
+            hydrate_track,
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    pub fn get_track(&self, id: &str) -> Option<Track> {
+        let conn = self.conn.lock();
+        Self::get_track_conn(&conn, id)
+    }
+
+    pub fn upsert_track(&self, track: &Track) -> Result<Track> {
+        let conn = self.conn.lock();
+        let id = upsert_track_conn(&conn, track)?;
+        Self::get_track_conn(&conn, &id).ok_or_else(|| anyhow!("Failed to hydrate track"))
+    }
+
+    pub fn upsert_tracks(&self, tracks: &[Track]) -> Result<Vec<Track>> {
+        if tracks.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let mut ids = Vec::with_capacity(tracks.len());
+        for t in tracks {
+            ids.push(upsert_track_conn(&tx, t)?);
+        }
+        tx.commit()?;
+        Ok(ids
+            .into_iter()
+            .filter_map(|id| Self::get_track_conn(&conn, &id))
+            .collect())
+    }
+
+    pub fn set_track_job_id(&self, track_id: &str, job_id: Option<&str>) -> Option<Track> {
+        let conn = self.conn.lock();
+        let _ = conn.execute(
+            "UPDATE tracks SET job_id = ?1 WHERE id = ?2",
+            params![job_id, track_id],
+        );
+        Self::get_track_conn(&conn, track_id)
+    }
+
+    pub fn set_favorite(&self, track_id: &str, fav: bool) -> Option<Track> {
+        let conn = self.conn.lock();
+        let _ = conn.execute(
+            "UPDATE tracks SET is_favorite = ?1 WHERE id = ?2",
+            params![i64::from(fav), track_id],
+        );
+        let key = format!("favorites:{track_id}");
+        if fav {
+            let _ = conn.execute(
+                "DELETE FROM sync_tombstones WHERE entity_key = ?1",
+                params![key],
+            );
+        } else {
+            let _ = conn.execute(
+                "INSERT INTO sync_tombstones (entity_key, collection, doc_id, deleted_at) VALUES (?1, 'favorites', ?2, ?3) ON CONFLICT(entity_key) DO UPDATE SET deleted_at = excluded.deleted_at",
+                params![key, track_id, now_ms()],
+            );
+        }
+        Self::get_track_conn(&conn, track_id)
+    }
+
+    pub fn get_favorites(&self) -> Vec<Track> {
+        let conn = self.conn.lock();
+        let mut stmt = match conn.prepare(
+            r#"
+            SELECT t.*, CASE WHEN ac.track_id IS NOT NULL THEN 1 ELSE 0 END AS is_cached
+            FROM tracks t
+            LEFT JOIN audio_cache ac ON ac.track_id = t.id
+            WHERE t.is_favorite = 1
+            ORDER BY t.added_at DESC
+            "#,
+        ) {
+            Ok(s) => s,
+            Err(_) => return vec![],
+        };
+        stmt.query_map([], hydrate_track)
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn get_saved_tracks(&self) -> Vec<Track> {
+        let conn = self.conn.lock();
+        let mut stmt = match conn.prepare(
+            "SELECT t.*, CASE WHEN ac.track_id IS NOT NULL THEN 1 ELSE 0 END AS is_cached FROM saved_tracks s JOIN tracks t ON t.id=s.track_id LEFT JOIN audio_cache ac ON ac.track_id = t.id ORDER BY s.saved_at DESC",
+        ) {
+            Ok(s) => s,
+            Err(_) => return vec![],
+        };
+        stmt.query_map([], hydrate_track)
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn set_saved_track(&self, track: &Track, saved: bool) -> Result<()> {
+        let mut conn = self.conn.lock();
+        if saved {
+            let tx = conn.transaction()?;
+            let id = upsert_track_conn(&tx, track)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO saved_tracks(track_id,saved_at) VALUES (?1,?2)",
+                params![id, now_ms()],
+            )?;
+            tx.commit()?;
+        } else {
+            conn.execute(
+                "DELETE FROM saved_tracks WHERE track_id=?1",
+                params![track.id],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn get_playlist_conn(conn: &Connection, id: &str) -> Option<Playlist> {
+        let row = conn
+            .query_row(
+                "SELECT id, title, description, cover_url, created_at, updated_at FROM playlists WHERE id = ?1",
+                params![id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                        r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, i64>(5)?,
+                    ))
+                },
+            )
+            .optional()
+            .ok()
+            .flatten()?;
+        let mut stmt = conn
+            .prepare(
+                r#"
+                SELECT pt.playlist_id, pt.position, pt.added_at AS playlist_added_at, t.*,
+                       CASE WHEN ac.track_id IS NOT NULL THEN 1 ELSE 0 END AS is_cached
+                FROM playlist_tracks pt
+                JOIN tracks t ON t.id = pt.track_id
+                LEFT JOIN audio_cache ac ON ac.track_id = t.id
+                WHERE pt.playlist_id = ?1
+                ORDER BY pt.position ASC
+                "#,
+            )
+            .ok()?;
+        let tracks: Vec<Track> = stmt
+            .query_map(params![row.0], hydrate_track)
+            .ok()?
+            .flatten()
+            .collect();
+        Some(Playlist {
+            id: row.0,
+            title: row.1,
+            description: row.2,
+            cover_url: row.3,
+            created_at: row.4,
+            updated_at: row.5,
+            tracks,
+        })
+    }
+
+    pub fn get_playlist(&self, id: &str) -> Option<Playlist> {
+        let conn = self.conn.lock();
+        Self::get_playlist_conn(&conn, id)
+    }
+
+    pub fn get_playlists(&self) -> Vec<Playlist> {
+        let conn = self.conn.lock();
+        let rows: Vec<(String, String, String, String, i64, i64)> = {
+            let Ok(mut stmt) = conn.prepare(
+                "SELECT id, title, description, cover_url, created_at, updated_at FROM playlists ORDER BY updated_at DESC, created_at DESC",
+            ) else {
+                return vec![];
+            };
+            stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                    r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)?,
+                ))
+            })
+            .map(|it| it.flatten().collect())
+            .unwrap_or_default()
+        };
+
+        let mut by_playlist: HashMap<String, Vec<Track>> = HashMap::new();
+        if let Ok(mut stmt) = conn.prepare(
+            r#"
+            SELECT pt.playlist_id, pt.position, pt.added_at AS playlist_added_at, t.*,
+                   CASE WHEN ac.track_id IS NOT NULL THEN 1 ELSE 0 END AS is_cached
+            FROM playlist_tracks pt
+            JOIN tracks t ON t.id = pt.track_id
+            LEFT JOIN audio_cache ac ON ac.track_id = t.id
+            ORDER BY pt.playlist_id ASC, pt.position ASC
+            "#,
+        ) {
+            if let Ok(mapped) = stmt.query_map([], |r| {
+                let pid: String = r.get("playlist_id")?;
+                let track = hydrate_track(r)?;
+                Ok((pid, track))
+            }) {
+                for (pid, track) in mapped.flatten() {
+                    by_playlist.entry(pid).or_default().push(track);
+                }
+            }
+        }
+
+        rows.into_iter()
+            .map(|(id, title, description, cover_url, created_at, updated_at)| {
+                let tracks = by_playlist.remove(&id).unwrap_or_default();
+                Playlist {
+                    id,
+                    title,
+                    description,
+                    cover_url,
+                    created_at,
+                    updated_at,
+                    tracks,
+                }
+            })
+            .collect()
+    }
+
+    pub fn create_playlist(
+        &self,
+        requested_id: Option<&str>,
+        title: &str,
+        description: &str,
+        cover_url: &str,
+        tracks: &[Track],
+        track_ids: &[String],
+    ) -> Result<Playlist> {
+        let clean_title = title.trim();
+        if clean_title.is_empty() {
+            return Err(anyhow!("Playlist title is required"));
+        }
+        let id = match requested_id {
+            Some(req) if PLAYLIST_ID_RE.is_match(req) => req.to_string(),
+            _ => Uuid::new_v4().to_string(),
+        };
+        let now = now_ms();
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO playlists (id, title, description, cover_url, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![id, clean_title, description, cover_url, now, now],
+        )?;
+        tx.execute(
+            "DELETE FROM sync_tombstones WHERE entity_key = ?1",
+            params![format!("playlists:{id}")],
+        )?;
+        let mut ordered = Vec::new();
+        let mut seen = HashSet::new();
+        for t in tracks {
+            if let Ok(tid) = upsert_track_conn(&tx, t) {
+                if seen.insert(tid.clone()) {
+                    ordered.push(tid);
+                }
+            }
+        }
+        for tid in track_ids {
+            let s = tid.trim();
+            if !s.is_empty() && seen.insert(s.to_string()) {
+                ordered.push(s.to_string());
+            }
+        }
+        for (idx, tid) in ordered.iter().enumerate() {
+            tx.execute(
+                "INSERT OR IGNORE INTO playlist_tracks (playlist_id, track_id, position, added_at) VALUES (?1, ?2, ?3, ?4)",
+                params![id, tid, idx as i64, now],
+            )?;
+        }
+        tx.commit()?;
+        Self::get_playlist_conn(&conn, &id).ok_or_else(|| anyhow!("Failed to load created playlist"))
+    }
+
+    pub fn update_playlist(
+        &self,
+        id: &str,
+        title: Option<&str>,
+        description: Option<&str>,
+        cover_url: Option<&str>,
+    ) -> Option<Playlist> {
+        let conn = self.conn.lock();
+        let existing = Self::get_playlist_conn(&conn, id)?;
+        let next_title = match title {
+            Some(t) if !t.trim().is_empty() => t.trim().to_string(),
+            _ => existing.title,
+        };
+        let next_desc = description
+            .map(|s| s.to_string())
+            .unwrap_or(existing.description);
+        let next_cover = cover_url
+            .map(|s| s.to_string())
+            .unwrap_or(existing.cover_url);
+        let _ = conn.execute(
+            "UPDATE playlists SET title = ?1, description = ?2, cover_url = ?3, updated_at = ?4 WHERE id = ?5",
+            params![next_title, next_desc, next_cover, now_ms(), id],
+        );
+        Self::get_playlist_conn(&conn, id)
+    }
+
+    pub fn delete_playlist(&self, id: &str) -> bool {
+        let conn = self.conn.lock();
+        let changes = conn
+            .execute("DELETE FROM playlists WHERE id = ?1", params![id])
+            .unwrap_or(0);
+        if changes > 0 {
+            let _ = conn.execute(
+                "INSERT INTO sync_tombstones (entity_key, collection, doc_id, deleted_at) VALUES (?1, 'playlists', ?2, ?3) ON CONFLICT(entity_key) DO UPDATE SET deleted_at = excluded.deleted_at",
+                params![format!("playlists:{id}"), id, now_ms()],
+            );
+        }
+        changes > 0
+    }
+
+    pub fn add_track_to_playlist(
+        &self,
+        playlist_id: &str,
+        track: Option<&Track>,
+        track_id_str: Option<&str>,
+    ) -> Result<Option<Playlist>> {
+        let mut conn = self.conn.lock();
+        if Self::get_playlist_conn(&conn, playlist_id).is_none() {
+            return Ok(None);
+        }
+        let now = now_ms();
+        let tx = conn.transaction()?;
+        let tid = if let Some(t) = track {
+            upsert_track_conn(&tx, t)?
+        } else if let Some(s) = track_id_str {
+            s.to_string()
+        } else {
+            return Err(anyhow!("Track is required"));
+        };
+        let max_pos: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(position), -1) FROM playlist_tracks WHERE playlist_id = ?1",
+            params![playlist_id],
+            |r| r.get(0),
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO playlist_tracks (playlist_id, track_id, position, added_at) VALUES (?1, ?2, ?3, ?4)",
+            params![playlist_id, tid, max_pos + 1, now],
+        )?;
+        tx.execute(
+            "UPDATE playlists SET updated_at = ?1 WHERE id = ?2",
+            params![now, playlist_id],
+        )?;
+        tx.commit()?;
+        Ok(Self::get_playlist_conn(&conn, playlist_id))
+    }
+
+    pub fn remove_track_from_playlist(&self, playlist_id: &str, track_id: &str) -> Option<Playlist> {
+        let conn = self.conn.lock();
+        Self::get_playlist_conn(&conn, playlist_id)?;
+        let changes = conn
+            .execute(
+                "DELETE FROM playlist_tracks WHERE playlist_id = ?1 AND track_id = ?2",
+                params![playlist_id, track_id],
+            )
+            .unwrap_or(0);
+        if changes > 0 {
+            let _ = conn.execute(
+                "UPDATE playlists SET updated_at = ?1 WHERE id = ?2",
+                params![now_ms(), playlist_id],
+            );
+        }
+        Self::get_playlist_conn(&conn, playlist_id)
+    }
+
+    pub fn move_playlist_track(
+        &self,
+        playlist_id: &str,
+        track_id: &str,
+        target_id: &str,
+    ) -> Option<Playlist> {
+        let mut conn = self.conn.lock();
+        Self::get_playlist_conn(&conn, playlist_id)?;
+        let mut ids: Vec<String> = {
+            let mut stmt = conn
+                .prepare("SELECT track_id FROM playlist_tracks WHERE playlist_id=?1 ORDER BY position")
+                .ok()?;
+            let res = stmt
+                .query_map(params![playlist_id], |r| r.get(0))
+                .ok()?
+                .flatten()
+                .collect();
+            res
+        };
+        let from = ids.iter().position(|x| x == track_id)?;
+        let to = ids.iter().position(|x| x == target_id)?;
+        if from != to {
+            let item = ids.remove(from);
+            ids.insert(to, item);
+            let tx = conn.transaction().ok()?;
+            for (idx, tid) in ids.iter().enumerate() {
+                let _ = tx.execute(
+                    "UPDATE playlist_tracks SET position=?1 WHERE playlist_id=?2 AND track_id=?3",
+                    params![idx as i64, playlist_id, tid],
+                );
+            }
+            let _ = tx.execute(
+                "UPDATE playlists SET updated_at = ?1 WHERE id = ?2",
+                params![now_ms(), playlist_id],
+            );
+            tx.commit().ok()?;
+        }
+        Self::get_playlist_conn(&conn, playlist_id)
+    }
+
+    pub fn reorder_playlist_tracks(
+        &self,
+        playlist_id: &str,
+        ordered_ids: &[String],
+    ) -> Option<Playlist> {
+        let mut conn = self.conn.lock();
+        Self::get_playlist_conn(&conn, playlist_id)?;
+        let current_ids: Vec<String> = {
+            let mut stmt = conn
+                .prepare("SELECT track_id FROM playlist_tracks WHERE playlist_id=?1 ORDER BY position")
+                .ok()?;
+            let res = stmt
+                .query_map(params![playlist_id], |r| r.get(0))
+                .ok()?
+                .flatten()
+                .collect();
+            res
+        };
+        let current_set: HashSet<&str> = current_ids.iter().map(|s| s.as_str()).collect();
+        let mut next_ids = Vec::with_capacity(current_ids.len());
+        let mut seen = HashSet::new();
+        for raw_id in ordered_ids {
+            if current_set.contains(raw_id.as_str()) && seen.insert(raw_id.clone()) {
+                next_ids.push(raw_id.clone());
+            }
+        }
+        for id in &current_ids {
+            if seen.insert(id.clone()) {
+                next_ids.push(id.clone());
+            }
+        }
+        let tx = conn.transaction().ok()?;
+        for (idx, tid) in next_ids.iter().enumerate() {
+            let _ = tx.execute(
+                "UPDATE playlist_tracks SET position=?1 WHERE playlist_id=?2 AND track_id=?3",
+                params![idx as i64, playlist_id, tid],
+            );
+        }
+        let _ = tx.execute(
+            "UPDATE playlists SET updated_at = ?1 WHERE id = ?2",
+            params![now_ms(), playlist_id],
+        );
+        tx.commit().ok()?;
+        Self::get_playlist_conn(&conn, playlist_id)
+    }
+
+    pub fn duplicate_playlist(&self, playlist_id: &str) -> Result<Option<Playlist>> {
+        let Some(source) = self.get_playlist(playlist_id) else {
+            return Ok(None);
+        };
+        let ids: Vec<String> = source.tracks.iter().map(|t| t.id.clone()).collect();
+        let created = self.create_playlist(
+            None,
+            &format!("{} (копия)", source.title),
+            &source.description,
+            &source.cover_url,
+            &[],
+            &ids,
+        )?;
+        Ok(Some(created))
+    }
+
+    pub fn get_followed_artists(&self) -> Vec<FollowedArtist> {
+        let conn = self.conn.lock();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT artist_id, name, picture_url, followed_at FROM followed_artists ORDER BY followed_at DESC",
+        ) else {
+            return vec![];
+        };
+        stmt.query_map([], |r| {
+            Ok(FollowedArtist {
+                artist_id: r.get(0)?,
+                name: r.get(1)?,
+                picture_url: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                followed_at: r.get(3)?,
+            })
+        })
+        .map(|it| it.flatten().collect())
+        .unwrap_or_default()
+    }
+
+    pub fn follow_artist(
+        &self,
+        artist_id: i64,
+        name: &str,
+        picture_url: &str,
+        followed_at: Option<i64>,
+    ) -> Result<FollowedArtist> {
+        if artist_id <= 0 {
+            return Err(anyhow!("artist_id is required"));
+        }
+        let clean_name = if name.trim().is_empty() {
+            format!("Artist #{artist_id}")
+        } else {
+            name.trim().to_string()
+        };
+        let now = followed_at.filter(|&v| v > 0).unwrap_or_else(now_ms);
+        let conn = self.conn.lock();
+        conn.execute(
+            r#"
+            INSERT INTO followed_artists (artist_id, name, picture_url, followed_at)
+            VALUES (?1, ?2, ?3, ?4)
+            ON CONFLICT(artist_id) DO UPDATE SET
+              name = excluded.name,
+              picture_url = CASE WHEN excluded.picture_url != '' THEN excluded.picture_url ELSE followed_artists.picture_url END
+            "#,
+            params![artist_id, clean_name, picture_url, now],
+        )?;
+        let _ = conn.execute(
+            "DELETE FROM sync_tombstones WHERE entity_key = ?1",
+            params![format!("followedArtists:{artist_id}")],
+        );
+        Ok(FollowedArtist {
+            artist_id,
+            name: clean_name,
+            picture_url: picture_url.to_string(),
+            followed_at: now,
+        })
+    }
+
+    pub fn unfollow_artist(&self, artist_id: i64) -> bool {
+        let conn = self.conn.lock();
+        let changes = conn
+            .execute(
+                "DELETE FROM followed_artists WHERE artist_id = ?1",
+                params![artist_id],
+            )
+            .unwrap_or(0);
+        if changes > 0 {
+            let _ = conn.execute(
+                "INSERT INTO sync_tombstones (entity_key, collection, doc_id, deleted_at) VALUES (?1, 'followedArtists', ?2, ?3) ON CONFLICT(entity_key) DO UPDATE SET deleted_at = excluded.deleted_at",
+                params![format!("followedArtists:{artist_id}"), artist_id.to_string(), now_ms()],
+            );
+        }
+        changes > 0
+    }
+
+    pub fn get_saved_albums(&self) -> Vec<SavedAlbum> {
+        let conn = self.conn.lock();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT album_id, title, artist, artist_id, cover_url, release_date, saved_at FROM saved_albums ORDER BY saved_at DESC",
+        ) else {
+            return vec![];
+        };
+        stmt.query_map([], |r| {
+            Ok(SavedAlbum {
+                album_id: r.get(0)?,
+                id: None,
+                title: r.get(1)?,
+                artist: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                artist_id: r.get::<_, Option<i64>>(3)?.unwrap_or(0),
+                cover_url: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                release_date: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                saved_at: r.get(6)?,
+            })
+        })
+        .map(|it| it.flatten().collect())
+        .unwrap_or_default()
+    }
+
+    pub fn get_saved_album(&self, album_id: i64) -> Option<SavedAlbum> {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT album_id, title, artist, artist_id, cover_url, release_date, saved_at FROM saved_albums WHERE album_id = ?1",
+            params![album_id],
+            |r| {
+                let aid: i64 = r.get(0)?;
+                Ok(SavedAlbum {
+                    album_id: aid,
+                    id: Some(aid),
+                    title: r.get(1)?,
+                    artist: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                    artist_id: r.get::<_, Option<i64>>(3)?.unwrap_or(0),
+                    cover_url: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                    release_date: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                    saved_at: r.get(6)?,
+                })
+            },
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    pub fn save_album(
+        &self,
+        album_id: i64,
+        title: &str,
+        artist: &str,
+        artist_id: i64,
+        cover_url: &str,
+        release_date: &str,
+        saved_at: Option<i64>,
+    ) -> Result<SavedAlbum> {
+        if album_id <= 0 {
+            return Err(anyhow!("album_id is required"));
+        }
+        let clean_title = if title.trim().is_empty() {
+            format!("Album #{album_id}")
+        } else {
+            title.trim().to_string()
+        };
+        let now = saved_at.filter(|&v| v > 0).unwrap_or_else(now_ms);
+        let conn = self.conn.lock();
+        conn.execute(
+            r#"
+            INSERT INTO saved_albums (album_id, title, artist, artist_id, cover_url, release_date, saved_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            ON CONFLICT(album_id) DO UPDATE SET
+              title = excluded.title,
+              artist = CASE WHEN excluded.artist != '' THEN excluded.artist ELSE saved_albums.artist END,
+              artist_id = CASE WHEN excluded.artist_id > 0 THEN excluded.artist_id ELSE saved_albums.artist_id END,
+              cover_url = CASE WHEN excluded.cover_url != '' THEN excluded.cover_url ELSE saved_albums.cover_url END,
+              release_date = CASE WHEN excluded.release_date != '' THEN excluded.release_date ELSE saved_albums.release_date END
+            "#,
+            params![album_id, clean_title, artist, artist_id, cover_url, release_date, now],
+        )?;
+        let _ = conn.execute(
+            "DELETE FROM sync_tombstones WHERE entity_key = ?1",
+            params![format!("savedAlbums:{album_id}")],
+        );
+        Ok(SavedAlbum {
+            album_id,
+            id: None,
+            title: clean_title,
+            artist: artist.to_string(),
+            artist_id,
+            cover_url: cover_url.to_string(),
+            release_date: release_date.to_string(),
+            saved_at: now,
+        })
+    }
+
+    pub fn set_album_tracks(&self, album_id: i64, tracks: &[Track]) -> Vec<Track> {
+        if album_id <= 0 {
+            return vec![];
+        }
+        let saved = match self.get_saved_album(album_id) {
+            Some(a) => a,
+            None => return vec![],
+        };
+        {
+            let mut conn = self.conn.lock();
+            if let Ok(tx) = conn.transaction() {
+                let _ = tx.execute(
+                    "DELETE FROM album_tracks WHERE album_id = ?1",
+                    params![album_id],
+                );
+                for (idx, t) in tracks.iter().enumerate() {
+                    if t.id.is_empty() && t.deezer_id <= 0 {
+                        continue;
+                    }
+                    let mut copy = t.clone();
+                    if copy.album_id <= 0 {
+                        copy.album_id = album_id;
+                    }
+                    if copy.album.is_empty() {
+                        copy.album = saved.title.clone();
+                    }
+                    if copy.cover_url.is_empty() {
+                        copy.cover_url = saved.cover_url.clone();
+                    }
+                    if let Ok(tid) = upsert_track_conn(&tx, &copy) {
+                        let disc = copy.disc_number.unwrap_or(1).max(1);
+                        let pos = copy
+                            .track_position
+                            .filter(|&p| p > 0)
+                            .unwrap_or((idx + 1) as i64);
+                        let _ = tx.execute(
+                            r#"
+                            INSERT INTO album_tracks (album_id, track_id, disc_number, track_position)
+                            VALUES (?1, ?2, ?3, ?4)
+                            ON CONFLICT(album_id, track_id) DO UPDATE SET
+                              disc_number = excluded.disc_number,
+                              track_position = excluded.track_position
+                            "#,
+                            params![album_id, tid, disc, pos],
+                        );
+                    }
+                }
+                let _ = tx.commit();
+            };
+        }
+        self.get_album_tracks(album_id)
+    }
+
+    pub fn get_album_tracks(&self, album_id: i64) -> Vec<Track> {
+        let conn = self.conn.lock();
+        let ordered: Vec<Track> = conn
+            .prepare(
+                r#"
+                SELECT at.disc_number, at.track_position, t.*,
+                       CASE WHEN ac.track_id IS NOT NULL THEN 1 ELSE 0 END AS is_cached,
+                       CASE WHEN ac.pinned = 1 THEN 1 ELSE 0 END AS is_pinned_cache
+                FROM album_tracks at
+                JOIN tracks t ON t.id = at.track_id
+                LEFT JOIN audio_cache ac ON ac.track_id = t.id
+                WHERE at.album_id = ?1
+                ORDER BY at.disc_number ASC, at.track_position ASC
+                "#,
+            )
+            .and_then(|mut s| {
+                Ok(s.query_map(params![album_id], hydrate_track)?
+                    .flatten()
+                    .collect())
+            })
+            .unwrap_or_default();
+        if !ordered.is_empty() {
+            return ordered;
+        }
+        conn.prepare(
+            r#"
+            SELECT t.*,
+                   CASE WHEN ac.track_id IS NOT NULL THEN 1 ELSE 0 END AS is_cached,
+                   CASE WHEN ac.pinned = 1 THEN 1 ELSE 0 END AS is_pinned_cache
+            FROM tracks t
+            LEFT JOIN audio_cache ac ON ac.track_id = t.id
+            WHERE t.album_id = ?1
+            ORDER BY t.added_at ASC, t.rowid ASC
+            "#,
+        )
+        .and_then(|mut s| {
+            Ok(s.query_map(params![album_id], hydrate_track)?
+                .flatten()
+                .collect())
+        })
+        .unwrap_or_default()
+    }
+
+    pub fn unsave_album(&self, album_id: i64) -> bool {
+        let conn = self.conn.lock();
+        let changes = conn
+            .execute(
+                "DELETE FROM saved_albums WHERE album_id = ?1",
+                params![album_id],
+            )
+            .unwrap_or(0);
+        if changes > 0 {
+            let _ = conn.execute(
+                "INSERT INTO sync_tombstones (entity_key, collection, doc_id, deleted_at) VALUES (?1, 'savedAlbums', ?2, ?3) ON CONFLICT(entity_key) DO UPDATE SET deleted_at = excluded.deleted_at",
+                params![format!("savedAlbums:{album_id}"), album_id.to_string(), now_ms()],
+            );
+        }
+        changes > 0
+    }
+
+    fn sanitize_play_meta(meta: &PlayMeta, fallback_dur: f64) -> (f64, f64, f64, String) {
+        let dur_played = meta.duration_played_sec.max(0.0);
+        let track_dur = if meta.track_duration_sec > 0.0 {
+            meta.track_duration_sec
+        } else {
+            fallback_dur.max(0.0)
+        };
+        let ratio = match meta.completion_ratio {
+            Some(r) if r.is_finite() => r.clamp(0.0, 1.0),
+            _ if track_dur > 0.0 => (dur_played / track_dur).clamp(0.0, 1.0),
+            _ => 0.0,
+        };
+        let outcome = match meta.outcome.as_deref() {
+            Some(o @ ("started" | "early_skip" | "mid_skip" | "played" | "completed")) => {
+                o.to_string()
+            }
+            _ => "started".to_string(),
+        };
+        (dur_played, track_dur, ratio, outcome)
+    }
+
+    pub fn record_play(
+        &self,
+        track: Option<&Track>,
+        track_id: Option<&str>,
+        meta: &PlayMeta,
+    ) -> Result<Option<Track>> {
+        let now = now_ms();
+        let fallback_dur = track.map(|t| t.duration_sec).unwrap_or(0.0);
+        let (dur_played, track_dur, ratio, outcome) = Self::sanitize_play_meta(meta, fallback_dur);
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let tid = if let Some(t) = track {
+            upsert_track_conn(&tx, t)?
+        } else if let Some(id) = track_id {
+            id.to_string()
+        } else {
+            return Err(anyhow!("Track is required"));
+        };
+        tx.execute(
+            "UPDATE tracks SET last_played_at = ?1, play_count = play_count + 1 WHERE id = ?2",
+            params![now, tid],
+        )?;
+        tx.execute(
+            "INSERT INTO play_history (track_id, played_at, duration_played_sec, track_duration_sec, completion_ratio, outcome) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![tid, now, dur_played, track_dur, ratio, outcome],
+        )?;
+        tx.commit()?;
+        Ok(Self::get_track_conn(&conn, &tid))
+    }
+
+    pub fn record_play_outcome(
+        &self,
+        track: Option<&Track>,
+        track_id: Option<&str>,
+        meta: &PlayMeta,
+    ) -> Result<Option<Track>> {
+        let now = now_ms();
+        let fallback_dur = track.map(|t| t.duration_sec).unwrap_or(0.0);
+        let (dur_played, track_dur, ratio, outcome) = Self::sanitize_play_meta(meta, fallback_dur);
+        let conn = self.conn.lock();
+        let tid = if let Some(t) = track {
+            if t.id.is_empty() && t.deezer_id <= 0 {
+                return Ok(None);
+            }
+            upsert_track_conn(&conn, t)?
+        } else if let Some(id) = track_id {
+            if id.is_empty() {
+                return Ok(None);
+            }
+            id.to_string()
+        } else {
+            return Ok(None);
+        };
+        let latest: Option<(i64, i64, String)> = conn
+            .query_row(
+                "SELECT id, played_at, outcome FROM play_history WHERE track_id = ?1 ORDER BY id DESC LIMIT 1",
+                params![tid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, Option<String>>(2)?.unwrap_or_else(|| "started".into()))),
+            )
+            .optional()?;
+        if let Some((hid, played_at, prev_outcome)) = latest {
+            if now - played_at < 30 * 60 * 1000 && prev_outcome == "started" {
+                conn.execute(
+                    "UPDATE play_history SET duration_played_sec = ?1, track_duration_sec = ?2, completion_ratio = ?3, outcome = ?4 WHERE id = ?5",
+                    params![dur_played, track_dur, ratio, outcome, hid],
+                )?;
+                return Ok(Self::get_track_conn(&conn, &tid));
+            }
+        }
+        conn.execute(
+            "INSERT INTO play_history (track_id, played_at, duration_played_sec, track_duration_sec, completion_ratio, outcome) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![tid, now, dur_played, track_dur, ratio, outcome],
+        )?;
+        Ok(Self::get_track_conn(&conn, &tid))
+    }
+
+    pub fn get_history(&self, limit: i64) -> Vec<HistoryEntry> {
+        let safe_limit = limit.clamp(1, 500);
+        let conn = self.conn.lock();
+        let Ok(mut stmt) = conn.prepare(
+            r#"
+            SELECT ph.id AS history_id, ph.played_at,
+                   ph.duration_played_sec, ph.track_duration_sec, ph.completion_ratio, ph.outcome, t.*,
+                   CASE WHEN ac.track_id IS NOT NULL THEN 1 ELSE 0 END AS is_cached
+            FROM play_history ph
+            JOIN tracks t ON t.id = ph.track_id
+            LEFT JOIN audio_cache ac ON ac.track_id = t.id
+            ORDER BY ph.played_at DESC, ph.id DESC
+            LIMIT ?1
+            "#,
+        ) else {
+            return vec![];
+        };
+        stmt.query_map(params![safe_limit], |r| {
+            let track = hydrate_track(r)?;
+            Ok(HistoryEntry {
+                track,
+                history_id: r.get("history_id")?,
+                played_at: r.get("played_at")?,
+                duration_played_sec: r.get::<_, Option<f64>>("duration_played_sec")?.unwrap_or(0.0),
+                track_duration_sec: r.get::<_, Option<f64>>("track_duration_sec")?.unwrap_or(0.0),
+                completion_ratio: r.get::<_, Option<f64>>("completion_ratio")?.unwrap_or(0.0),
+                outcome: r
+                    .get::<_, Option<String>>("outcome")?
+                    .unwrap_or_else(|| "started".to_string()),
+            })
+        })
+        .map(|it| it.flatten().collect())
+        .unwrap_or_default()
+    }
+
+    pub fn clear_history(&self) {
+        let mut conn = self.conn.lock();
+        if let Ok(tx) = conn.transaction() {
+            let _ = tx.execute("DELETE FROM play_history", []);
+            let _ = tx.execute(
+                "UPDATE tracks SET last_played_at=NULL, play_count=0 WHERE last_played_at IS NOT NULL OR play_count<>0",
+                [],
+            );
+            let _ = tx.commit();
+        };
+    }
+
+    pub fn get_dislikes(&self) -> Vec<DislikedItem> {
+        let conn = self.conn.lock();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT item_key, kind, track_id, artist_id, title, artist, created_at FROM disliked_items ORDER BY created_at DESC",
+        ) else {
+            return vec![];
+        };
+        stmt.query_map([], |r| {
+            Ok(DislikedItem {
+                item_key: r.get(0)?,
+                kind: r.get(1)?,
+                track_id: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                artist_id: r.get::<_, Option<i64>>(3)?.unwrap_or(0),
+                title: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                artist: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                created_at: r.get(6)?,
+            })
+        })
+        .map(|it| it.flatten().collect())
+        .unwrap_or_default()
+    }
+
+    pub fn dislike_track(
+        &self,
+        id: &str,
+        title: &str,
+        artist: &str,
+        artist_id: i64,
+    ) -> Result<DislikedItem> {
+        let id = id.trim();
+        if id.is_empty() {
+            return Err(anyhow!("Track id is required"));
+        }
+        let key = format!("track:{id}");
+        let now = now_ms();
+        let conn = self.conn.lock();
+        conn.execute(
+            r#"
+            INSERT INTO disliked_items (item_key, kind, track_id, artist_id, title, artist, created_at)
+            VALUES (?1, 'track', ?2, ?3, ?4, ?5, ?6)
+            ON CONFLICT(item_key) DO UPDATE SET
+              title = CASE WHEN excluded.title != '' THEN excluded.title ELSE disliked_items.title END,
+              artist = CASE WHEN excluded.artist != '' THEN excluded.artist ELSE disliked_items.artist END,
+              created_at = excluded.created_at
+            "#,
+            params![key, id, artist_id, title, artist, now],
+        )?;
+        let _ = conn.execute(
+            "DELETE FROM sync_tombstones WHERE entity_key = ?1",
+            params![format!("dislikes:{key}")],
+        );
+        Ok(DislikedItem {
+            item_key: key,
+            kind: "track".to_string(),
+            track_id: id.to_string(),
+            artist_id,
+            title: title.to_string(),
+            artist: artist.to_string(),
+            created_at: now,
+        })
+    }
+
+    pub fn dislike_artist(&self, artist_id: i64, name: &str) -> Result<DislikedItem> {
+        if artist_id <= 0 {
+            return Err(anyhow!("artist_id is required"));
+        }
+        let key = format!("artist:{artist_id}");
+        let now = now_ms();
+        let display = if name.trim().is_empty() {
+            format!("Artist #{artist_id}")
+        } else {
+            name.trim().to_string()
+        };
+        let conn = self.conn.lock();
+        conn.execute(
+            r#"
+            INSERT INTO disliked_items (item_key, kind, track_id, artist_id, title, artist, created_at)
+            VALUES (?1, 'artist', '', ?2, '', ?3, ?4)
+            ON CONFLICT(item_key) DO UPDATE SET
+              artist = CASE WHEN excluded.artist != '' THEN excluded.artist ELSE disliked_items.artist END,
+              created_at = excluded.created_at
+            "#,
+            params![key, artist_id, display, now],
+        )?;
+        let _ = conn.execute(
+            "DELETE FROM sync_tombstones WHERE entity_key = ?1",
+            params![format!("dislikes:{key}")],
+        );
+        Ok(DislikedItem {
+            item_key: key,
+            kind: "artist".to_string(),
+            track_id: String::new(),
+            artist_id,
+            title: String::new(),
+            artist: display,
+            created_at: now,
+        })
+    }
+
+    pub fn remove_dislike(&self, item_key: &str) -> bool {
+        let key = item_key.trim();
+        let conn = self.conn.lock();
+        let changes = conn
+            .execute(
+                "DELETE FROM disliked_items WHERE item_key = ?1",
+                params![key],
+            )
+            .unwrap_or(0);
+        if changes > 0 {
+            let _ = conn.execute(
+                "INSERT INTO sync_tombstones (entity_key, collection, doc_id, deleted_at) VALUES (?1, 'dislikes', ?2, ?3) ON CONFLICT(entity_key) DO UPDATE SET deleted_at = excluded.deleted_at",
+                params![format!("dislikes:{key}"), key, now_ms()],
+            );
+        }
+        changes > 0
+    }
+
+    pub fn record_tombstone(&self, collection: &str, doc_id: &str, deleted_at: i64) {
+        let conn = self.conn.lock();
+        let key = format!("{collection}:{doc_id}");
+        let _ = conn.execute(
+            "INSERT INTO sync_tombstones (entity_key, collection, doc_id, deleted_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(entity_key) DO UPDATE SET deleted_at = excluded.deleted_at",
+            params![key, collection, doc_id, deleted_at],
+        );
+    }
+
+    pub fn clear_tombstone(&self, collection: &str, doc_id: &str) {
+        let conn = self.conn.lock();
+        let _ = conn.execute(
+            "DELETE FROM sync_tombstones WHERE entity_key = ?1",
+            params![format!("{collection}:{doc_id}")],
+        );
+    }
+
+    pub fn get_tombstones(&self) -> Vec<Tombstone> {
+        let conn = self.conn.lock();
+        let Ok(mut stmt) =
+            conn.prepare("SELECT entity_key, collection, doc_id, deleted_at FROM sync_tombstones")
+        else {
+            return vec![];
+        };
+        stmt.query_map([], |r| {
+            Ok(Tombstone {
+                entity_key: r.get(0)?,
+                collection: r.get(1)?,
+                doc_id: r.get(2)?,
+                deleted_at: r.get(3)?,
+            })
+        })
+        .map(|it| it.flatten().collect())
+        .unwrap_or_default()
+    }
+
+    pub fn get_sync_meta(&self, key: &str) -> Option<String> {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT value FROM sync_meta WHERE key = ?1",
+            params![key],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    pub fn set_sync_meta(&self, key: &str, value: &str) {
+        let conn = self.conn.lock();
+        let _ = conn.execute(
+            "INSERT INTO sync_meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        );
+    }
+
+    pub fn record_search(&self, query: &str) {
+        let q = query.trim();
+        if q.is_empty() {
+            return;
+        }
+        let conn = self.conn.lock();
+        let _ = conn.execute(
+            "INSERT INTO search_history (query, updated_at) VALUES (?1, ?2) ON CONFLICT(query) DO UPDATE SET updated_at = excluded.updated_at",
+            params![q, now_ms()],
+        );
+    }
+
+    pub fn get_search_history(&self, limit: i64) -> Vec<SearchHistoryEntry> {
+        let safe_limit = limit.clamp(1, 100);
+        let conn = self.conn.lock();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT query, updated_at FROM search_history ORDER BY updated_at DESC LIMIT ?1",
+        ) else {
+            return vec![];
+        };
+        stmt.query_map(params![safe_limit], |r| {
+            Ok(SearchHistoryEntry {
+                query: r.get(0)?,
+                updated_at: r.get(1)?,
+            })
+        })
+        .map(|it| it.flatten().collect())
+        .unwrap_or_default()
+    }
+
+    pub fn remove_search_history(&self, query: &str) -> bool {
+        let conn = self.conn.lock();
+        conn.execute(
+            "DELETE FROM search_history WHERE query = ?1",
+            params![query.trim()],
+        )
+        .unwrap_or(0)
+            > 0
+    }
+
+    pub fn clear_search_history(&self) {
+        let conn = self.conn.lock();
+        let _ = conn.execute("DELETE FROM search_history", []);
+    }
+
+    pub fn get_mapping(&self, track_id: &str) -> Option<SourceMapping> {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT track_id, provider, video_id, page_url, stream_url, content_type, byte_len, duration_sec, score, pinned, expires_at, updated_at FROM source_mappings WHERE track_id = ?1",
+            params![track_id],
+            |r| {
+                Ok(SourceMapping {
+                    track_id: r.get(0)?,
+                    provider: r.get(1)?,
+                    video_id: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                    page_url: r.get(3)?,
+                    stream_url: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                    content_type: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                    byte_len: r.get::<_, Option<i64>>(6)?.unwrap_or(0),
+                    duration_sec: r.get::<_, Option<f64>>(7)?.unwrap_or(0.0),
+                    score: r.get::<_, Option<i64>>(8)?.unwrap_or(0),
+                    pinned: r.get::<_, Option<i64>>(9)?.unwrap_or(0) != 0,
+                    expires_at: r.get::<_, Option<i64>>(10)?.unwrap_or(0),
+                    updated_at: r.get::<_, Option<i64>>(11)?.unwrap_or(0),
+                })
+            },
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    pub fn save_mapping(&self, m: &SourceMapping) -> SourceMapping {
+        let updated = if m.updated_at > 0 { m.updated_at } else { now_ms() };
+        let conn = self.conn.lock();
+        let _ = conn.execute(
+            r#"
+            INSERT INTO source_mappings (
+              track_id, provider, video_id, page_url, stream_url, content_type,
+              byte_len, duration_sec, score, pinned, expires_at, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+            ON CONFLICT(track_id) DO UPDATE SET
+              provider = excluded.provider,
+              video_id = excluded.video_id,
+              page_url = excluded.page_url,
+              stream_url = excluded.stream_url,
+              content_type = excluded.content_type,
+              byte_len = excluded.byte_len,
+              duration_sec = excluded.duration_sec,
+              score = excluded.score,
+              pinned = excluded.pinned,
+              expires_at = excluded.expires_at,
+              updated_at = excluded.updated_at
+            "#,
+            params![
+                m.track_id,
+                m.provider,
+                m.video_id,
+                m.page_url,
+                m.stream_url,
+                m.content_type,
+                m.byte_len,
+                m.duration_sec,
+                m.score,
+                i64::from(m.pinned),
+                m.expires_at,
+                updated,
+            ],
+        );
+        drop(conn);
+        self.get_mapping(&m.track_id).unwrap_or_else(|| m.clone())
+    }
+
+    pub fn delete_mapping(&self, track_id: &str) -> bool {
+        let conn = self.conn.lock();
+        conn.execute(
+            "DELETE FROM source_mappings WHERE track_id = ?1",
+            params![track_id],
+        )
+        .unwrap_or(0)
+            > 0
+    }
+
+    pub fn get_audio_cache(&self, track_id: &str) -> Option<AudioCacheEntry> {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT track_id, file_name, content_type, byte_len, duration_sec, last_accessed_at, pinned FROM audio_cache WHERE track_id = ?1",
+            params![track_id],
+            |r| {
+                Ok(AudioCacheEntry {
+                    track_id: r.get(0)?,
+                    file_name: r.get(1)?,
+                    content_type: r.get(2)?,
+                    byte_len: r.get::<_, Option<i64>>(3)?.unwrap_or(0),
+                    duration_sec: r.get::<_, Option<f64>>(4)?.unwrap_or(0.0),
+                    last_accessed_at: r.get::<_, Option<i64>>(5)?.unwrap_or(0),
+                    pinned: r.get::<_, Option<i64>>(6)?.unwrap_or(0) != 0,
+                })
+            },
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    pub fn touch_audio_cache(&self, track_id: &str) {
+        let conn = self.conn.lock();
+        let _ = conn.execute(
+            "UPDATE audio_cache SET last_accessed_at = ?1 WHERE track_id = ?2",
+            params![now_ms(), track_id],
+        );
+    }
+
+    pub fn save_audio_cache(&self, entry: &AudioCacheEntry) -> AudioCacheEntry {
+        let accessed = if entry.last_accessed_at > 0 {
+            entry.last_accessed_at
+        } else {
+            now_ms()
+        };
+        let conn = self.conn.lock();
+        let _ = conn.execute(
+            r#"
+            INSERT INTO audio_cache (
+              track_id, file_name, content_type, byte_len, duration_sec, last_accessed_at, pinned
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            ON CONFLICT(track_id) DO UPDATE SET
+              file_name = excluded.file_name,
+              content_type = excluded.content_type,
+              byte_len = excluded.byte_len,
+              duration_sec = excluded.duration_sec,
+              last_accessed_at = excluded.last_accessed_at,
+              pinned = excluded.pinned
+            "#,
+            params![
+                entry.track_id,
+                entry.file_name,
+                entry.content_type,
+                entry.byte_len,
+                entry.duration_sec,
+                accessed,
+                i64::from(entry.pinned),
+            ],
+        );
+        drop(conn);
+        self.get_audio_cache(&entry.track_id)
+            .unwrap_or_else(|| entry.clone())
+    }
+
+    pub fn delete_audio_cache(&self, track_id: &str) -> bool {
+        let conn = self.conn.lock();
+        conn.execute(
+            "DELETE FROM audio_cache WHERE track_id = ?1",
+            params![track_id],
+        )
+        .unwrap_or(0)
+            > 0
+    }
+
+    pub fn list_audio_cache_lru(&self) -> Vec<AudioCacheEntry> {
+        let conn = self.conn.lock();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT track_id, file_name, content_type, byte_len, duration_sec, last_accessed_at, pinned FROM audio_cache WHERE pinned = 0 ORDER BY last_accessed_at ASC",
+        ) else {
+            return vec![];
+        };
+        stmt.query_map([], |r| {
+            Ok(AudioCacheEntry {
+                track_id: r.get(0)?,
+                file_name: r.get(1)?,
+                content_type: r.get(2)?,
+                byte_len: r.get::<_, Option<i64>>(3)?.unwrap_or(0),
+                duration_sec: r.get::<_, Option<f64>>(4)?.unwrap_or(0.0),
+                last_accessed_at: r.get::<_, Option<i64>>(5)?.unwrap_or(0),
+                pinned: r.get::<_, Option<i64>>(6)?.unwrap_or(0) != 0,
+            })
+        })
+        .map(|it| it.flatten().collect())
+        .unwrap_or_default()
+    }
+
+    pub fn audio_cache_stats(&self) -> (i64, i64) {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT COUNT(*) AS count, COALESCE(SUM(byte_len), 0) AS bytes FROM audio_cache",
+            [],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .unwrap_or((0, 0))
+    }
+
+    pub fn get_cached_track_ids(&self) -> Vec<String> {
+        let conn = self.conn.lock();
+        let Ok(mut stmt) = conn.prepare("SELECT track_id FROM audio_cache") else {
+            return vec![];
+        };
+        stmt.query_map([], |r| r.get(0))
+            .map(|it| it.flatten().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn get_pinned_cached_track_ids(&self) -> Vec<String> {
+        let conn = self.conn.lock();
+        let Ok(mut stmt) = conn.prepare("SELECT track_id FROM audio_cache WHERE pinned = 1") else {
+            return vec![];
+        };
+        stmt.query_map([], |r| r.get(0))
+            .map(|it| it.flatten().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn get_lyrics(&self, track_id: &str) -> Option<LyricsEntry> {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT track_id, synced_lrc, plain_lyrics, instrumental, status, offset_ms, source, updated_at FROM lyrics_cache WHERE track_id = ?1",
+            params![track_id],
+            |r| {
+                Ok(LyricsEntry {
+                    track_id: r.get(0)?,
+                    synced_lrc: r.get(1)?,
+                    plain_lyrics: r.get(2)?,
+                    instrumental: r.get::<_, Option<i64>>(3)?.unwrap_or(0) != 0,
+                    status: r.get(4)?,
+                    offset_ms: r.get::<_, Option<i64>>(5)?.unwrap_or(0),
+                    source: r
+                        .get::<_, Option<String>>(6)?
+                        .unwrap_or_else(|| "lrclib".to_string()),
+                    updated_at: Some(r.get::<_, Option<i64>>(7)?.unwrap_or(0)),
+                })
+            },
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    pub fn save_lyrics(&self, entry: &LyricsEntry) -> LyricsEntry {
+        let updated = entry.updated_at.filter(|&v| v > 0).unwrap_or_else(now_ms);
+        let conn = self.conn.lock();
+        let _ = conn.execute(
+            r#"
+            INSERT INTO lyrics_cache (
+              track_id, synced_lrc, plain_lyrics, instrumental, status, offset_ms, source, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            ON CONFLICT(track_id) DO UPDATE SET
+              synced_lrc = excluded.synced_lrc,
+              plain_lyrics = excluded.plain_lyrics,
+              instrumental = excluded.instrumental,
+              status = excluded.status,
+              offset_ms = excluded.offset_ms,
+              source = excluded.source,
+              updated_at = excluded.updated_at
+            "#,
+            params![
+                entry.track_id,
+                entry.synced_lrc,
+                entry.plain_lyrics,
+                i64::from(entry.instrumental),
+                entry.status,
+                entry.offset_ms,
+                entry.source,
+                updated,
+            ],
+        );
+        drop(conn);
+        self.get_lyrics(&entry.track_id)
+            .unwrap_or_else(|| entry.clone())
+    }
+
+    pub fn update_lyrics_offset(&self, track_id: &str, offset_ms: i64) -> Option<LyricsEntry> {
+        let conn = self.conn.lock();
+        let changes = conn
+            .execute(
+                "UPDATE lyrics_cache SET offset_ms = ?1, updated_at = ?2 WHERE track_id = ?3",
+                params![offset_ms, now_ms(), track_id],
+            )
+            .unwrap_or(0);
+        drop(conn);
+        if changes == 0 {
+            None
+        } else {
+            self.get_lyrics(track_id)
+        }
+    }
+
+    pub fn merge_collections<F>(&self, data: &backup::ModeCollection, available: F) -> Result<usize>
+    where
+        F: Fn(&str) -> bool,
+    {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let mut count: usize = 0;
+        let mut imported = HashSet::new();
+        let favorites: HashSet<&str> = data.favorites.iter().map(|s| s.as_str()).collect();
+
+        for track in &data.tracks {
+            let local = track.source == "local";
+            if local && !available(&track.id) {
+                continue;
+            }
+            let existing = Self::get_track_conn(&tx, &track.id);
+            let job_id = if local {
+                Some(track.id.clone())
+            } else {
+                track
+                    .job_id
+                    .as_deref()
+                    .filter(|jid| available(jid))
+                    .map(|s| s.to_string())
+            };
+            if existing.is_none() {
+                let mut t = track.clone();
+                t.job_id = job_id;
+                t.is_favorite = false;
+                upsert_track_conn(&tx, &t)?;
+            } else if let (Some(jid), Some(ex)) = (job_id, &existing) {
+                if ex.job_id.is_none() {
+                    tx.execute(
+                        "UPDATE tracks SET job_id = ?1 WHERE id = ?2",
+                        params![jid, track.id],
+                    )?;
+                }
+            }
+            if favorites.contains(track.id.as_str())
+                && !existing.as_ref().map(|e| e.is_favorite).unwrap_or(false)
+            {
+                tx.execute(
+                    "UPDATE tracks SET is_favorite = 1 WHERE id = ?1",
+                    params![track.id],
+                )?;
+                count += 1;
+            }
+            imported.insert(track.id.clone());
+        }
+
+        let now = now_ms();
+        for (i, id) in data.saved.iter().enumerate() {
+            if imported.contains(id) {
+                let ch = tx.execute(
+                    "INSERT OR IGNORE INTO saved_tracks(track_id,saved_at) VALUES (?1,?2)",
+                    params![id, now - i as i64],
+                )?;
+                count += ch;
+            }
+        }
+
+        for p in &data.playlists {
+            let exists: Option<i64> = tx
+                .query_row(
+                    "SELECT 1 FROM playlists WHERE id=?1",
+                    params![p.id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if exists.is_some() {
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO playlists (id, title, description, cover_url, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![p.id, p.title, p.description, p.cover_url, p.created_at, p.updated_at],
+            )?;
+            let mut idx = 0i64;
+            for id in &p.ids {
+                if imported.contains(id) {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO playlist_tracks (playlist_id, track_id, position, added_at) VALUES (?1, ?2, ?3, ?4)",
+                        params![p.id, id, idx, p.updated_at],
+                    )?;
+                    idx += 1;
+                }
+            }
+            count += 1;
+        }
+
+        for a in &data.artists {
+            let ch = tx.execute(
+                "INSERT OR IGNORE INTO followed_artists(artist_id,name,picture_url,followed_at) VALUES (?1,?2,?3,?4)",
+                params![a.artist_id, a.name, a.picture_url, a.followed_at],
+            )?;
+            count += ch;
+        }
+
+        for a in &data.albums {
+            let ch = tx.execute(
+                "INSERT OR IGNORE INTO saved_albums(album_id,title,artist,artist_id,cover_url,release_date,saved_at) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                params![a.album_id, a.title, a.artist, a.artist_id, a.cover_url, a.release_date, a.saved_at],
+            )?;
+            count += ch;
+            if let Some(refs) = &a.tracks {
+                if !refs.is_empty() {
+                    let has: Option<i64> = tx
+                        .query_row(
+                            "SELECT 1 FROM album_tracks WHERE album_id = ?1 LIMIT 1",
+                            params![a.album_id],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    if has.is_none() {
+                        for (idx, r) in refs.iter().enumerate() {
+                            if !imported.contains(&r.id) {
+                                continue;
+                            }
+                            let disc = r.disc_number.unwrap_or(1).max(1);
+                            let pos = r
+                                .track_position
+                                .filter(|&p| p > 0)
+                                .unwrap_or((idx + 1) as i64);
+                            tx.execute(
+                                "INSERT INTO album_tracks (album_id, track_id, disc_number, track_position) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(album_id, track_id) DO UPDATE SET disc_number = excluded.disc_number, track_position = excluded.track_position",
+                                params![a.album_id, r.id, disc, pos],
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+
+        tx.commit()?;
+        Ok(count)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn test_db_schema_and_crud() {
+        let dir = tempdir().unwrap();
+        let db = MusicDb::open(dir.path(), "listener").unwrap();
+        let t = Track {
+            id: "dz:123".into(),
+            source: "deezer".into(),
+            deezer_id: 123,
+            title: "Test Track".into(),
+            artist: "Test Artist".into(),
+            artist_id: 42,
+            ..Default::default()
+        };
+        let saved = db.upsert_track(&t).unwrap();
+        assert_eq!(saved.id, "dz:123");
+        db.set_favorite("dz:123", true);
+        assert_eq!(db.get_favorites().len(), 1);
+        let pl = db
+            .create_playlist(None, "My Mix", "desc", "", &[t], &[])
+            .unwrap();
+        assert_eq!(pl.tracks.len(), 1);
+        assert!(db.delete_playlist(&pl.id));
+        assert!(!db.get_tombstones().is_empty());
+    }
+}

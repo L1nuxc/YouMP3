@@ -1,12 +1,11 @@
 # Bundled software
 
-YouMP3 includes Essentia.js 0.1.3 (AGPL-3.0), by the Music Technology Group, Universitat Pompeu Fabra. License: resources/tools/licenses/Essentia-AGPL.txt. Source and build instructions: https://github.com/MTG/essentia.js and https://github.com/MTG/essentia. Application source is bundled as resources/YouMP3-source.zip, excluding third-party binaries and user audio.
+The Windows desktop release uses Tauri (MIT or Apache-2.0) with WebView2, yt-dlp (Unlicense, standalone builds include additional libraries), and FFmpeg (GPL version 3 or later for the Gyan Essentials build). See licenses/ in the installation directory and run tools/ffmpeg.exe -buildconf for the FFmpeg build configuration. The matching application source is attached to the GitHub release as YouMP3-source.zip. The Rust dependency versions are recorded in src-tauri/Cargo.lock.
 
-YouMP3 includes Electron (MIT), Node.js (MIT and bundled third-party licenses), yt-dlp (Unlicense; its standalone executable includes other libraries), and FFmpeg (GPL version 3 or later in the included Gyan Essentials build).
-
-License texts and upstream notices are in resources/tools/licenses in the installed application. FFmpeg build configuration is available by running resources/tools/ffmpeg.exe -buildconf.
+The legacy Electron edition and Node.js server also use Essentia.js 0.1.3 (AGPL-3.0) by the Music Technology Group, Universitat Pompeu Fabra. Source and build instructions are available at https://github.com/MTG/essentia.js and https://github.com/MTG/essentia.
 
 Corresponding source and build information:
+- Tauri: https://github.com/tauri-apps/tauri
 - Electron: https://github.com/electron/electron
 - Node.js: https://github.com/nodejs/node
 - yt-dlp: https://github.com/yt-dlp/yt-dlp (standalone executable dependencies and licensing: https://github.com/yt-dlp/yt-dlp#license)

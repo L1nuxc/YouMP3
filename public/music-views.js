@@ -454,7 +454,7 @@ export function createMusicPlatformController({
   let lastPlaying = false;
   function syncPlayingRows(event) {
     const activeId = String(engine.current?.id || '');
-    const playing = engine.playing || (engine.loading && !engine.audio.paused);
+    const playing = engine.playing || (engine.loading && !engine.paused);
     if (event?.type === 'change' && activeId === lastActiveId && playing === lastPlaying) return;
     lastActiveId = activeId;
     lastPlaying = playing;
@@ -473,9 +473,20 @@ export function createMusicPlatformController({
     }
   }
 
+  const prewarmSentAt = new Map();
   async function prepareTracks(tracks) {
-    const remote = (tracks || []).filter((t) => t && !isTrackOffline(t)).slice(0, 5);
+    if (state.offlineMode) return;
+    const now = Date.now();
+    const remote = (tracks || [])
+      .filter((t) => {
+        if (!t || isTrackOffline(t) || !t.id) return false;
+        const last = prewarmSentAt.get(t.id) || 0;
+        return now - last > 25_000;
+      })
+      .slice(0, 4);
     if (!remote.length) return;
+    for (const t of remote) prewarmSentAt.set(t.id, now);
+    if (prewarmSentAt.size > 200) prewarmSentAt.clear();
     api('/api/music/prepare', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -718,6 +729,40 @@ export function createMusicPlatformController({
     wireRails(container);
     observeCredits(container);
     syncPlayingRows();
+
+    // Pre-warm audio prefix into Rust RAM ring buffer on hover (> 60 ms) and Play mousedown
+    let hoverTimer = null;
+    let hoverTrackId = '';
+    const resolveTrackEl = (target) =>
+      target?.closest?.('[data-play-track], .music-track-row[data-track-id]');
+    const trackIdFromEl = (el) => el?.dataset?.playTrack || el?.dataset?.trackId || '';
+    container.onpointerover = (event) => {
+      const el = resolveTrackEl(event.target);
+      const tid = trackIdFromEl(el);
+      if (!tid || tid === hoverTrackId) return;
+      clearTimeout(hoverTimer);
+      hoverTrackId = tid;
+      hoverTimer = setTimeout(() => {
+        const track = trackRegistry.get(tid);
+        if (track) void prepareTracks([track]);
+      }, 65);
+    };
+    container.onpointerout = (event) => {
+      const el = resolveTrackEl(event.target);
+      if (!el) return;
+      if (event.relatedTarget && el.contains(event.relatedTarget)) return;
+      clearTimeout(hoverTimer);
+      hoverTimer = null;
+      hoverTrackId = '';
+    };
+    container.onmousedown = (event) => {
+      if (event.button !== 0) return;
+      const playEl = event.target?.closest?.('[data-play-track]');
+      if (!playEl) return;
+      const track = trackRegistry.get(playEl.dataset.playTrack);
+      if (track) void prepareTracks([track]);
+    };
+
     container.onclick = (event) => {
       const playBtn =
         event.target.closest('[data-play-track]') ||
@@ -908,6 +953,17 @@ export function createMusicPlatformController({
       if (signal.aborted) return;
       state.searchData = data;
       registerTracks(data.tracks || []);
+      // Immediately pre-warm Top-2 search results into RAM ring buffer
+      const topTwo = [];
+      if (data.topResult?.kind === 'track' && data.topResult.item) {
+        registerTracks([data.topResult.item]);
+        topTwo.push(data.topResult.item);
+      }
+      for (const t of data.tracks || []) {
+        if (topTwo.length >= 2) break;
+        if (!topTwo.some((x) => x.id === t.id)) topTwo.push(t);
+      }
+      if (topTwo.length) void prepareTracks(topTwo);
       if (record) void refreshMusicLibrary();
       await renderCatalogSearch();
     } catch (err) {

@@ -1,6 +1,6 @@
 import { mountWindowControls } from './window-controls.js';
 import { iconMarkup } from './icons.js';
-import { animateDropdown, interfaceMotion, systemReducedMotion } from './ym-springs.js';
+import { animateDropdown, interfaceMotion, springFrames, systemReducedMotion } from './ym-springs.js';
 import { activeLine, parseLrc, retryLyrics } from './ym-lyrics.js';
 import {
   animateDeck,
@@ -24,6 +24,63 @@ import {
   getTrackDuration,
   getTrackId,
 } from './ym-player-engine.js';
+
+const SPRING_VISCOUS = springFrames(260, 28, 620);
+
+// Save only the two visible layers. Controls, lyric views and queues stay interactive.
+function captureMix(root, expanded) {
+  const art = expanded ? '.expanded-cover-art' : '.player-art';
+  const name = expanded ? '.expanded-metadata' : '.player-track-name';
+  const cover = root.querySelector(art)?.firstElementChild?.cloneNode(true);
+  const title = root.querySelector(name)?.cloneNode(true);
+  const fill = root.querySelector('[data-seek]')?.style.getPropertyValue('--range-fill');
+  if (!cover || !title) return;
+  return (durationMs) => {
+    const stage = root.querySelector(art);
+    const incoming = stage?.firstElementChild;
+    const metadata = root.querySelector(name);
+    if (!incoming || !metadata) return;
+    const duration = Math.min(620, durationMs);
+    for (const layer of [cover, title]) {
+      layer.inert = true;
+      layer.setAttribute('aria-hidden', 'true');
+      layer.classList.add('mix-outgoing');
+    }
+    stage.append(cover);
+    if (!expanded) {
+      title.style.left = metadata.offsetLeft + 'px';
+      title.style.width = metadata.offsetWidth + 'px';
+    }
+    metadata.after(title);
+    const animate = (target, frames, remove = false) => {
+      const animation = target.animate(frames, { duration });
+      if (remove) animation.onfinish = animation.oncancel = () => target.remove();
+    };
+    animate(cover, SPRING_VISCOUS.map(t => ({
+      opacity: 1 - t, scale: String(1 + 0.08 * t), filter: 'blur(' + 5 * t + 'px)',
+    })), true);
+    animate(incoming, SPRING_VISCOUS.map(t => ({
+      opacity: t, scale: String(0.92 + 0.08 * t), filter: 'blur(' + 4 * (1 - t) + 'px)',
+    })));
+    animate(title, SPRING_VISCOUS.map(t => ({
+      opacity: 1 - t, transform: 'translateY(' + -10 * t + 'px)',
+    })), true);
+    animate(metadata, SPRING_VISCOUS.map(t => ({
+      opacity: t, transform: 'translateY(' + 10 * (1 - t) + 'px)',
+    })));
+    stage.animate([
+      {boxShadow: '0 0 0 transparent'},
+      {boxShadow: '0 0 18px color-mix(in srgb, var(--cover-color) 60%, transparent)', offset: 0.25},
+      {boxShadow: '0 0 0 transparent'},
+    ], {duration: durationMs});
+    if (fill) for (const input of root.querySelectorAll('[data-seek]')) {
+      const reset = input.animate(SPRING_VISCOUS.map(t => ({
+        '--range-fill': Math.max(0, parseFloat(fill) * (1 - t)) + '%',
+      })), { duration });
+      input.addEventListener('pointerdown', () => reset.cancel(), {once: true});
+    }
+  };
+}
 
 const LYRICS_OFFSET_KEY = 'ym.lyrics_offset.v1';
 
@@ -284,7 +341,7 @@ export function createYaMusicPlayerUI({
   }
 
   function updateBufferProgress() {
-    const buffered = engine.mirroring ? undefined : engine.audio.buffered;
+    const buffered = engine.mirroring ? undefined : engine.bufferedRanges || engine.audio.buffered;
     const duration = engine.duration;
     const stops = ['var(--ym-range-track) 0%'];
     if (buffered && duration > 0) {
@@ -297,9 +354,14 @@ export function createYaMusicPlayerUI({
       }
     }
     stops.push('var(--ym-range-track) 100%');
-    const layer = `linear-gradient(to right, ${stops.join(', ')})`;
+    const contiguous = buffered?.length === 1 && buffered.start(0) === 0 && duration > 0;
+    const layer = contiguous
+      ? 'linear-gradient(to right, var(--range-buffer) 0 var(--buffer-end), var(--ym-range-track) var(--buffer-end) 100%)'
+      : `linear-gradient(to right, ${stops.join(', ')})`;
     for (const root of [barEl, dialogEl]) {
       for (const input of root.querySelectorAll('[data-seek]')) {
+        const end = contiguous ? Math.min(100, 100 * buffered.end(0) / duration) + '%' : '0%';
+        if (input.style.getPropertyValue('--buffer-end') !== end) input.style.setProperty('--buffer-end', end);
         if (input.style.getPropertyValue('--range-buffer-background') !== layer) {
           input.style.setProperty('--range-buffer-background', layer);
         }
@@ -331,7 +393,7 @@ export function createYaMusicPlayerUI({
 
   function updatePlayerControls() {
     const t = engine.current;
-    const pending = engine.loading && !engine.audio.paused;
+    const pending = engine.loading && !engine.paused;
     const glyph = engine.playing || pending ? 'pause' : 'play';
 
     for (const el of dialogEl.querySelectorAll('[data-playback-label]')) {
@@ -1850,10 +1912,16 @@ export function createYaMusicPlayerUI({
   engine.addEventListener(
     'trackchange',
     () => {
+      const expanded = dialogEl.open && dialogEl.classList.contains('full-player-dialog');
+      const mix = engine.lastTransition;
+      const animate = mix?.kind === 'crossfade' && mix.to === engine.current &&
+        document.body.dataset.mode !== 'studio' && interfaceMotion();
+      const bar = animate && captureMix(barEl, false);
+      const full = animate && expanded && captureMix(dialogEl, true);
       renderPlayer();
-      if (dialogEl.open && dialogEl.classList.contains('full-player-dialog')) {
-        openFullPlayer(dialogEl.classList.contains('show-lyrics'));
-      }
+      if (expanded) openFullPlayer(dialogEl.classList.contains('show-lyrics'));
+      if (bar) bar(mix.durationMs);
+      if (full) full(mix.durationMs);
     },
     { signal },
   );

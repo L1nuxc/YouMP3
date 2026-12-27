@@ -1,0 +1,52 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "YouMP3",
+  "version": "1.0.0",
+  "identifier": "local.yoump3.desktop",
+  "build": {
+    "frontendDist": "../public"
+  },
+  "app": {
+    "withGlobalTauri": false,
+    "windows": [],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "icon": [
+      "icons/icon.png",
+      "icons/icon.ico"
+    ],
+    "resources": {
+      "../public/**/*": "public/",
+      "../src/description-music.mjs": "src/description-music.mjs",
+      "../tools/yt-dlp.exe": "tools/yt-dlp.exe",
+      "../tools/ffmpeg.exe": "tools/ffmpeg.exe",
+      "../LICENSE": "LICENSE",
+      "../THIRD-PARTY-NOTICES.md": "THIRD-PARTY-NOTICES.md",
+      "../tools/licenses/FFmpeg*.txt": "licenses/",
+      "../tools/licenses/yt-dlp*.txt": "licenses/",
+      "../search-plugins/**/*": "search-plugins/"
+    },
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "displayLanguageSelector": false,
+        "languages": ["Russian", "English"]
+      }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "active": true,
+      "endpoints": [
+        "https://github.com/L1nuxc/YouMP3/releases/latest/download/latest.json"
+      ],
+      "dialog": false,
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDUxM0Q3MDY3NEE3ODVEQ0UKUldUT1hYaEtaM0E5VVFXWEtpZXJpNzdCVXZzN2IxRnZudkJoRnRlajBnQk1taEgrbFc3SVpuKzQK"
+    }
+  }
+}

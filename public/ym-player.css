@@ -1,3 +1,35 @@
+@property --range-fill {
+  syntax: '<percentage>';
+  inherits: true;
+  initial-value: 0%;
+}
+@property --buffer-end {
+  syntax: '<percentage>';
+  inherits: true;
+  initial-value: 0%;
+}
+@media (prefers-reduced-motion: no-preference) {
+  :root:not([data-motion='off']) .player-range [data-seek] {
+    transition: --buffer-end 220ms ease-out;
+  }
+}
+.player-information, .player-art {
+  position: relative;
+}
+.mix-outgoing {
+  pointer-events: none;
+  user-select: none;
+}
+.player-information .player-track-name.mix-outgoing {
+  position: absolute;
+}
+:is(.player-art, .expanded-cover-art) > .mix-outgoing {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
 @property --cover-color {
   syntax: '<color>';
   inherits: true;
