@@ -429,7 +429,6 @@ export function createMusicPlatformController({
           ];
         }
       }
-      onToast?.(nextFav ? 'Добавлено в любимое' : 'Убрано из любимого');
       syncRowLikes();
       onLikesChanged?.();
       renderListenerLibrary();
@@ -510,7 +509,12 @@ export function createMusicPlatformController({
         { method: 'DELETE' },
       );
       if (mode !== state.mode) return;
-      onToast?.(`Убрано из «${pl.title}»`);
+      onToast?.(`Убрано из «${pl.title}»`, {
+        undo: () => {
+          if (state.mode !== mode) throw new Error('Вернитесь в исходный режим для отмены');
+          return togglePlaylistTrack(playlistId, track, 'add');
+        },
+      });
     } else {
       await api(`/api/music/playlists/${encodeURIComponent(playlistId)}/tracks`, {
         method: 'POST',
@@ -764,6 +768,17 @@ export function createMusicPlatformController({
     };
 
     container.onclick = (event) => {
+      const quick = event.target.closest('[data-play-collection]');
+      if (quick) {
+        event.stopPropagation();
+        void playCollection(quick);
+        return;
+      }
+      const more = event.target.closest('[data-results-tab]');
+      if (more) {
+        catalogRoot.querySelector('[data-catalog-type="' + more.dataset.resultsTab + '"]')?.click();
+        return;
+      }
       const playBtn =
         event.target.closest('[data-play-track]') ||
         (!event.target.closest('button,a') &&
@@ -979,6 +994,37 @@ export function createMusicPlatformController({
     }
   }
 
+  let latestCollection = 0;
+  async function playCollection(button) {
+    if (button.disabled) return;
+    const request = ++latestCollection;
+    const mode = state.mode;
+    const kind = button.dataset.playCollection;
+    const current = engine.current;
+    button.disabled = true;
+    button.setAttribute('aria-busy', 'true');
+    try {
+      const data = await api(
+        '/api/catalog/' + kind + '/' + encodeURIComponent(button.dataset.collectionId),
+      );
+      if (request !== latestCollection || state.mode !== mode || current !== engine.current) return;
+      const list = (kind === 'artist' ? data.topTracks : data.tracks) || [];
+      const tracks = state.offlineMode ? list.filter(isTrackOffline) : list;
+      if (!tracks.length) return onToast?.('Нет доступных треков');
+      registerTracks(tracks);
+      await onPlayTrack?.(tracks[0], tracks);
+    } catch (error) {
+      if (request === latestCollection) onToast?.(error.message);
+    } finally {
+      button.disabled = false;
+      button.removeAttribute('aria-busy');
+    }
+  }
+
+  function quickPlay(kind, id, label, cls = 'card-quick-play') {
+    return `<button type="button" class="${cls}" data-play-collection="${kind}" data-collection-id="${esc(id)}" aria-label="Слушать ${esc(label)}">${iconMarkup('play')}</button>`;
+  }
+
   function renderTopResultCard(top) {
     if (!top?.item) return '';
     const { kind, item } = top;
@@ -989,7 +1035,7 @@ export function createMusicPlatformController({
           <h3>${esc(item.name)}</h3>
           <p><span class="kind-badge">Артист</span></p>
         </div>
-        <button type="button" class="top-result-play" data-open-artist="${item.id}" aria-label="Открыть артиста">${iconMarkup('arrow')}</button>
+        ${quickPlay('artist', item.id, item.name, 'top-result-play')}
       </div>`;
     }
     if (kind === 'album') {
@@ -999,7 +1045,7 @@ export function createMusicPlatformController({
           <h3>${esc(item.title)}</h3>
           <p><span class="kind-badge">Альбом</span><span>${esc(item.artist)}</span></p>
         </div>
-        <button type="button" class="top-result-play" data-open-album="${item.id}" aria-label="Открыть альбом">${iconMarkup('arrow')}</button>
+        ${quickPlay('album', item.id, item.title, 'top-result-play')}
       </div>`;
     }
     registerTracks([item]);
@@ -1014,30 +1060,29 @@ export function createMusicPlatformController({
   }
 
   function renderArtistCard(artist) {
-    return `<button type="button" class="catalog-card is-artist" data-open-artist="${artist.id}">
+    return `<div class="collection-tile is-artist"><button type="button" class="catalog-card is-artist" data-open-artist="${esc(artist.id)}">
       <span class="catalog-card-art">${artist.picture_url ? `<img src="${esc(artworkSize(artist.picture_url, 250))}" alt="" loading="lazy" referrerpolicy="no-referrer" />` : iconMarkup('circle-user-round')}</span>
       <strong>${esc(artist.name)}</strong>
-      <span>Исполнитель</span>
-    </button>`;
+    </button>${quickPlay('artist', artist.id, artist.name)}</div>`;
   }
 
   function renderAlbumCard(album) {
-    return `<button type="button" class="catalog-card" data-open-album="${album.id}">
+    return `<div class="collection-tile"><button type="button" class="catalog-card" data-open-album="${esc(album.id)}">
       <span class="catalog-card-art">${album.cover_url ? `<img src="${esc(artworkSize(album.cover_url, 250))}" alt="" loading="lazy" referrerpolicy="no-referrer" />` : iconMarkup('disc-3')}</span>
       <strong>${esc(album.title)}</strong>
       <span>${esc(album.artist || album.release_date || 'Альбом')}</span>
-    </button>`;
+    </button>${quickPlay('album', album.id, album.title)}</div>`;
   }
 
   function renderCatalogPlaylistCard(pl) {
     const sub = [pl.nb_tracks ? pluralTracks(pl.nb_tracks) : '', pl.creator || '']
       .filter(Boolean)
       .join(' · ');
-    return `<button type="button" class="catalog-card" data-open-catalog-playlist="${esc(pl.id)}">
+    return `<div class="collection-tile"><button type="button" class="catalog-card" data-open-catalog-playlist="${esc(pl.id)}">
       <span class="catalog-card-art">${pl.cover_url ? `<img src="${esc(artworkSize(pl.cover_url, 250))}" alt="" loading="lazy" referrerpolicy="no-referrer" />` : iconMarkup('list-music')}</span>
       <strong>${esc(pl.title)}</strong>
       <span>${esc(sub || 'Подборка')}</span>
-    </button>`;
+    </button>${quickPlay('playlist', pl.id, pl.title)}</div>`;
   }
 
   function renderRecentTrackCard(track) {
@@ -1242,6 +1287,7 @@ export function createMusicPlatformController({
           return `<div class="home-quick-card" data-open-album="${esc(tile.id)}" role="button" tabindex="0">
             <span class="home-quick-art">${tile.cover ? `<img src="${esc(artworkSize(tile.cover, 56))}" alt="" referrerpolicy="no-referrer" />` : iconMarkup('disc-3')}</span>
             <span class="home-quick-info"><strong>${esc(tile.title)}</strong><small>${esc(tile.sub)}</small></span>
+            ${quickPlay('album', tile.id, tile.title, 'home-quick-play')}
           </div>`;
         }
         return `<div class="home-quick-card" data-open-catalog-playlist="${esc(tile.id)}" role="button" tabindex="0">
@@ -1707,21 +1753,15 @@ export function createMusicPlatformController({
           ${renderTopResultCard(d.topResult || (tracks[0] ? { kind: 'track', item: tracks[0] } : null))}
         </div>
         <div>
-          <div class="music-section-head"><h2>Треки</h2></div>
+          <div class="music-section-head"><h2>Треки</h2>${resultLink('tracks', 'Все треки')}</div>
           <div class="music-track-list">${top4.map((t, i) => renderTrackRow(t, i, { compact: true })).join('')}</div>
         </div>
       </div>`;
       if (artists.length) {
-        html += `<div><div class="music-section-head"><h2>Артисты</h2></div><div class="music-rail">${artists.map(renderArtistCard).join('')}</div></div>`;
+        html += `<div><div class="music-section-head"><h2>Артисты</h2>${resultLink('artists', 'Показать всех')}</div><div class="music-rail">${artists.map(renderArtistCard).join('')}</div></div>`;
       }
       if (albums.length) {
-        html += `<div><div class="music-section-head"><h2>Альбомы</h2></div><div class="music-rail">${albums.map(renderAlbumCard).join('')}</div></div>`;
-      }
-      if (tracks.length > 4) {
-        html += `<div><div class="music-section-head"><h2>Ещё треки</h2></div><div class="music-track-list">${tracks
-          .slice(4)
-          .map((t, i) => renderTrackRow(t, i + 4))
-          .join('')}</div></div>`;
+        html += `<div><div class="music-section-head"><h2>Альбомы</h2>${resultLink('albums', 'Все альбомы')}</div><div class="music-rail">${albums.map(renderAlbumCard).join('')}</div></div>`;
       }
     } else if (state.catalogType === 'tracks') {
       html = `<div class="music-track-list">${tracks.map((t, i) => renderTrackRow(t, i)).join('')}</div>`;
@@ -1742,6 +1782,69 @@ export function createMusicPlatformController({
       void runCatalogSearch(input.value);
     });
     wireTrackContainer(body, tracks);
+    if (state.catalogType === 'tracks' && tracks.length) continueTracks(body, d);
+  }
+
+  function resultLink(type, label) {
+    return `<button class="results-link" type="button" data-results-tab="${type}">${iconMarkup('arrow')}${label}</button>`;
+  }
+
+  function continueTracks(body, data) {
+    const list = body.querySelector('.music-track-list');
+    const signal = searchAbort?.signal;
+    const more = document.createElement('button');
+    more.type = 'button';
+    more.className = 'more-tracks';
+    more.textContent = 'Показать ещё';
+    body.append(more);
+    const query = data.correctedQuery || state.query;
+    const mode = state.mode;
+    const active = () =>
+      more.isConnected && !signal?.aborted && data === state.searchData && mode === state.mode;
+    const observer = new IntersectionObserver(
+      ([entry]) => {
+        if (entry.isIntersecting) void load();
+      },
+      { rootMargin: '0px 0px 240px' },
+    );
+    signal?.addEventListener('abort', () => observer.disconnect(), { once: true });
+    async function load() {
+      if (!active() || more.disabled) return;
+      observer.disconnect();
+      more.disabled = true;
+      more.textContent = 'Загрузка…';
+      const index = data.nextIndex ?? 25;
+      try {
+        const result = await fetch(
+          '/api/catalog/search?type=tracks&record=0&index=' +
+            index +
+            '&q=' +
+            encodeURIComponent(query),
+          { signal, headers: { 'X-YouMP3-Mode': mode } },
+        );
+        if (!result.ok) throw new Error();
+        const page = await result.json();
+        if (!active()) return;
+        const ids = new Set(data.tracks.map((t) => t.id));
+        for (const track of page.tracks) {
+          if (!track.id || ids.has(track.id)) continue;
+          ids.add(track.id);
+          list.insertAdjacentHTML('beforeend', renderTrackRow(track, data.tracks.length));
+          data.tracks.push(track);
+        }
+        data.nextIndex = page.nextIndex > index ? page.nextIndex : null;
+        if (data.nextIndex === null) return more.remove();
+        more.textContent = 'Показать ещё';
+        observer.observe(more);
+      } catch {
+        more.textContent = 'Не удалось загрузить. Повторить';
+      } finally {
+        more.disabled = false;
+      }
+    }
+    more.onclick = load;
+    if (data.nextIndex === null) more.remove();
+    else observer.observe(more);
   }
 
   // --- Detail Pages: Artist, Album, Playlist ---
@@ -2926,10 +3029,13 @@ export function createMusicPlatformController({
     return copy;
   }
 
+  const playlistDrafts = new Map();
   function openPlaylistEditorDialog(anchor, existing = null) {
     return new Promise((resolve) => {
+      const mode = state.mode;
+      const draft = existing || playlistDrafts.get(mode) || {};
       let result = null;
-      let coverDataUrl = null;
+      let coverDataUrl = draft.coverDataUrl || null;
       let clearCover = false;
       const isEdit = Boolean(existing?.id);
       const panel = showPanel(
@@ -2944,34 +3050,66 @@ export function createMusicPlatformController({
             <div class="pl-editor-fields">
               <label class="pl-field-label" for="pl-name-input">Название</label>
               <input id="pl-name-input" type="text" maxlength="100" required placeholder="Например: Ночной драйв" />
-              <label class="pl-field-label" for="pl-desc-input">Описание</label>
-              <textarea id="pl-desc-input" rows="3" maxlength="300" placeholder="Необязательно — настроение или тема"></textarea>
             </div>
             <div class="pl-editor-cover-col">
-              <div class="pl-editor-cover-preview" id="pl-editor-preview">${isEdit ? renderPlaylistCoverArt(existing, 250) : iconMarkup('list-music')}</div>
-              <label class="pill-chip pl-cover-pick" for="pl-editor-cover-file">${iconMarkup('plus')}Обложка</label>
+              <button type="button" class="pl-editor-cover-preview" id="pl-editor-preview" aria-label="Выбрать обложку">${isEdit ? renderPlaylistCoverArt(existing, 250) : iconMarkup('plus') + 'Обложка'}</button>
               <input id="pl-editor-cover-file" type="file" accept="image/jpeg,image/png,image/webp" hidden />
-              ${isEdit && existing?.cover_url ? `<button type="button" class="pill-chip" id="pl-editor-cover-clear">Сбросить</button>` : ''}
+              <button type="button" class="pill-chip" id="pl-editor-cover-clear" ${existing?.cover_url || coverDataUrl ? '' : 'hidden'}>Сбросить</button>
             </div>
           </div>
+          <textarea id="pl-desc-input" aria-label="Описание" rows="3" maxlength="300" placeholder="Описание · необязательно" ${draft.description ? '' : 'hidden'}></textarea>
           <div class="pl-editor-footer">
+            <button type="button" data-description ${draft.description ? 'hidden' : ''}>${iconMarkup('plus')}Добавить описание</button>
+            <small data-count></small>
             <button type="submit" class="music-btn-primary">${isEdit ? 'Сохранить' : 'Создать'}</button>
           </div>
         </form>`,
-        () => resolve(result),
+        () => {
+          if (!isEdit) {
+            if (result) playlistDrafts.delete(mode);
+            else
+              playlistDrafts.set(mode, {
+                title: titleInput.value,
+                description: descInput.value,
+                coverDataUrl,
+              });
+          }
+          resolve(result);
+        },
       );
       const titleInput = panel.querySelector('#pl-name-input');
       const descInput = panel.querySelector('#pl-desc-input');
       const fileInput = panel.querySelector('#pl-editor-cover-file');
       const preview = panel.querySelector('#pl-editor-preview');
       const clearBtn = panel.querySelector('#pl-editor-cover-clear');
-      titleInput.value = existing?.title || '';
-      descInput.value = existing?.description || '';
+      titleInput.value = draft.title || '';
+      descInput.value = draft.description || '';
+      const submit = panel.querySelector('[type=submit]');
+      const describe = panel.querySelector('[data-description]');
+      const update = () => {
+        submit.disabled = !titleInput.value.trim();
+        panel.querySelector('[data-count]').textContent = descInput.hidden
+          ? ''
+          : descInput.value.length + ' / 300';
+      };
+      describe.onclick = () => {
+        describe.hidden = true;
+        descInput.hidden = false;
+        update();
+        descInput.focus();
+      };
+      titleInput.oninput = descInput.oninput = update;
+      preview.onclick = () => fileInput.click();
+      if (coverDataUrl) preview.innerHTML = `<img src="${coverDataUrl}" alt="" />`;
+      update();
 
       clearBtn?.addEventListener('click', () => {
         coverDataUrl = null;
         clearCover = true;
-        preview.innerHTML = renderPlaylistCoverArt({ ...existing, cover_url: '' }, 250);
+        preview.innerHTML = existing
+          ? renderPlaylistCoverArt({ ...existing, cover_url: '' }, 250)
+          : iconMarkup('plus') + 'Обложка';
+        fileInput.value = '';
         clearBtn.hidden = true;
       });
 
@@ -3418,7 +3556,7 @@ export function createMusicPlatformController({
               '</button>',
           )
           .join('') +
-        '</div><p>У каждого режима свои треки, любимое и плейлисты. При смене режима музыка остановится. Вернуться можно этой же кнопкой вверху.</p>',
+        '</div><p>У каждого режима своя библиотека. При смене режима музыка остановится.</p>',
       () => {
         localStorage.setItem('mode-chosen', 'true');
         localStorage.setItem('app-mode', state.mode);

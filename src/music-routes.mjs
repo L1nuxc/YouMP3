@@ -217,6 +217,13 @@ export function createMusicRouter({
       if (req.method !== 'GET') return (json(res, 405, { error: 'Метод не поддерживается' }), true);
       const q = (u.searchParams.get('q') || '').trim();
       const type = u.searchParams.get('type') || 'all';
+      if (type === 'tracks' && u.searchParams.has('index')) {
+        const index = Number(u.searchParams.get('index'));
+        if (!Number.isInteger(index) || index < 0 || index > 100000)
+          return (json(res, 400, { error: 'Некорректная позиция поиска' }), true);
+        json(res, 200, await catalog.searchTrackPage(q, index));
+        return true;
+      }
       if (q.length >= 2 && u.searchParams.get('record') !== '0') {
         db.recordSearch(q);
       }

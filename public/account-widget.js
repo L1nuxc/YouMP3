@@ -15,9 +15,14 @@ function esc(value) {
 function formatSyncTime(ts) {
   if (!ts) return 'Ещё не синхронизировано';
   const diffSec = Math.floor((Date.now() - ts) / 1000);
-  if (diffSec < 60) return 'Синхронизировано · только что';
-  if (diffSec < 3600) return `Синхронизировано · ${Math.floor(diffSec / 60)} мин назад`;
-  return `Синхронизировано · ${new Intl.DateTimeFormat('ru-RU', { hour: '2-digit', minute: '2-digit' }).format(ts)}`;
+  if (diffSec < 60) return 'Только что';
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)} мин назад`;
+  return new Intl.DateTimeFormat('ru-RU', {
+    day: 'numeric',
+    month: 'short',
+    hour: '2-digit',
+    minute: '2-digit',
+  }).format(ts);
 }
 
 export function mountAccountWidget({ slot, api, onToast, onSynced }) {
@@ -33,6 +38,9 @@ export function mountAccountWidget({ slot, api, onToast, onSynced }) {
   };
   let editingConfig = false;
   let pollTimer = null;
+  const settings = document.querySelector('#account-settings-slot');
+  let successTimer;
+  let syncing = false;
 
   const pill = document.createElement('button');
   pill.type = 'button';
@@ -70,6 +78,12 @@ export function mountAccountWidget({ slot, api, onToast, onSynced }) {
   }
 
   function renderPopover() {
+    if (settings) {
+      if (authState.signedIn) settings.innerHTML = signedContent(false);
+      else
+        settings.innerHTML =
+          '<div class="pref-row"><div>Синхронизация библиотеки<p>Любимое, плейлисты и альбомы на ваших устройствах</p></div><button type="button" data-aw-connect>Войти</button></div>';
+    }
     if (editingConfig || !authState.configured) {
       popover.innerHTML = `
         <header class="aw-header">
@@ -96,16 +110,22 @@ export function mountAccountWidget({ slot, api, onToast, onSynced }) {
         </div>
       `;
     } else {
-      const u = authState.user || {};
-      const statusText =
-        authState.status === 'syncing'
-          ? 'Синхронизация…'
-          : authState.status === 'offline'
-            ? 'Офлайн — изменения сохранены локально'
-            : authState.status === 'error'
-              ? authState.error || 'Ошибка синхронизации'
-              : formatSyncTime(authState.lastSyncedAt);
-      popover.innerHTML = `
+      popover.innerHTML = signedContent(true);
+    }
+    if (popover.matches(':popover-open')) positionPopover();
+  }
+
+  function signedContent(inMenu) {
+    const u = authState.user || {};
+    const statusText =
+      authState.status === 'syncing'
+        ? 'Синхронизация…'
+        : authState.status === 'offline'
+          ? 'Офлайн — изменения сохранены локально'
+          : authState.status === 'error'
+            ? authState.error || 'Ошибка синхронизации'
+            : formatSyncTime(authState.lastSyncedAt);
+    return `
         <div class="aw-user-card">
           <span class="aw-avatar is-lg">${u.photoURL ? `<img src="${esc(u.photoURL)}" alt="" referrerpolicy="no-referrer" />` : `<span>${esc((u.displayName || u.email || 'G')[0].toUpperCase())}</span>`}</span>
           <div class="aw-user-meta">
@@ -113,20 +133,21 @@ export function mountAccountWidget({ slot, api, onToast, onSynced }) {
             <small>${esc(u.email || '')}</small>
           </div>
         </div>
-        <div class="aw-sync-line${authState.status === 'error' ? ' is-error' : ''}">${esc(statusText)}</div>
-        <div class="aw-actions">
-          <button type="button" class="music-btn-secondary" data-aw-sync${authState.status === 'syncing' ? ' disabled' : ''}>Синхронизировать</button>
-          <button type="button" class="aw-link" data-aw-logout>Выйти</button>
+        <div class="aw-actions pref-row">
+          <div><strong>Синхронизация</strong>
+          <div role="status" class="aw-sync-line${authState.status === 'error' ? ' is-error' : ''}">${esc(statusText)}</div></div>
+          <button type="button" aria-label="Синхронизировать" class="music-btn-secondary" data-aw-sync${authState.status === 'syncing' ? ' disabled' : ''}><span>Синхронизировать</span></button>
         </div>
-      `;
-    }
+        <div class="aw-links">${inMenu ? '<button type="button" class="aw-link" data-aw-settings>Настройки аккаунта</button>' : ''}
+        <button type="button" class="aw-link" data-aw-logout ${syncing ? 'disabled' : ''}>Выйти</button></div>`;
   }
 
   function positionPopover() {
     const r = pill.getBoundingClientRect();
     const w = popover.offsetWidth || 300;
     popover.style.left = Math.max(12, Math.min(r.right - w, window.innerWidth - w - 12)) + 'px';
-    popover.style.top = Math.min(r.bottom + 8, window.innerHeight - 260) + 'px';
+    popover.style.top =
+      Math.max(10, Math.min(r.bottom + 8, window.innerHeight - popover.offsetHeight - 10)) + 'px';
   }
 
   async function refreshState() {
@@ -135,9 +156,9 @@ export function mountAccountWidget({ slot, api, onToast, onSynced }) {
       const wasSignedIn = authState.signedIn;
       authState = next;
       renderPill();
-      if (popover.matches(':popover-open')) renderPopover();
+      if (!editingConfig) renderPopover();
       if (!wasSignedIn && next.signedIn) {
-        onToast?.(`Вход выполнен: ${next.user?.email || next.user?.displayName || 'Google'}`);
+        if (pollTimer) onToast?.('Вход выполнен');
         onSynced?.();
       }
     } catch {
@@ -173,7 +194,16 @@ export function mountAccountWidget({ slot, api, onToast, onSynced }) {
     pill.setAttribute('aria-expanded', String(e.newState === 'open'));
   });
 
-  popover.addEventListener('click', async (event) => {
+  settings?.addEventListener('click', handleAction);
+  popover.addEventListener('click', handleAction);
+  async function handleAction(event) {
+    if (event.target.closest('[data-aw-connect]')) return pill.click();
+    if (event.target.closest('[data-aw-settings]')) {
+      popover.hidePopover();
+      document.querySelector('button[data-page="settings"]').click();
+      document.querySelector('#workspace').scrollTop = 0;
+      return;
+    }
     if (event.target.closest('[data-aw-edit-cfg]')) {
       editingConfig = true;
       renderPopover();
@@ -217,22 +247,24 @@ export function mountAccountWidget({ slot, api, onToast, onSynced }) {
       return;
     }
     if (event.target.closest('[data-aw-sync]')) {
+      if (syncing) return;
+      syncing = true;
+      clearTimeout(successTimer);
       authState.status = 'syncing';
-      renderPill();
-      renderPopover();
+      showSyncState();
       try {
         authState = await api('/api/auth/sync', { method: 'POST' });
-        onSynced?.();
-        onToast?.(
-          authState.status === 'synced'
-            ? 'Синхронизация завершена'
-            : authState.error || 'Не удалось синхронизировать',
-        );
+        if (authState.status === 'synced') onSynced?.();
+        else if (authState.status === 'syncing') authState.status = 'idle';
       } catch (err) {
-        onToast?.(err?.message || 'Ошибка синхронизации');
+        authState.status = 'error';
+        authState.error = err?.message || 'Ошибка синхронизации';
+      } finally {
+        syncing = false;
+        const done = authState.status === 'synced';
+        showSyncState(done);
+        if (done) successTimer = setTimeout(() => showSyncState(), 1150);
       }
-      renderPill();
-      renderPopover();
       return;
     }
     if (event.target.closest('[data-aw-logout]')) {
@@ -245,8 +277,32 @@ export function mountAccountWidget({ slot, api, onToast, onSynced }) {
         onToast?.(err?.message || 'Не удалось выйти');
       }
     }
-  });
+  }
 
+  function showSyncState(done = false) {
+    renderPill();
+    for (const host of [settings, popover]) {
+      const sync = host?.querySelector('[data-aw-sync]');
+      if (!sync) continue;
+      sync.disabled = syncing || done;
+      sync.classList.toggle('sync-busy', syncing);
+      sync.classList.toggle('sync-done', done);
+      host.querySelector('[data-aw-logout]').disabled = syncing;
+      const line = host.querySelector('.aw-sync-line');
+      line.classList.toggle('is-error', authState.status === 'error');
+      line.textContent = syncing
+        ? 'Синхронизация…'
+        : authState.status === 'error'
+          ? authState.error || 'Ошибка синхронизации'
+          : authState.status === 'offline'
+            ? 'Нет подключения'
+            : formatSyncTime(authState.lastSyncedAt);
+    }
+  }
+  setInterval(() => {
+    if (authState.signedIn && !syncing && authState.status !== 'syncing' && !document.hidden)
+      showSyncState();
+  }, 60000);
   renderPill();
   void refreshState();
 

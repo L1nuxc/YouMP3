@@ -1291,6 +1291,20 @@ impl CatalogService {
             })
     }
 
+    // Continue the original query after the ranked, multi-variant first page.
+    pub async fn search_track_page(&self, query: &str, index: usize) -> Result<Value> {
+        let encoded = urlencoding::encode(query.trim());
+        let result = self
+            .fetch_deezer(format!("/search/track?q={encoded}&limit=25&index={index}"))
+            .await?;
+        let rows = result["data"].as_array().ok_or_else(|| anyhow::anyhow!("Нет данных поиска"))?;
+        let tracks: Vec<_> = rows.iter().map(|r| self.normalize_deezer_track(r)).collect();
+        let next = index + rows.len();
+        let more = !rows.is_empty() && (result["next"].as_str().is_some()
+            || result["total"].as_u64().is_some_and(|total| total > next as u64));
+        Ok(json!({ "tracks": tracks, "nextIndex": more.then_some(next) }))
+    }
+
     pub async fn search_catalog(&self, query: &str, kind: &str) -> Result<Value> {
         let q = query.trim();
         if q.is_empty() {

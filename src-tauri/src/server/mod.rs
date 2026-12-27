@@ -99,6 +99,8 @@ fn asset_relative_path(url_path: &str) -> Option<&'static str> {
         "/studio-redesign.css" => Some("public/studio-redesign.css"),
         "/ym-player.css" => Some("public/ym-player.css"),
         "/music-platform.css" => Some("public/music-platform.css"),
+        "/listener-design.css" => Some("public/listener-design.css"),
+        "/notifications.js" => Some("public/notifications.js"),
         "/ym-springs.js" => Some("public/ym-springs.js"),
         "/ym-tab-pill.js" => Some("public/ym-tab-pill.js"),
         "/ym-jelly-slider.js" => Some("public/ym-jelly-slider.js"),

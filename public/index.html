@@ -20,6 +20,7 @@
     <link rel="stylesheet" href="/studio-redesign.css" />
     <link rel="stylesheet" href="/ym-player.css" />
     <link rel="stylesheet" href="/music-platform.css" />
+    <link rel="stylesheet" href="/listener-design.css" />
   </head>
   <body
     data-service="youtube"
@@ -32,9 +33,6 @@
       >
       <div class="titlebar-actions">
         <div id="account-widget-slot" class="account-widget-slot"></div>
-        <button type="button" id="mode-toggle-pill" class="mode-pill" title="Сменить режим работы">
-          <span data-icon="headphones"></span><span id="mode-pill-label">Слушатель</span>
-        </button>
         <button
           type="button"
           id="toggle-context-panel"
@@ -94,6 +92,8 @@
         </div>
         <div class="sidebar-bottom">
           <span id="engine" role="status">Подключение…</span
+          ><button id="sidebar-update" type="button" hidden aria-label="Обновление YouMP3">
+            <span data-icon="download"></span><span class="sidebar-label">Обновить</span></button
           ><button data-page="settings">
             <span data-icon="settings"></span><span class="sidebar-label">Настройки</span
             ><span id="update-dot" hidden aria-label="Доступно обновление"></span>
@@ -274,42 +274,43 @@
         <section id="settings-page" hidden>
           <div class="page-heading">
             <h1>Настройки</h1>
-            <span class="version-badge">v1.0.0</span>
+            <span id="settings-message" role="status"></span>
+            <span class="version-badge">v1.0.1</span>
           </div>
           <div class="settings-card">
-            <section>
+            <section id="account-settings">
+              <h2>Аккаунт</h2>
+              <div id="account-settings-slot"></div>
+            </section>
+            <section id="updates-settings">
+              <h2>Обновления</h2>
+              <div class="pref-row">
+                <p id="update-status" role="status"></p>
+                <button id="update-action">Проверить обновления</button>
+              </div>
+            </section>
+            <section id="mode-section">
               <div class="settings-section-icon" data-icon="headphones"></div>
               <h2>Режим приложения</h2>
-              <div class="mode-settings">
-                <button type="button" id="set-mode-listener">
-                  <span data-icon="headphones"></span
-                  ><span
-                    ><strong>Слушатель</strong
-                    ><small>Слушать онлайн, читать тексты, собирать плейлисты</small></span
-                  ><span data-icon="check"></span>
-                </button>
-                <button type="button" id="set-mode-studio">
-                  <span data-icon="sliders-horizontal"></span
-                  ><span
-                    ><strong>Студия</strong
-                    ><small>Скачивать, обрезать и анализировать аудио</small></span
-                  ><span data-icon="check"></span>
+              <div class="pref-row">
+                <div>
+                  <strong id="mode-pill-label">Слушатель</strong>
+                  <p id="mode-settings-desc" class="hint">
+                    В каждом режиме своя библиотека. При переключении воспроизведение остановится.
+                  </p>
+                </div>
+                <button type="button" id="mode-toggle-pill" aria-haspopup="dialog">
+                  <span data-icon="headphones"></span>Сменить
                 </button>
               </div>
-              <p id="mode-settings-desc" class="hint">
-                В каждом режиме своя библиотека. При переключении воспроизведение остановится.
-              </p>
             </section>
-            <section>
+            <section id="playback-settings">
               <div class="settings-section-icon" data-icon="hard-drive"></div>
               <h2>Воспроизведение</h2>
               <div class="fade-control">
                 <div class="fade-control-info">
                   <label id="crossfade-title" for="crossfade-setting">Плавный переход</label>
-                  <p id="fade-hint">
-                    Выберите, сколько секунд будет длиться переход между треками. На нуле треки
-                    играют по очереди.
-                  </p>
+                  <p id="fade-hint">Длительность перехода между треками</p>
                 </div>
                 <span class="crossfade-value">
                   <span class="jelly-slider" style="--jelly-position: 0">
@@ -355,24 +356,16 @@
                   <output id="crossfade-label" for="crossfade-setting">Выкл.</output>
                 </span>
               </div>
-              <p id="audio-cache-info" class="hint">Кеш аудио: подсчёт…</p>
-              <button type="button" id="clear-audio-cache">Очистить кеш аудио</button>
             </section>
             <section>
-              <div class="settings-section-icon" data-icon="refresh"></div>
-              <h2>Обновления</h2>
-              <p id="update-status" role="status"></p>
-              <button id="update-action">Проверить обновления</button>
-            </section>
-            <section>
-              <div class="settings-section-icon" data-icon="folder"></div>
-              <h2>Папка сохранения</h2>
-              <p id="folder-path"></p>
-              <button id="choose-folder">Выбрать папку</button>
-              <p class="hint">Новые треки и фрагменты сохраняются сюда автоматически.</p>
-            </section>
-            <section>
-              <h2>Оформление файлов</h2>
+              <h2>Сохранение файлов</h2>
+              <div class="pref-row">
+                <div>
+                  Папка загрузок
+                  <p id="folder-path"></p>
+                </div>
+                <button id="choose-folder">Выбрать папку</button>
+              </div>
               <label class="toggle-row"
                 ><span>Записывать метаданные<small>Название, исполнитель и альбом</small></span
                 ><input type="checkbox" id="metadata-setting" role="switch" /></label
@@ -381,7 +374,13 @@
                   >Встраивать обложку<small>Если источник предоставляет изображение</small></span
                 ><input type="checkbox" id="cover-setting" role="switch"
               /></label>
-              <p id="settings-message" role="status"></p>
+            </section>
+            <section id="storage-settings">
+              <h2>Хранилище</h2>
+              <div class="pref-row">
+                <p id="audio-cache-info" class="hint">Кэш аудио · подсчёт…</p>
+                <button type="button" id="clear-audio-cache">Очистить</button>
+              </div>
             </section>
           </div>
         </section>

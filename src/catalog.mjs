@@ -814,6 +814,16 @@ function containsQuery(page, query) {
   );
 }
 
+export async function searchTrackPage(query, index) {
+  const data = await fetchDeezer(
+    `/search/track?q=${encodeURIComponent(query)}&limit=25&index=${index}`,
+    { priority: 'high' },
+  );
+  const tracks = data.data.map(normalizeDeezerTrack);
+  const next = index + tracks.length;
+  return { tracks, nextIndex: tracks.length && (data.next || data.total > next) ? next : null };
+}
+
 export async function searchCatalog(query, type = 'all') {
   const original = await searchVariants(query, type);
   const alternate = alternateLayout(original.query);

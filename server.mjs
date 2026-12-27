@@ -1456,6 +1456,8 @@ export const server = http.createServer(async (req, res) => {
       '/studio-redesign.css': 'studio-redesign.css',
       '/ym-player.css': 'ym-player.css',
       '/music-platform.css': 'music-platform.css',
+      '/listener-design.css': 'listener-design.css',
+      '/notifications.js': 'notifications.js',
       '/ym-springs.js': 'ym-springs.js',
       '/ym-tab-pill.js': 'ym-tab-pill.js',
       '/ym-jelly-slider.js': 'ym-jelly-slider.js',

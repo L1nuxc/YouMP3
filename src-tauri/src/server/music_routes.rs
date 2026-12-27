@@ -381,6 +381,15 @@ pub async fn catalog_search(
     let profile = get_profile(&state, mode);
     let q = params.get("q").map(|s| s.trim()).unwrap_or("");
     let kind = params.get("type").map(|s| s.as_str()).unwrap_or("all");
+    if kind == "tracks" && params.contains_key("index") {
+        let Some(index) = params["index"].parse::<usize>().ok().filter(|n| *n <= 100_000) else {
+            return json_err(StatusCode::BAD_REQUEST, "Некорректная позиция поиска".to_string());
+        };
+        return match state.catalog.search_track_page(q, index).await {
+            Ok(page) => Json(page).into_response(),
+            Err(e) => json_err(StatusCode::BAD_GATEWAY, e.to_string()),
+        };
+    }
     if q.chars().count() >= 2 && params.get("record").map(|s| s.as_str()) != Some("0") {
         profile.db.record_search(q);
     }

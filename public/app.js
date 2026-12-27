@@ -12,6 +12,7 @@ import { mountJellySlider } from './ym-jelly-slider.js';
 import { mountPillGroups, selectPillButton, syncTabPill } from './ym-tab-pill.js';
 import { createMusicPlatformController, jobToMusicTrack } from './music-views.js';
 import { mountAccountWidget } from './account-widget.js';
+import { toast } from './notifications.js';
 const $ = (s) => document.querySelector(s);
 mountWindowControls($('.titlebar'));
 document.body.dataset.mode = localStorage.getItem('app-mode') === 'studio' ? 'studio' : 'listener';
@@ -681,17 +682,29 @@ async function loadSettings() {
   $('#choose-folder').disabled = !window.desktop;
   if (!window.desktop) $('#choose-folder').textContent = 'Выбор папки доступен в EXE';
 }
+let saveFeedback;
+let savesPending = 0;
 for (const name of ['metadata', 'cover'])
   $('#' + name + '-setting').onchange = async () => {
+    const status = $('#settings-message');
+    clearTimeout(saveFeedback);
+    savesPending++;
+    status.textContent = 'Сохранение…';
     try {
       await api('/api/settings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ [name]: $('#' + name + '-setting').checked }),
       });
-      $('#settings-message').textContent = 'Сохранено · применяется к новым задачам';
+      if (savesPending === 1 && status.textContent === 'Сохранение…') {
+        status.textContent = '✓ Сохранено';
+        saveFeedback = setTimeout(() => (status.textContent = ''), 1800);
+      }
     } catch (e) {
-      $('#settings-message').textContent = e.message;
+      status.textContent = e.message;
+      await loadSettings().catch(() => {});
+    } finally {
+      savesPending--;
     }
   };
 $('#choose-folder').onclick = async () => {
@@ -1478,31 +1491,9 @@ let studioCardSignature = '';
 let activePage = 'discover',
   inspectedId = null,
   inspectorSignature = '',
-  toastTimer,
   miniGeneration = 0;
 const miniRanges = new Map(),
   studioWaves = new Map();
-function toast(message) {
-  const el = $('#toast');
-  if (!el) return;
-  el.textContent = message;
-  el.hidden = false;
-  if (el.hasAttribute('popover')) {
-    try {
-      if (el.matches(':popover-open')) el.hidePopover();
-      el.showPopover();
-    } catch {}
-  }
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => {
-    if (el.hasAttribute('popover') && el.matches(':popover-open')) {
-      try {
-        el.hidePopover();
-      } catch {}
-    }
-    el.hidden = true;
-  }, 4200);
-}
 function report(error) {
   toast(error.message || String(error));
 }
@@ -2837,10 +2828,6 @@ scheduleRefresh();
       pillIcon.replaceChildren(createIcon(isStudio ? 'sliders-horizontal' : 'headphones'));
     if (isStudio) setStudioView('files');
     else delete document.body.dataset.studioView;
-    $('#set-mode-listener').setAttribute('aria-pressed', String(!isStudio));
-    $('#set-mode-studio').setAttribute('aria-pressed', String(isStudio));
-    $('#set-mode-listener')?.classList.toggle('active', !isStudio);
-    $('#set-mode-studio')?.classList.toggle('active', isStudio);
 
     // Context panel is hidden by default in Listener mode, open by default in Studio mode
     const hidePanel = !isStudio;
@@ -3109,8 +3096,6 @@ scheduleRefresh();
   // Titlebar Mode Pill & Context Panel Toggle
   $('#mode-toggle-pill')?.addEventListener('click', () => void musicPlatform.openModePicker());
   // Settings: Mode Switcher + Crossfade + Audio Cache
-  $('#set-mode-listener')?.addEventListener('click', () => musicPlatform.setMode('listener'));
-  $('#set-mode-studio')?.addEventListener('click', () => musicPlatform.setMode('studio'));
 
   const cfInput = $('#crossfade-setting');
   if (cfInput) {
@@ -3130,20 +3115,20 @@ scheduleRefresh();
     try {
       const st = await api('/api/music/cache');
       const mb = ((st.bytes || 0) / 1048576).toLocaleString('ru-RU', { maximumFractionDigits: 1 });
-      info.textContent = `Кеш аудио · ${mb} МБ`;
+      info.textContent = `Кэш аудио · ${mb} МБ`;
     } catch {
-      info.textContent = 'Кеш аудио недоступен';
+      info.textContent = 'Кэш аудио недоступен';
     }
   }
 
   $('#clear-audio-cache')?.addEventListener('click', async () => {
     try {
       await api('/api/music/cache/clear', { method: 'POST' });
-      toast('Кеш аудио очищен');
+      toast('Кэш аудио очищен');
       await refreshCacheStats();
       await musicPlatform.refreshMusicLibrary();
     } catch (e) {
-      toast(e.message || 'Не удалось очистить кеш');
+      toast(e.message || 'Не удалось очистить кэш');
     }
   });
 
@@ -3160,9 +3145,4 @@ scheduleRefresh();
   }
   void musicPlatform.refreshMusicLibrary();
   void refreshCacheStats();
-
-  // First-run / post-update Mode Picker (shown once until user picks a mode)
-  if (localStorage.getItem('mode-chosen') !== 'true') {
-    setTimeout(() => void musicPlatform.openModePicker({ force: false }), 250);
-  }
 }

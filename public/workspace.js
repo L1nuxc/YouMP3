@@ -56,8 +56,50 @@ export function ask(title, message, options = {}) {
       button(options.confirm || 'Продолжить', () => form.requestSubmit(), 'primary'),
     );
     form.append(actions);
+    let confirmed = !options.hold;
+    if (options.hold) {
+      const accept = actions.lastElementChild;
+      accept.onclick = null;
+      accept.classList.add('hold-confirm');
+      let timeout;
+      const cancel = () => {
+        clearTimeout(timeout);
+        timeout = null;
+        accept.classList.remove('holding');
+      };
+      const start = () => {
+        if (timeout) return;
+        accept.classList.add('holding');
+        timeout = setTimeout(() => {
+          if (!d.open) return;
+          confirmed = true;
+          form.requestSubmit();
+        }, 1400);
+      };
+      accept.onpointerdown = (event) => {
+        if (event.button === 0 && event.isPrimary) start();
+      };
+      accept.onkeydown = (event) => {
+        if (['Enter', ' '].includes(event.key)) {
+          event.preventDefault();
+          if (!event.repeat) start();
+        }
+      };
+      for (const event of ['pointerup', 'pointerleave', 'pointercancel', 'blur', 'keyup'])
+        accept.addEventListener(event, cancel);
+      window.addEventListener('blur', cancel);
+      d.addEventListener(
+        'close',
+        () => {
+          cancel();
+          window.removeEventListener('blur', cancel);
+        },
+        { once: true },
+      );
+    }
     form.onsubmit = (e) => {
       e.preventDefault();
+      if (!confirmed) return;
       if (input && !input.value.trim()) return;
       d.returnValue = 'yes';
       d.close('yes');
@@ -1568,9 +1610,9 @@ export function installWorkspace(ctx) {
     d.showModal();
   }
   const settings = $('.settings-card'),
-    storage = el('section');
+    storage = el('details', undefined, 'storage-details');
   storage.append(
-    el('h2', 'Библиотека и резервная копия'),
+    el('summary', 'Библиотека и резервные копии'),
     el(
       'p',
       'Копия сохраняет музыку и настройки обоих режимов, плейлисты, избранное, альбомы и подписки. При восстановлении настройки заменяются. Существующие плейлисты сохраняются. История и кеш не копируются.',
@@ -1685,7 +1727,7 @@ export function installWorkspace(ctx) {
                 await ask(
                   'Удалить файлы навсегда?',
                   'Будут удалены только копии удалённых треков внутри библиотеки YouMP3.',
-                  { confirm: 'Удалить файлы' },
+                  { confirm: 'Удерживайте для удаления', hold: true },
                 )
               ) {
                 await post('/api/storage/clean', { purge: true });
@@ -1706,27 +1748,45 @@ export function installWorkspace(ctx) {
     ),
   );
   storage.append(storageActions);
-  settings.append(storage);
-  const stepSection = el('section');
-  stepSection.append(el('h2', 'Управление плеером'));
-  const stepLabel = el('label', 'Шаг перемотки'),
-    stepSelect = el('select');
-  stepSelect.setAttribute('aria-label', 'Шаг перемотки');
-  for (const n of [5, 10, 15, 30]) stepSelect.append(new Option(n + ' секунд', n));
-  stepSelect.value = read('seek-step', 5);
-  stepSelect.onchange = () => {
-    write('seek-step', +stepSelect.value);
+  $('#storage-settings').append(storage);
+  settings.append($('#mode-section'));
+  const stepSection = $('#playback-settings');
+  const stepLabel = el('div', 'Шаг перемотки', 'pref-row');
+  const steps = [5, 10, 15, 30];
+  const stepGroup = el('div', undefined, 'seek-stepper');
+  const stepValue = el('output');
+  stepValue.setAttribute('aria-label', 'Шаг перемотки');
+  let stepIndex = Math.max(0, steps.indexOf(Number(read('seek-step', 5))));
+  const minus = button('−', () => changeStep(-1));
+  const plus = button('+', () => changeStep(1));
+  minus.setAttribute('aria-label', 'Уменьшить шаг перемотки');
+  plus.setAttribute('aria-label', 'Увеличить шаг перемотки');
+  function changeStep(direction) {
+    stepIndex = Math.max(0, Math.min(steps.length - 1, stepIndex + direction));
+    stepValue.textContent = steps[stepIndex] + ' с';
+    minus.disabled = stepIndex === 0;
+    plus.disabled = stepIndex === steps.length - 1;
+    if (!direction) return;
+    if (!matchMedia('(prefers-reduced-motion: reduce)').matches)
+      stepValue.animate(
+        [
+          { transform: 'translateY(' + direction * 13 + 'px)', opacity: 0 },
+          { transform: 'none', opacity: 1 },
+        ],
+        { duration: 220 },
+      );
+    write('seek-step', steps[stepIndex]);
     syncSeekStepLabels();
-  };
-  stepLabel.append(stepSelect);
-  stepLabel.className = 'setting-field';
+  }
+  changeStep(0);
+  stepGroup.append(minus, stepValue, plus);
+  stepLabel.append(stepGroup);
   const playerSettingsActions = el('div', undefined, 'settings-actions');
   playerSettingsActions.append(
     button('Горячие клавиши', showShortcuts),
     button('Повторить знакомство', showIntro),
   );
   stepSection.append(stepLabel, playerSettingsActions);
-  settings.append(stepSection);
   function showShortcuts() {
     const d = el('dialog', undefined, 'shortcuts-dialog');
     d.append(el('h2', 'Горячие клавиши'));
@@ -1841,15 +1901,30 @@ export function installWorkspace(ctx) {
     },
     true,
   );
-  const notice = el('aside', undefined, 'update-notice');
-  notice.hidden = true;
-  notice.setAttribute('aria-live', 'polite');
+  const updateLink = $('#sidebar-update');
+  const notice = el('aside', undefined, 'music-popover update-panel');
+  notice.popover = 'auto';
+  notice.setAttribute('aria-label', 'Обновление YouMP3');
+  updateLink.setAttribute('aria-haspopup', 'dialog');
+  updateLink.popoverTargetElement = notice;
   document.body.append(notice);
-  let dismissedVersion = '',
-    lastUpdateSig = '',
-    lastRenderedUpdateSig = '';
+  const positionUpdate = () => {
+    if (!notice.matches(':popover-open')) return;
+    const r = updateLink.getBoundingClientRect();
+    notice.style.left =
+      Math.max(10, Math.min(r.right + 16, innerWidth - notice.offsetWidth - 12)) + 'px';
+    notice.style.top = Math.max(10, r.bottom - notice.offsetHeight) + 'px';
+  };
+  new ResizeObserver(positionUpdate).observe(notice);
+  window.addEventListener('resize', positionUpdate);
+  let lastRenderedUpdateSig = '';
+  function updateVisibility(visible) {
+    updateLink.hidden = $('#update-dot').hidden = !visible;
+    if (!visible && notice.matches(':popover-open')) notice.hidePopover();
+  }
   async function updateUpdates() {
     if (!window.desktop?.updateState) {
+      updateVisibility(false);
       if (lastRenderedUpdateSig !== 'no-desktop') {
         lastRenderedUpdateSig = 'no-desktop';
         $('#update-status').textContent = 'Обновления доступны в установленном приложении Windows.';
@@ -1862,7 +1937,14 @@ export function installWorkspace(ctx) {
       const sig = JSON.stringify(s);
       if (sig === lastRenderedUpdateSig) return;
       lastRenderedUpdateSig = sig;
-      $('#update-dot').hidden = !['available', 'ready'].includes(s.status);
+      const visible = ['available', 'downloading', 'ready'].includes(s.status);
+      updateVisibility(visible);
+      updateLink.querySelector('.sidebar-label').textContent =
+        s.status === 'downloading'
+          ? 'Загрузка ' + (s.percent || 0) + '%'
+          : s.status === 'ready'
+            ? 'Установить'
+            : 'Обновить';
       $('#update-status').textContent =
         'Версия ' +
         s.version +
@@ -1889,14 +1971,12 @@ export function installWorkspace(ctx) {
         lastRenderedUpdateSig = '';
         await updateUpdates();
       });
-      if (
-        sig !== lastUpdateSig &&
-        ['available', 'downloading', 'ready'].includes(s.status) &&
-        dismissedVersion !== s.next
-      ) {
-        lastUpdateSig = sig;
+      if (visible) {
         notice.replaceChildren(
-          el('strong', s.status === 'ready' ? 'Обновление готово' : 'Доступна версия ' + s.next),
+          el(
+            'strong',
+            s.status === 'ready' ? 'Обновление готово' : 'Обновление YouMP3 ' + (s.next || ''),
+          ),
           el('p', s.message),
           button(
             s.status === 'ready'
@@ -1907,17 +1987,13 @@ export function installWorkspace(ctx) {
             () => action.click(),
             'primary',
           ),
-          iconButton('close', 'Позже', () => {
-            dismissedVersion = s.next;
-            notice.hidden = true;
-          }),
+          button('Позже', () => notice.hidePopover()),
         );
         notice.querySelector('.primary').disabled = s.status === 'downloading';
-        notice.hidden = false;
-      } else if (!['available', 'downloading', 'ready'].includes(s.status)) {
-        notice.hidden = true;
       }
     } catch {
+      updateVisibility(false);
+      lastRenderedUpdateSig = '';
       $('#update-status').textContent = 'Не удалось получить состояние обновления.';
     }
   }
