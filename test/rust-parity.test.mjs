@@ -73,7 +73,12 @@ test('Rust backend opens existing Node SQLite databases and preserves listener/s
     listenerDb.setFavorite('dz:1001', true);
     listenerDb.createPlaylist({ title: 'Легенды', trackIds: ['dz:1001'] });
     listenerDb.followArtist({ artist_id: 4505880, name: 'Кино' });
-    listenerDb.saveAlbum({ album_id: 9001, title: 'Группа крови', artist: 'Кино', artist_id: 4505880 });
+    listenerDb.saveAlbum({
+      album_id: 9001,
+      title: 'Группа крови',
+      artist: 'Кино',
+      artist_id: 4505880,
+    });
     listenerDb.setAlbumTracks(9001, [{ id: 'dz:1001', title: 'Группа крови', artist: 'Кино' }]);
     listenerDb.dislikeTrack({ id: 'dz:9999', title: 'Skip Me', artist: 'Nope' });
     listenerDb.close();
@@ -348,7 +353,10 @@ test('Rust backend full API contract parity: static assets, music library, auth,
     assert.equal(trimmed.status, 'done');
 
     // Trash + Storage report + Clean purge
-    assert.equal((await fetch(`${srv.baseUrl}/api/trash/${trimId}`, { method: 'POST' })).status, 200);
+    assert.equal(
+      (await fetch(`${srv.baseUrl}/api/trash/${trimId}`, { method: 'POST' })).status,
+      200,
+    );
     const storage = await (await fetch(`${srv.baseUrl}/api/storage`)).json();
     assert.equal(storage.deleted, 1);
     const clean = await fetch(`${srv.baseUrl}/api/storage/clean`, {

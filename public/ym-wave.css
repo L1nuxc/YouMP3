@@ -272,7 +272,8 @@
   position: relative;
   z-index: 20;
   margin-top: 14px;
-  width: min(500px, calc(100vw - 48px));
+  width: min(500px, 100%);
+  scroll-margin-block: 14px;
   padding: 16px 18px 18px;
   border-radius: 20px;
   background: linear-gradient(180deg, rgba(28, 30, 36, 0.98), rgba(20, 21, 26, 0.98));
@@ -285,6 +286,12 @@
   gap: 14px;
   text-align: left;
   animation: ymWaveTunerIn 170ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ym-wave-tuner {
+    animation: none;
+  }
 }
 
 .ym-wave-tuner[hidden] {

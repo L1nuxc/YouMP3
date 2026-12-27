@@ -308,6 +308,17 @@
     background-color 0.22s,
     box-shadow 0.22s;
 }
+@media (min-width: 701px) and (max-width: 1100px) {
+  .player-bar:not(.has-track) .player-like {
+    display: none;
+  }
+  .player-bar:not(.has-track) .player-track-name > span {
+    white-space: normal;
+    line-height: 1.25;
+    overflow-wrap: anywhere;
+  }
+}
+
 .player-bar.has-track {
   cursor: pointer;
 }

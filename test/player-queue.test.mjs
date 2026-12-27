@@ -77,3 +77,73 @@ test('only editing the prepared successor discards its audio, including while pa
   assert.equal(discarded, 1);
   assert.equal(engine.current.id, 'B');
 });
+
+test('batch enqueue ignores duplicate selections and a no-op keeps Wave active', () => {
+  const engine = player();
+  engine.context = 'wave';
+  const original = engine.queue;
+  assert.equal(engine.enqueueTracks([song('B'), null, {}]), 0);
+  assert.equal(engine.context, 'wave');
+  assert.equal(engine.queue, original);
+  assert.equal(engine.enqueueTracks([song('E'), song('F'), song('E'), song('B')], true), 2);
+  assert.equal(engine.context, undefined);
+  assert.equal(ids(engine), 'ABEFCD');
+  assert.equal(engine.undoQueueEdit(), true);
+  assert.equal(ids(engine), 'ABCDE');
+});
+
+test('batch enqueue under shuffle keeps the history and current track in original order', () => {
+  const engine = player();
+  const [history, current] = engine.queue;
+  engine.toggleShuffle();
+  engine.enqueueTracks([song('A'), song('B'), song('C')], true);
+  assert.ok(engine.originalOrder.includes(history));
+  assert.ok(engine.originalOrder.includes(current));
+  assert.equal(engine.originalOrder.length, engine.queue.length);
+  assert.equal(engine.current, current);
+  engine.toggleShuffle();
+  assert.equal(ids(engine), 'ABACDE');
+});
+
+test('shuffle publishes a new queue snapshot for the open queue panel', () => {
+  const engine = player();
+  const before = engine.queue;
+  engine.toggleShuffle();
+  assert.notEqual(engine.queue, before);
+  assert.equal(before.map((t) => t.id).join(''), 'ABCDE');
+  assert.equal(engine.current, before[1]);
+});
+
+test('invalid seek cannot poison a restored position or reach a remote player', () => {
+  const engine = player();
+  engine.restoredPosition = 12;
+  for (const bad of [NaN, Infinity, -Infinity, undefined]) engine.seek(bad);
+  assert.equal(engine.restoredPosition, 12);
+  engine.remote = {};
+  engine.remoteControl = () => assert.fail('invalid seek was forwarded');
+  engine.seek(NaN);
+});
+
+test('native seek lock is released before accepting the next track clock', () => {
+  const engine = player();
+  engine.nativeActive = true;
+  engine.seek(76);
+  assert.equal(engine.nativeSeekTarget, 76);
+  engine.clearSeek();
+  engine.index++;
+  engine.handleNativeState({ trackId: 'C', time: 0.4, duration: 100, playing: false });
+  assert.equal(engine.nativeTime, 0.4);
+});
+
+test('repeated volume at the same level causes no native or UI traffic', () => {
+  const engine = player();
+  let changes = 0;
+  let writes = 0;
+  engine.nativeAvailable = true;
+  engine.nativeAudio = { setVolume: async () => ++writes };
+  engine.addEventListener('change', () => ++changes);
+  engine.setVolume(0.37);
+  for (let i = 0; i < 100; i++) engine.setVolume(0.37);
+  assert.equal(changes, 1);
+  assert.equal(writes, 1);
+});

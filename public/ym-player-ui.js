@@ -372,13 +372,13 @@ export function createYaMusicPlayerUI({
   function fillRange(el) {
     const max = Number(el.max);
     const fill = max > 0 ? Math.max(0, Math.min(100, (Number(el.value) / max) * 100)) : 0;
-    el.style.setProperty('--range-fill', `${fill}%`);
-    el.setAttribute(
-      'aria-valuetext',
-      el.hasAttribute('data-volume')
-        ? `${Math.round(Number(el.value) * 100)}%`
-        : formatTime(Number(el.value)),
-    );
+    const percent = fill + '%';
+    if (el.style.getPropertyValue('--range-fill') !== percent)
+      el.style.setProperty('--range-fill', percent);
+    const label = el.hasAttribute('data-volume')
+      ? Math.round(Number(el.value) * 100) + '%'
+      : formatTime(Number(el.value));
+    if (el.getAttribute('aria-valuetext') !== label) el.setAttribute('aria-valuetext', label);
   }
 
   let lastElapsedText = '';
@@ -391,13 +391,12 @@ export function createYaMusicPlayerUI({
     const duration = engine.duration;
     const contiguous = buffered?.length === 1 && buffered.start(0) === 0 && duration > 0;
     const endPct = contiguous ? Math.round((1000 * buffered.end(0)) / duration) / 10 : 0;
-    const sig = contiguous
+    let sig = contiguous
       ? `c:${endPct}`
       : buffered && duration > 0
         ? `m:${buffered.length}:${duration}`
         : 'e';
-    if (sig === lastBufferSig && !dialogEl.open) return;
-    lastBufferSig = sig;
+    // Disjoint ranges can move even while their count stays unchanged.
 
     const stops = ['var(--ym-range-track) 0%'];
     if (!contiguous && buffered && duration > 0) {
@@ -409,6 +408,10 @@ export function createYaMusicPlayerUI({
         );
       }
     }
+    if (!contiguous && buffered?.length) sig += stops.join(',');
+    sig += dialogEl.open ? ':open' : ':closed';
+    if (sig === lastBufferSig) return;
+    lastBufferSig = sig;
     stops.push('var(--ym-range-track) 100%');
     const layer = contiguous
       ? 'linear-gradient(to right, var(--range-buffer) 0 var(--buffer-end), var(--ym-range-track) var(--buffer-end) 100%)'
@@ -528,12 +531,12 @@ export function createYaMusicPlayerUI({
         if (!el.matches(':active')) el.value = String(pos);
         fillRange(el);
       }
-      if (elapsedChanged || dialogEl.open) {
+      if (elapsedChanged) {
         for (const el of root.querySelectorAll('[data-elapsed]')) {
           if (el.textContent !== elapsedText) el.textContent = elapsedText;
         }
       }
-      if (durationChanged || dialogEl.open) {
+      if (durationChanged) {
         for (const el of root.querySelectorAll('[data-duration]')) {
           if (el.textContent !== durationText) el.textContent = durationText;
         }
@@ -596,6 +599,7 @@ export function createYaMusicPlayerUI({
       </div>
       <div class="mobile-progress">${playerRange('seek', engine.time, engine.duration, !t)}</div>`;
 
+    lastElapsedText = lastDurationText = lastBufferSig = '';
     mountPlayerRanges(barEl);
     if (playlistMenuTrigger && !playlistMenuTrigger.isConnected) closePlaylistMenu();
     updatePlayerControls();
@@ -1180,7 +1184,7 @@ export function createYaMusicPlayerUI({
       lyricsTab === 'synced' &&
       !followLyrics &&
       lyricLines.length > 0;
-    pill.hidden = !show;
+    if (pill.hidden === show) pill.hidden = !show;
   }
 
   function setLyricsFollowing(enabled) {
@@ -1221,10 +1225,12 @@ export function createYaMusicPlayerUI({
     if (!wrap || !label) return;
     const shown =
       dialogEl.classList.contains('show-lyrics') && lyricsTab === 'synced' && syncedAvailable;
-    wrap.hidden = !shown;
+    if (wrap.hidden === shown) wrap.hidden = !shown;
     dock?.classList.toggle('has-sync', shown);
     const sec = (lyricOffsetMs / 1000).toFixed(1);
-    label.textContent = `${lyricOffsetMs > 0 ? '+' : ''}${sec}с`;
+    const text = (lyricOffsetMs > 0 ? '+' : '') + sec + 'с';
+    if (label.textContent === text && label.dataset.tooltip) return;
+    label.textContent = text;
     label.classList.toggle('is-shifted', lyricOffsetMs !== 0);
     label.dataset.tooltip =
       lyricOffsetMs !== 0
@@ -1296,19 +1302,25 @@ export function createYaMusicPlayerUI({
     if (index === activeLyric) return;
     const previous = activeLyric;
     activeLyric = index;
-    dialogEl.querySelectorAll('[data-line]').forEach((line) => {
-      const position = Number(line.dataset.line);
+    // Normal playback changes only the outgoing, current and next lines.
+    const scroll = dialogEl.querySelector('.lyrics-scroll');
+    const lines = scroll?.children;
+    const adjacent = previous >= 0 && Math.abs(index - previous) === 1;
+    const from = adjacent ? Math.min(previous, index) : 0;
+    const end = adjacent ? Math.max(previous, index) + 2 : lyricLines.length;
+    for (let position = Math.max(0, from); position < end; position++) {
+      const line = lines?.[position];
+      if (!line?.hasAttribute('data-line')) continue;
       const active = position === index;
       line.classList.toggle('active-line', active);
       line.classList.toggle('past-line', position < index);
       line.classList.toggle('next-line', position === index + 1);
       if (active) line.setAttribute('aria-current', 'true');
       else line.removeAttribute('aria-current');
-    });
-    const current = dialogEl.querySelector(`[data-line="${index}"]`);
-    const scroll = dialogEl.querySelector('.lyrics-scroll');
+    }
+    const current = lines?.[index];
     if (current && animate && index === previous + 1 && previous >= 0) {
-      const departing = scroll?.querySelector(`[data-line="${previous}"]`);
+      const departing = lines?.[previous];
       if (departing) animateLyricEcho(departing);
     }
     if (current && scroll && scroll.clientHeight > 0 && followLyrics) {
@@ -1675,6 +1687,7 @@ export function createYaMusicPlayerUI({
       );
     }
     activeLyric = -1;
+    lastSyncedState = null;
     updateLyrics(false);
   }
 
@@ -1732,6 +1745,7 @@ export function createYaMusicPlayerUI({
           void callbacks.onSaveLyricsOffset?.(t, lyricOffsetMs);
         }
       }
+      lastSyncedState = null;
       lyricLines = data.instrumental ? [] : parseLrc(syncedLrc);
       if (!lyricLines.length && !data.instrumental && plainText) {
         plainLyricLines = String(plainText)
@@ -1900,6 +1914,7 @@ export function createYaMusicPlayerUI({
     const coverStage = dialogEl.querySelector('.expanded-cover-frame');
     mountCoverParallax(coverStage);
     disposeCoverRipple = mountCoverRipple(coverStage);
+    lastElapsedText = lastDurationText = lastBufferSig = '';
     mountPlayerRanges(dialogEl);
     updatePlayerControls();
     updateProgress();
@@ -2210,7 +2225,9 @@ export function createYaMusicPlayerUI({
         const gUrl = target.dataset.url || target.getAttribute('href') || '';
         if (gUrl) {
           if (window.desktop?.openSource) {
-            void window.desktop.openSource(gUrl).catch(() => window.open(gUrl, '_blank', 'noopener'));
+            void window.desktop
+              .openSource(gUrl)
+              .catch(() => window.open(gUrl, '_blank', 'noopener'));
           } else {
             window.open(gUrl, '_blank', 'noopener');
           }
@@ -2338,6 +2355,7 @@ export function createYaMusicPlayerUI({
           fillRange(input);
           const pos = Number(input.value);
           if (Number.isFinite(pos)) {
+            lastElapsedText = '';
             for (const el of root.querySelectorAll('[data-elapsed]')) {
               el.textContent = formatTime(pos);
             }

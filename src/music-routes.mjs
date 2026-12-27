@@ -361,7 +361,10 @@ export function createMusicRouter({
       const seedPlaylistId = (u.searchParams.get('seed_playlist') || '').trim();
       const userProfile = buildUserProfile();
       if (seedArtistId > 0) {
-        userProfile.seedArtists = [{ id: seedArtistId, name: '', weight: 20 }, ...(userProfile.seedArtists || [])];
+        userProfile.seedArtists = [
+          { id: seedArtistId, name: '', weight: 20 },
+          ...(userProfile.seedArtists || []),
+        ];
       } else if (seedPlaylistId) {
         const pl = (db.getPlaylists() || []).find((p) => p.id === seedPlaylistId);
         if (pl?.tracks?.length) {
@@ -1161,13 +1164,17 @@ export function createMusicRouter({
             });
             if (!r.ok) throw new Error(`Spotify HTTP ${r.status}`);
             const html = await r.text();
-            const nm = html.match(/<script[^>]*id=["']__NEXT_DATA__["'][^>]*>([\s\S]*?)<\/script>/i);
+            const nm = html.match(
+              /<script[^>]*id=["']__NEXT_DATA__["'][^>]*>([\s\S]*?)<\/script>/i,
+            );
             const data = nm ? JSON.parse(nm[1]) : null;
             const entity = data?.props?.pageProps?.state?.data?.entity;
             title = String(entity?.name || entity?.title || 'Импорт из Spotify').trim();
             for (const item of entity?.trackList || []) {
               const t = String(item?.title || '').trim();
-              const a = String(item?.subtitle || '').replace(/\u00a0/g, ' ').trim();
+              const a = String(item?.subtitle || '')
+                .replace(/\u00a0/g, ' ')
+                .trim();
               if (t) tracks.push({ artist: a, title: t });
             }
           } else if (/music\.yandex\./i.test(urlStr)) {
@@ -1180,7 +1187,10 @@ export function createMusicRouter({
             if (um) {
               const r = await fetch(
                 `https://api.music.yandex.net/users/${encodeURIComponent(um[1])}/playlists/${encodeURIComponent(um[2])}`,
-                { headers: { 'User-Agent': 'Yandex-Music-API' }, signal: AbortSignal.timeout(12000) },
+                {
+                  headers: { 'User-Agent': 'Yandex-Music-API' },
+                  signal: AbortSignal.timeout(12000),
+                },
               );
               if (r.ok) {
                 const j = await r.json();
@@ -1190,7 +1200,10 @@ export function createMusicRouter({
             } else if (pm) {
               const r = await fetch(
                 `https://api.music.yandex.net/playlist/${encodeURIComponent(pm[1])}`,
-                { headers: { 'User-Agent': 'Yandex-Music-API' }, signal: AbortSignal.timeout(12000) },
+                {
+                  headers: { 'User-Agent': 'Yandex-Music-API' },
+                  signal: AbortSignal.timeout(12000),
+                },
               );
               if (r.ok) {
                 const j = await r.json();
@@ -1201,7 +1214,10 @@ export function createMusicRouter({
             } else if (am) {
               const r = await fetch(
                 `https://api.music.yandex.net/albums/${encodeURIComponent(am[1])}/with-tracks`,
-                { headers: { 'User-Agent': 'Yandex-Music-API' }, signal: AbortSignal.timeout(12000) },
+                {
+                  headers: { 'User-Agent': 'Yandex-Music-API' },
+                  signal: AbortSignal.timeout(12000),
+                },
               );
               if (r.ok) {
                 const j = await r.json();

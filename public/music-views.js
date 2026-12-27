@@ -277,7 +277,10 @@ export function createMusicPlatformController({
     }
 
     const footnote = hero.querySelector('#wave-hero-footnote');
-    if (footnote) footnote.innerHTML = waveFootnoteHtml();
+    if (footnote) {
+      const html = waveFootnoteHtml();
+      if (footnote.innerHTML !== html) footnote.innerHTML = html;
+    }
 
     const activePreset = getActiveWavePresetId();
     for (const chip of hero.querySelectorAll('[data-wave-preset]')) {
@@ -325,9 +328,10 @@ export function createMusicPlatformController({
     syncWaveHeroUI();
   });
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && state.waveTunerOpen) {
+    if (e.key === 'Escape' && state.waveTunerOpen && !homeRoot?.hidden) {
       state.waveTunerOpen = false;
       syncWaveHeroUI();
+      homeRoot?.querySelector('#wave-tune-toggle')?.focus();
     }
   });
 
@@ -492,7 +496,20 @@ export function createMusicPlatformController({
 
   function playlistsForTrack(trackId) {
     if (!trackId) return [];
-    return state.library.playlists.filter((p) => (p.tracks || []).some((t) => t.id === trackId));
+    const lists = state.library.playlists;
+    if (!indexes.has(lists)) {
+      const byTrack = new Map();
+      for (const playlist of lists) {
+        for (const track of playlist.tracks || []) {
+          if (!track?.id) continue;
+          if (!byTrack.has(track.id)) byTrack.set(track.id, []);
+          const entries = byTrack.get(track.id);
+          if (entries.at(-1) !== playlist) entries.push(playlist);
+        }
+      }
+      indexes.set(lists, byTrack);
+    }
+    return indexes.get(lists).get(trackId) || [];
   }
 
   function syncRowPlaylists() {
@@ -679,9 +696,7 @@ export function createMusicPlatformController({
   }
 
   function isCollectionPlaying(tracks) {
-    return (
-      isCollectionLoaded(tracks) && (engine.playing || (engine.loading && !engine.paused))
-    );
+    return isCollectionLoaded(tracks) && (engine.playing || (engine.loading && !engine.paused));
   }
 
   function setPlayPauseButtonState(btn, isPlayingNow) {
@@ -731,7 +746,7 @@ export function createMusicPlatformController({
     }
     const favBtn = favoritesRoot?.querySelector('#favorites-play-all');
     if (favBtn) {
-      setPlayPauseButtonState(favBtn, isCollectionPlaying(getFilteredFavorites()));
+      setPlayPauseButtonState(favBtn, isCollectionPlaying(displayedFavorites));
     }
   }
 
@@ -1073,6 +1088,8 @@ export function createMusicPlatformController({
         catalogRoot.querySelector('[data-catalog-type="' + more.dataset.resultsTab + '"]')?.click();
         return;
       }
+      // A checkbox click must not fall through to the row's playback shortcut.
+      if (event.target.closest('input,select,textarea')) return;
       const playBtn =
         event.target.closest('[data-play-track]') ||
         (!event.target.closest('button,a') &&
@@ -1817,10 +1834,24 @@ export function createMusicPlatformController({
         e.stopPropagation();
         state.waveTunerOpen = !state.waveTunerOpen;
         syncWaveHeroUI();
+        if (state.waveTunerOpen) {
+          const panel = homeRoot.querySelector('#wave-tuner-panel');
+          requestAnimationFrame(() => {
+            if (panel?.isConnected && !panel.hidden) {
+              panel.scrollIntoView({
+                block: 'nearest',
+                behavior: matchMedia('(prefers-reduced-motion: reduce)').matches
+                  ? 'instant'
+                  : 'smooth',
+              });
+            }
+          });
+        }
       });
       homeRoot.querySelector('#wave-tuner-close')?.addEventListener('click', () => {
         state.waveTunerOpen = false;
         syncWaveHeroUI();
+        homeRoot.querySelector('#wave-tune-toggle')?.focus();
       });
       for (const b of homeRoot.querySelectorAll('[data-wave-char]')) {
         b.addEventListener('click', () => {
@@ -1925,8 +1956,8 @@ export function createMusicPlatformController({
   }
 
   // --- Dedicated Favorites Page (Listener Mode) ---
-  function getFilteredFavorites() {
-    const allFavs = getAllFavoriteTracks();
+  let displayedFavorites = [];
+  function getFilteredFavorites(allFavs = getAllFavoriteTracks()) {
     const q = state.favoritesQuery.trim().toLowerCase();
     const matches = libraryMatcher(q);
     const filtered = allFavs.filter(
@@ -1950,7 +1981,8 @@ export function createMusicPlatformController({
     const allFavs = getAllFavoriteTracks();
     registerTracks(allFavs);
     const q = state.favoritesQuery.trim().toLowerCase();
-    const filtered = getFilteredFavorites();
+    const filtered = getFilteredFavorites(allFavs);
+    displayedFavorites = filtered;
     const isFiltered = Boolean(q || state.favoritesOfflineOnly);
 
     const existingSearch = favoritesRoot.querySelector('#favorites-search-input');
@@ -2042,12 +2074,15 @@ export function createMusicPlatformController({
 
     const body = favoritesRoot.querySelector('#favorites-tracks-body');
     if (!filtered.length) {
+      stopBatch(body);
       body.innerHTML = `<div class="music-empty-box">${iconMarkup('heart')}<h3>${q || state.favoritesOfflineOnly ? 'Ничего не найдено' : 'Любимых треков пока нет'}</h3><p>${q ? 'Попробуйте изменить запрос.' : state.favoritesOfflineOnly ? 'Нет офлайн-треков среди любимых.' : 'Нажимайте на сердце у понравившихся песен — они соберутся здесь.'}</p></div>`;
     } else {
-      body.innerHTML = `<div class="music-track-list">${filtered
-        .map((t, i) => renderTrackRow(t, i))
-        .join('')}</div>`;
-      wireTrackContainer(body, filtered);
+      showTrackBatches(body, filtered, [
+        state.mode,
+        q,
+        state.favoritesSort,
+        state.favoritesOfflineOnly,
+      ]);
     }
 
     if (keepFocus && searchEl) {
@@ -2487,7 +2522,7 @@ export function createMusicPlatformController({
     const tracks = playlist.tracks;
     if (tracks.length < 2) return;
     const mode = state.mode;
-    const rows = [...container.querySelectorAll('.music-track-row')];
+    const indexOfRow = (row) => (row ? Number(row.dataset.playlistIndex) : -1);
     let dragged = null;
     let busy = false;
     const clearMark = () =>
@@ -2512,6 +2547,8 @@ export function createMusicPlatformController({
           body: JSON.stringify({ trackId, targetId: tracks[to].id }),
         });
         if (mode !== state.mode) return;
+        const batch = batches.get(container);
+        if (batch) batch.shown = Math.max(batch.shown, to + 1);
         await refreshMusicLibrary();
         if (state.detail?.id !== playlist.id) return;
         const row = detailRoot.querySelector(
@@ -2529,9 +2566,15 @@ export function createMusicPlatformController({
         container.removeAttribute('aria-busy');
       }
     }
+    container.addEventListener('click', (event) => {
+      const button = event.target.closest('[data-pl-move-up], [data-pl-move-down]');
+      if (!button) return;
+      const from = indexOfRow(button.closest('.music-track-row'));
+      void move(from, from + (button.hasAttribute('data-pl-move-up') ? -1 : 1), event.detail === 0);
+    });
     container.addEventListener('keydown', (event) => {
       if (!event.altKey || !['ArrowUp', 'ArrowDown'].includes(event.key)) return;
-      const from = rows.indexOf(event.target.closest('.music-track-row'));
+      const from = indexOfRow(event.target.closest('.music-track-row'));
       if (from < 0) return;
       event.preventDefault();
       void move(from, from + (event.key === 'ArrowUp' ? -1 : 1), true);
@@ -2549,7 +2592,7 @@ export function createMusicPlatformController({
       event.dataTransfer.dropEffect = 'move';
       clearMark();
       if (target !== dragged)
-        target.dataset.moveEdge = rows.indexOf(target) > rows.indexOf(dragged) ? 'after' : 'before';
+        target.dataset.moveEdge = indexOfRow(target) > indexOfRow(dragged) ? 'after' : 'before';
     });
     container.addEventListener('dragleave', (event) => {
       if (!container.contains(event.relatedTarget)) clearMark();
@@ -2559,7 +2602,7 @@ export function createMusicPlatformController({
       if (!dragged || !target) return;
       event.preventDefault();
       clearMark();
-      void move(rows.indexOf(dragged), rows.indexOf(target));
+      void move(indexOfRow(dragged), indexOfRow(target));
     });
     container.addEventListener('dragend', () => {
       clearMark();
@@ -2650,6 +2693,7 @@ export function createMusicPlatformController({
   }
 
   function renderDetail() {
+    const previousPlaylist = stopBatch(detailRoot?.querySelector('#playlist-tracks-box'));
     if (!detailRoot || !state.detail?.data) return;
     const { kind, data } = state.detail;
 
@@ -2942,7 +2986,20 @@ export function createMusicPlatformController({
     }
 
     if (kind === 'playlist') {
+      if (state.selectionPlaylist !== data.id || state.selectionMode !== state.mode) {
+        state.selectionPlaylist = data.id;
+        state.selectionMode = state.mode;
+        state.playlistSelectMode = false;
+        state.playlistSelectedIds = new Set();
+        state.playlistFilter = '';
+        state.playlistSort = 'custom';
+      }
       const allTracks = data.tracks || [];
+      if (state.playlistSelectedIds.size) {
+        const ids = new Set(allTracks.map((t) => t.id));
+        for (const id of state.playlistSelectedIds)
+          if (!ids.has(id)) state.playlistSelectedIds.delete(id);
+      }
       const pf = state.playlistFilter.trim().toLowerCase();
       const pMatch = libraryMatcher(pf);
       const filteredTracks = pf
@@ -2955,7 +3012,7 @@ export function createMusicPlatformController({
           ? filteredTracks
           : sortPlaylistTracks(filteredTracks, state.playlistSort);
       const canReorder = state.playlistSort === 'custom' && !pf && !state.playlistSelectMode;
-      const isSorted = state.playlistSort !== 'custom' && tracks.length > 1;
+      const isSorted = !pf && state.playlistSort !== 'custom' && tracks.length > 1;
       const selectedIds = state.playlistSelectedIds;
 
       const isPlayingNow = isCollectionPlaying(tracks);
@@ -3004,8 +3061,8 @@ export function createMusicPlatformController({
             : ''
         }
         ${
-          state.playlistSelectMode && selectedIds.size
-            ? `<div class="playlist-batch-bar">
+          state.playlistSelectMode
+            ? `<div class="playlist-batch-bar" ${selectedIds.size ? '' : 'hidden'}>
                 <span>Выбрано: <strong>${selectedIds.size}</strong></span>
                 <button type="button" class="pill-chip" id="pl-batch-like">${iconMarkup('heart')}В «Любимое»</button>
                 <button type="button" class="pill-chip" id="pl-batch-copy">${iconMarkup('list-plus')}В плейлист…</button>
@@ -3018,32 +3075,7 @@ export function createMusicPlatformController({
         <div class="music-track-list${state.playlistSelectMode ? ' is-select-mode' : ''}" id="playlist-tracks-box">
           ${
             tracks.length
-              ? tracks
-                  .map((t, i) => {
-                    const rowHtml = renderTrackRow(t, i, { playlistId: data.id });
-                    if (state.playlistSelectMode) {
-                      const checkedAttr = selectedIds.has(t.id) ? ' checked' : '';
-                      return rowHtml
-                        .replace('data-track-id=', `data-batch-row="1" data-track-id=`)
-                        .replace(
-                          `<span class="music-track-num">${i + 1}</span>`,
-                          `<input type="checkbox" class="pl-row-check" data-pl-check="${esc(t.id)}"${checkedAttr} aria-label="Выбрать ${esc(t.title)}" />`,
-                        );
-                    }
-                    if (canReorder && tracks.length > 1) {
-                      return rowHtml
-                        .replace(
-                          `<span class="music-track-num">${i + 1}</span>`,
-                          `<span class="pl-drag-num"><span class="pl-drag-handle" title="Перетащить">⋮⋮</span><span class="pl-num-text">${i + 1}</span></span>`,
-                        )
-                        .replace(
-                          '<button type="button" class="music-row-btn" data-track-more=',
-                          `<button type="button" class="music-row-btn pl-move-btn" data-pl-move-up="${i}"${i === 0 ? ' disabled' : ''} aria-label="Выше" title="Выше">↑</button><button type="button" class="music-row-btn pl-move-btn" data-pl-move-down="${i}"${i === tracks.length - 1 ? ' disabled' : ''} aria-label="Ниже" title="Ниже">↓</button><button type="button" class="music-row-btn" data-track-more=`,
-                        );
-                    }
-                    return rowHtml;
-                  })
-                  .join('')
+              ? ''
               : pf
                 ? `<div class="music-empty-box">${iconMarkup('search')}<h3>Совпадений нет</h3><p>Попробуйте изменить фильтр.</p></div>`
                 : `<div class="music-empty-box">${iconMarkup('music-2')}<h3>Плейлист пока пуст</h3><p>Нажмите «Добавить треки» или перетащите песню на плейлист в боковом меню.</p></div>`
@@ -3204,7 +3236,9 @@ export function createMusicPlatformController({
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ trackIds: tracks.map((t) => t.id) }),
           });
+          if (state.mode !== mode || state.detail?.id !== data.id) return;
           state.playlistSort = 'custom';
+          renderDetail();
           await refreshMusicLibrary();
           onToast?.('Порядок треков закреплён');
         } catch (err) {
@@ -3216,18 +3250,33 @@ export function createMusicPlatformController({
         if (!state.playlistSelectMode) state.playlistSelectedIds.clear();
         renderDetail();
       });
+      const selectionBar = detailRoot.querySelector('.playlist-batch-bar');
+      function syncSelection() {
+        if (!selectionBar) return;
+        selectionBar.hidden = !selectedIds.size;
+        selectionBar.querySelector('strong').textContent = String(selectedIds.size);
+      }
       detailRoot.querySelector('#pl-batch-clear')?.addEventListener('click', () => {
-        state.playlistSelectedIds.clear();
-        renderDetail();
+        selectedIds.clear();
+        for (const cb of detailRoot.querySelectorAll('[data-pl-check]:checked')) cb.checked = false;
+        syncSelection();
+        detailRoot.querySelector('#playlist-select-toggle')?.focus({ preventScroll: true });
       });
       detailRoot.querySelector('#pl-batch-like')?.addEventListener('click', async () => {
         const selectedTracks = allTracks.filter((t) => state.playlistSelectedIds.has(t.id));
         if (!selectedTracks.length) return;
         const added = await addTracksToFavorites(selectedTracks);
-        state.playlistSelectedIds.clear();
+        if (state.mode !== mode || state.detail?.id !== data.id || state.detail.kind !== 'playlist')
+          return;
+        selectedIds.clear();
         state.playlistSelectMode = false;
+        renderDetail();
         await refreshMusicLibrary();
-        onToast?.(added ? `Добавлено в «Любимое»: ${pluralTracks(added)}` : 'Все выбранные треки уже в «Любимом»');
+        onToast?.(
+          added
+            ? `Добавлено в «Любимое»: ${pluralTracks(added)}`
+            : 'Все выбранные треки уже в «Любимом»',
+        );
       });
       detailRoot.querySelector('#pl-batch-copy')?.addEventListener('click', (e) => {
         const selectedTracks = allTracks.filter((t) => state.playlistSelectedIds.has(t.id));
@@ -3238,56 +3287,78 @@ export function createMusicPlatformController({
           renderDetail();
         });
       });
-      detailRoot.querySelector('#pl-batch-remove')?.addEventListener('click', async () => {
-        const toRemove = [...state.playlistSelectedIds];
+      detailRoot.querySelector('#pl-batch-remove')?.addEventListener('click', async (event) => {
+        const toRemove = [...selectedIds];
         if (!toRemove.length) return;
+        const button = event.currentTarget;
+        button.disabled = true;
+        let removed = 0;
         for (const tid of toRemove) {
-          await api(
-            `/api/music/playlists/${encodeURIComponent(data.id)}/tracks/${encodeURIComponent(tid)}`,
-            { method: 'DELETE' },
-          ).catch(() => {});
+          if (
+            state.mode !== mode ||
+            state.detail?.id !== data.id ||
+            state.detail.kind !== 'playlist'
+          )
+            break;
+          try {
+            await api(
+              `/api/music/playlists/${encodeURIComponent(data.id)}/tracks/${encodeURIComponent(tid)}`,
+              { method: 'DELETE' },
+            );
+            selectedIds.delete(tid);
+            removed++;
+          } catch {
+            // Keep failed tracks selected for retry.
+          }
         }
-        state.playlistSelectedIds.clear();
-        state.playlistSelectMode = false;
-        await refreshMusicLibrary();
-        onToast?.(`Удалено треков: ${toRemove.length}`);
-      });
-      for (const cb of detailRoot.querySelectorAll('[data-pl-check]')) {
-        cb.addEventListener('change', () => {
-          const tid = cb.dataset.plCheck;
-          if (cb.checked) state.playlistSelectedIds.add(tid);
-          else state.playlistSelectedIds.delete(tid);
+        button.disabled = false;
+        if (state.mode !== mode) return;
+        if (state.detail?.id === data.id && state.detail.kind === 'playlist') {
+          state.playlistSelectMode = selectedIds.size > 0;
           renderDetail();
-        });
-      }
-      for (const btn of detailRoot.querySelectorAll('[data-pl-move-up]')) {
-        btn.addEventListener('click', async (e) => {
-          e.stopPropagation();
-          const idx = Number(btn.dataset.plMoveUp);
-          if (idx <= 0 || !tracks[idx - 1]) return;
-          await api(`/api/music/playlists/${encodeURIComponent(data.id)}/tracks`, {
-            method: 'PATCH',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ trackId: tracks[idx].id, targetId: tracks[idx - 1].id }),
-          });
-          await refreshMusicLibrary();
-        });
-      }
-      for (const btn of detailRoot.querySelectorAll('[data-pl-move-down]')) {
-        btn.addEventListener('click', async (e) => {
-          e.stopPropagation();
-          const idx = Number(btn.dataset.plMoveDown);
-          if (idx < 0 || !tracks[idx + 1]) return;
-          await api(`/api/music/playlists/${encodeURIComponent(data.id)}/tracks`, {
-            method: 'PATCH',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ trackId: tracks[idx].id, targetId: tracks[idx + 1].id }),
-          });
-          await refreshMusicLibrary();
-        });
-      }
+        }
+        await refreshMusicLibrary();
+        const failed = toRemove.length - removed;
+        onToast?.(`Удалено треков: ${removed}` + (failed ? `. Не удалено: ${failed}` : ''));
+      });
+      detailRoot.querySelector('#playlist-tracks-box')?.addEventListener('change', (event) => {
+        const cb = event.target.closest('[data-pl-check]');
+        if (!cb) return;
+        if (cb.checked) selectedIds.add(cb.dataset.plCheck);
+        else selectedIds.delete(cb.dataset.plCheck);
+        syncSelection();
+      });
       const playlistRows = detailRoot.querySelector('#playlist-tracks-box');
-      wireTrackContainer(playlistRows, tracks);
+      function playlistRow(t, i) {
+        const rowHtml = renderTrackRow(t, i, { playlistId: data.id });
+        if (state.playlistSelectMode) {
+          const checkedAttr = selectedIds.has(t.id) ? ' checked' : '';
+          return rowHtml
+            .replace('data-track-id=', `data-batch-row="1" data-track-id=`)
+            .replace(
+              `<span class="music-track-num">${i + 1}</span>`,
+              `<input type="checkbox" class="pl-row-check" data-pl-check="${esc(t.id)}"${checkedAttr} aria-label="Выбрать ${esc(t.title)}" />`,
+            );
+        }
+        if (canReorder && tracks.length > 1) {
+          return rowHtml
+            .replace(
+              `<span class="music-track-num">${i + 1}</span>`,
+              `<span class="pl-drag-num"><span class="pl-drag-handle" title="Перетащить">⋮⋮</span><span class="pl-num-text">${i + 1}</span></span>`,
+            )
+            .replace(
+              '<button type="button" class="music-row-btn" data-track-more=',
+              `<button type="button" class="music-row-btn pl-move-btn" data-pl-move-up="${i}"${i === 0 ? ' disabled' : ''} aria-label="Выше" title="Выше">↑</button><button type="button" class="music-row-btn pl-move-btn" data-pl-move-down="${i}"${i === tracks.length - 1 ? ' disabled' : ''} aria-label="Ниже" title="Ниже">↓</button><button type="button" class="music-row-btn" data-track-more=`,
+            );
+        }
+        return rowHtml;
+      }
+      if (tracks.length) {
+        if (previousPlaylist) batches.set(playlistRows, previousPlaylist);
+        showTrackBatches(playlistRows, tracks, [state.mode, data.id, pf, state.playlistSort], {
+          render: playlistRow,
+        });
+      }
       if (canReorder) wirePlaylistOrder(playlistRows, data);
 
       const finder = detailRoot.querySelector('.playlist-finder');
@@ -3480,66 +3551,64 @@ export function createMusicPlatformController({
     bar.querySelector('[data-history-clear]').disabled = !state.library.history.length;
   }
 
-  const libraryBatch = 60;
-  let libraryWindow = '';
-  let libraryCount = 0;
-  let nextBatch;
-  function showLibraryTracks(body, list) {
-    const key = JSON.stringify([
-      state.mode,
-      state.libraryTab,
-      state.libraryQuery,
-      state.offlineOnly,
-    ]);
-    if (key !== libraryWindow) libraryCount = 0;
-    libraryWindow = key;
+  const trackBatch = 60;
+  const batches = new WeakMap();
+  function stopBatch(body) {
+    if (!body) return;
+    const previous = batches.get(body);
+    previous?.observer?.disconnect();
+    if (previous) previous.observer = undefined;
+    batches.delete(body);
+    return previous;
+  }
+
+  function showTrackBatches(body, list, filters, options = {}, initial = trackBatch) {
+    const previous = stopBatch(body);
+    const key = JSON.stringify(filters);
+    const batch = { key, shown: 0 };
+    batches.set(body, batch);
     body.innerHTML =
-      '<div class="music-track-list"></div><button type="button" class="music-btn-secondary" data-library-more></button>';
+      '<div class="music-track-list"></div><button type="button" class="pill-chip lib-more-btn" data-library-more></button>';
     const rows = body.firstElementChild;
     const more = body.lastElementChild;
-    let shown = 0;
     function append(count) {
-      if (!more.isConnected) return;
-      const start = shown;
+      if (!more.isConnected || batches.get(body) !== batch) return;
+      const start = batch.shown;
       const fragment = document.createElement('template');
-      fragment.innerHTML = list
-        .slice(start, start + count)
-        .map((track, i) =>
-          renderTrackRow(track, start + i, { history: state.libraryTab === 'history' }),
-        )
-        .join('');
-      shown += fragment.content.childElementCount;
-      libraryCount = shown;
+      const chunk = list.slice(start, start + count);
+      const render = options.render || renderTrackRow;
+      fragment.innerHTML = chunk.map((track, i) => render(track, start + i, options)).join('');
+      if (options.render) {
+        let index = start;
+        for (const row of fragment.content.children) row.dataset.playlistIndex = String(index++);
+      }
+      batch.shown += chunk.length;
       if (start) observeCredits(fragment.content);
       rows.append(fragment.content);
       if (start) syncPlayingRows();
-      if (shown === list.length) {
-        nextBatch?.disconnect();
+      if (batch.shown === list.length) {
+        batch.observer?.disconnect();
         more.remove();
       } else {
-        more.textContent = `Показать ещё · ${shown} из ${list.length}`;
+        more.textContent = `Показать ещё · ${batch.shown} из ${list.length}`;
       }
     }
-    append(Math.max(libraryBatch, libraryCount));
+    append(previous?.key === key ? Math.max(initial, previous.shown) : initial);
     wireTrackContainer(body, list);
-    if (shown === list.length) return;
+    if (batch.shown === list.length) return;
     more.onclick = () => {
-      const first = shown;
-      append(libraryBatch);
+      const first = batch.shown;
+      append(trackBatch);
       rows.children[first]?.querySelector('[data-play-track]')?.focus({ preventScroll: true });
     };
-    nextBatch = new IntersectionObserver(
+    batch.observer = new IntersectionObserver(
       (entries) => {
-        if (
-          entries.some((e) => e.isIntersecting) &&
-          more.isConnected &&
-          document.activeElement !== more
-        )
-          append(libraryBatch);
+        if (entries.some((e) => e.isIntersecting) && document.activeElement !== more)
+          append(trackBatch);
       },
-      { rootMargin: '500px 0px' },
+      { rootMargin: '350px 0px' },
     );
-    nextBatch.observe(more);
+    batch.observer.observe(more);
   }
 
   function renderPlaylistCoverArt(playlist, size = 250) {
@@ -3727,9 +3796,6 @@ export function createMusicPlatformController({
     const body = listenerLibraryRoot.querySelector('#listener-library-body');
     if (!body) return;
 
-    nextBatch?.disconnect();
-    nextBatch = undefined;
-
     const q = state.libraryQuery.trim().toLowerCase();
     const matches = libraryMatcher(q);
     const matchText = (t) =>
@@ -3756,9 +3822,8 @@ export function createMusicPlatformController({
     const filteredSaved = filterTracks(getMergedAllTracks());
 
     const favPreview = filteredFavs.slice(0, 6);
-    const histLimit = state.libraryHistoryExpanded ? 40 : 8;
-    const histPreview = filteredHistory.slice(0, histLimit);
-    const savedPreview = filteredSaved.slice(0, 12);
+    const histPreview = filteredHistory.slice(0, 8);
+
     const paused = historyPaused();
 
     const sections = [];
@@ -3867,9 +3932,7 @@ export function createMusicPlatformController({
         </div>
         ${
           histPreview.length
-            ? `<div class="music-track-list lib-history-list">${histPreview
-                .map((t, i) => renderTrackRow(t, i, { history: true }))
-                .join('')}</div>
+            ? `<div class="lib-history-list"></div>
               ${
                 filteredHistory.length > 8
                   ? `<button type="button" class="pill-chip lib-more-btn" id="lib-history-more">${state.libraryHistoryExpanded ? 'Свернуть' : `Показать ещё (${filteredHistory.length - histPreview.length})`}</button>`
@@ -3880,31 +3943,26 @@ export function createMusicPlatformController({
       </section>`);
     }
 
-    if (savedPreview.length) {
+    if (filteredSaved.length) {
       sections.push(`<section class="lib-section">
         <div class="music-section-head">
           <h2>Сохранённые и локальные файлы <span class="lib-count">${filteredSaved.length}</span></h2>
         </div>
-        <div class="music-track-list lib-saved-list">${savedPreview
-          .map((t, i) => renderTrackRow(t, i, { compact: true }))
-          .join('')}</div>
+        <div class="lib-saved-list"></div>
       </section>`);
     }
 
     if (!sections.length) {
-      delete body.dataset.renderedSig;
+      stopBatch(body.querySelector('.lib-saved-list'));
+      stopBatch(body.querySelector('.lib-history-list'));
+
       body.innerHTML = `<div class="music-empty-box">${iconMarkup('search')}<h3>Ничего не найдено</h3><p>Попробуйте изменить запрос или выключить фильтр «Офлайн».</p></div>`;
       return;
     }
 
     const nextHtml = sections.join('');
-    if (body.dataset.renderedSig === nextHtml) {
-      syncPlayingRows();
-      syncRowLikes();
-      syncRowPlaylists();
-      return;
-    }
-    body.dataset.renderedSig = nextHtml;
+    const oldSaved = stopBatch(body.querySelector('.lib-saved-list'));
+    const oldHistory = stopBatch(body.querySelector('.lib-history-list'));
     body.innerHTML = nextHtml;
 
     body
@@ -3957,14 +4015,35 @@ export function createMusicPlatformController({
       renderListenerLibrary();
     });
 
-    const combined = [...favPreview, ...histPreview, ...savedPreview];
-    wireTrackContainer(body, combined);
+    wireTrackContainer(body, []);
     const favBox = body.querySelector('.lib-fav-list');
     if (favBox) wireTrackContainer(favBox, filteredFavs);
     const histBox = body.querySelector('.lib-history-list');
-    if (histBox) wireTrackContainer(histBox, filteredHistory);
+    if (histBox) {
+      if (state.libraryHistoryExpanded) {
+        if (oldHistory) batches.set(histBox, oldHistory);
+        showTrackBatches(histBox, filteredHistory, [state.mode, q, state.offlineOnly], {
+          history: true,
+        });
+      } else {
+        histBox.classList.add('music-track-list');
+        histBox.innerHTML = histPreview
+          .map((t, i) => renderTrackRow(t, i, { history: true }))
+          .join('');
+        wireTrackContainer(histBox, filteredHistory);
+      }
+    }
     const savedBox = body.querySelector('.lib-saved-list');
-    if (savedBox) wireTrackContainer(savedBox, filteredSaved);
+    if (savedBox) {
+      if (oldSaved) batches.set(savedBox, oldSaved);
+      showTrackBatches(
+        savedBox,
+        filteredSaved,
+        [state.mode, q, state.offlineOnly],
+        { compact: true },
+        12,
+      );
+    }
   }
 
   // --- Dialogs: Playlist Name, Mode Picker, Source Switcher ---
@@ -4073,7 +4152,12 @@ export function createMusicPlatformController({
     return added;
   }
 
-  function openCopyTracksToPlaylistPanel(anchor, tracksToAdd, excludePlaylistId = '', onDone = null) {
+  function openCopyTracksToPlaylistPanel(
+    anchor,
+    tracksToAdd,
+    excludePlaylistId = '',
+    onDone = null,
+  ) {
     const list = (tracksToAdd || []).filter((t) => t?.id);
     if (!list.length) return;
     const otherPlaylists = state.library.playlists.filter((p) => p.id !== excludePlaylistId);
@@ -4091,7 +4175,9 @@ export function createMusicPlatformController({
         </button>
         ${otherPlaylists
           .map(
-            (p) => `<button type="button" class="playlist-copy-item" data-copy-target="${esc(p.id)}">
+            (
+              p,
+            ) => `<button type="button" class="playlist-copy-item" data-copy-target="${esc(p.id)}">
               ${iconMarkup('list-music')}
               <span>${esc(p.title)}</span>
               <small>${(p.tracks || []).length}</small>

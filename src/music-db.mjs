@@ -1496,7 +1496,12 @@ export function createMusicDb(downloadsDir, mode = 'listener') {
       for (const oldId of prevFollowed) {
         if (!seen.has(oldId)) {
           stmtDeleteFollowedArtist.run(oldId);
-          stmtRecordTombstone.run(`followedArtists:${oldId}`, 'followedArtists', String(oldId), now);
+          stmtRecordTombstone.run(
+            `followedArtists:${oldId}`,
+            'followedArtists',
+            String(oldId),
+            now,
+          );
         }
       }
     });

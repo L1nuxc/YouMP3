@@ -38,7 +38,10 @@ export function parseTxtLines(raw) {
       const pos = s.indexOf(sep);
       if (pos > 0) {
         artist = s.slice(0, pos).trim().replace(/^"|"$/g, '');
-        title = s.slice(pos + sep.length).trim().replace(/^"|"$/g, '');
+        title = s
+          .slice(pos + sep.length)
+          .trim()
+          .replace(/^"|"$/g, '');
         break;
       }
     }
@@ -103,7 +106,13 @@ function downloadTxtFile(filename, content) {
  * Modal for importing playlists / libraries from Yandex Music, Spotify, or TXT files.
  * Flow: URL/File -> Convert to editable TXT (downloadable) -> Import to Playlist / Liked / Both.
  */
-export function openExternalImportModal({ api, onImported, onOpenPlaylist, onShowFavorites, onToast }) {
+export function openExternalImportModal({
+  api,
+  onImported,
+  onOpenPlaylist,
+  onShowFavorites,
+  onToast,
+}) {
   let dialog = document.getElementById('external-import-dialog');
   if (!dialog) {
     dialog = document.createElement('dialog');
@@ -288,7 +297,8 @@ export function openExternalImportModal({ api, onImported, onOpenPlaylist, onSho
       textarea.value = res.txt || '';
       if (res.title) titleInput.value = res.title;
       const count = updateCounts().length;
-      const srcName = res.source === 'yandex' ? 'Яндекс Музыки' : res.source === 'spotify' ? 'Spotify' : 'текста';
+      const srcName =
+        res.source === 'yandex' ? 'Яндекс Музыки' : res.source === 'spotify' ? 'Spotify' : 'текста';
       summaryEl.textContent = `Распознано из ${srcName}: ${count} треков (можно отредактировать или скачать .txt)`;
       onToast?.(`Готово! Распознано треков: ${count}`);
     } catch (err) {

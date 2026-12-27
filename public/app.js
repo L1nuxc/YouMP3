@@ -2715,8 +2715,12 @@ scheduleRefresh();
 
   musicEngine.isDownloaded = (id) =>
     jobs.some((j) => j.id === id && j.status === 'done' && !j.deletedAt && !j.missing);
+  let savedVolume = localStorage.getItem('volume');
   musicEngine.addEventListener('change', () => {
-    localStorage.setItem('volume', String(musicEngine.volume));
+    const volume = String(musicEngine.volume);
+    if (volume === savedVolume) return;
+    localStorage.setItem('volume', volume);
+    savedVolume = volume;
   });
   musicEngine.addEventListener('playererror', (ev) => {
     if (ev.detail) toast(String(ev.detail));

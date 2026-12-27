@@ -65,7 +65,6 @@ export class WaveVisualizer {
   setEnabled(enabled) {
     this.enabled = Boolean(enabled);
     this.schedule();
-    this.draw();
   }
 
   celebrate() {
@@ -87,6 +86,7 @@ export class WaveVisualizer {
   schedule() {
     cancelAnimationFrame(this.frame);
     this.last = 0;
+    this.nextFrame = 0;
     if (this.enabled && this.visible && this.onscreen && !this.motion.matches) {
       this.frame = requestAnimationFrame(this.animate);
     } else {
@@ -97,8 +97,11 @@ export class WaveVisualizer {
   animate = (at) => {
     const playing = Boolean(this.isPlaying());
     const minInterval = playing ? 1000 / 30 : 1000 / 16;
-    if (at - this.last >= minInterval) {
-      const input = this.getAudio() || {};
+    // Keep cadence across fractional vsync timestamps (e.g. 33.3 vs 33.333 ms).
+    if (at + 0.5 >= this.nextFrame) {
+      this.nextFrame = Math.max(at, (this.nextFrame || at) + minInterval);
+      if (this.nextFrame === at) this.nextFrame += minInterval;
+      const input = (playing && this.getAudio()) || {};
       const rawBands = [Number(input.bass || 0), Number(input.mids || 0), Number(input.highs || 0)];
       for (let layer = 0; layer < 3; layer++) {
         const target = playing ? rawBands[layer] : 0;
@@ -194,7 +197,10 @@ export class WaveVisualizer {
         h * 0.5,
         w * 0.48,
       );
-      glow.addColorStop(0, `rgba(${color},${(light ? 0.05 : 0.085) + level * 0.14 + beat * 0.055})`);
+      glow.addColorStop(
+        0,
+        `rgba(${color},${(light ? 0.05 : 0.085) + level * 0.14 + beat * 0.055})`,
+      );
       glow.addColorStop(1, `rgba(${color},0)`);
       ctx.globalAlpha = 1;
       ctx.fillStyle = glow;

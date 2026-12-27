@@ -1308,6 +1308,8 @@ export class MusicPlayer extends EventTarget {
   }
 
   clearSeek() {
+    this.nativeSeekTarget = undefined;
+    this.nativeSeekLockUntil = 0;
     clearTimeout(this.fullTimer);
     this.fullRequest?.abort();
     this.fullRequest = undefined;
@@ -1743,28 +1745,34 @@ export class MusicPlayer extends EventTarget {
   }
 
   enqueueTracks(tracks, next = false) {
-    const valid = (Array.isArray(tracks) ? tracks : []).filter((t) => getTrackId(t));
-    if (!valid.length || this.remote) return 0;
-    if (!this.current) {
-      this.play(valid[0], valid);
-      return valid.length;
+    if (this.remote || !Array.isArray(tracks)) return 0;
+    const currentId = getTrackId(this.current);
+    const seen = new Set();
+    const filteredItems = [];
+    for (const track of tracks) {
+      const id = getTrackId(track);
+      if (!id || id === currentId || seen.has(id)) continue;
+      seen.add(id);
+      filteredItems.push({ ...track });
     }
-    if (this.context) {
-      // Allow queueing tracks on top of a wave by switching cleanly to editable queue mode
-      this.context = undefined;
-    }
-    const curId = getTrackId(this.current);
-    const items = valid.map((t) => ({ ...t }));
-    const existingUpcoming = this.queue.slice(this.index + 1);
-    const insertIds = new Set(items.map(getTrackId));
-    const filteredUpcoming = existingUpcoming.filter((t) => !insertIds.has(getTrackId(t)));
-    const filteredItems = items.filter((t) => getTrackId(t) !== curId);
     if (!filteredItems.length) return 0;
+    if (!this.current) {
+      this.play(filteredItems[0], filteredItems);
+      return filteredItems.length;
+    }
+    // Leave Wave only when a real edit is made. Preserve history, including replays.
+    this.context = undefined;
+    const removed = new Set();
+    const filteredUpcoming = this.queue.slice(this.index + 1).filter((track) => {
+      if (!seen.has(getTrackId(track))) return true;
+      removed.add(track);
+      return false;
+    });
 
     const nextUpcoming = next
       ? [...filteredItems, ...filteredUpcoming]
       : [...filteredUpcoming, ...filteredItems];
-    const order = this.originalOrder.filter((t) => !insertIds.has(getTrackId(t)));
+    const order = this.originalOrder.filter((t) => !removed.has(t));
     if (next) {
       const pendingSet = new Set(filteredUpcoming);
       const at = order.findIndex((t) => pendingSet.has(t));
@@ -1869,6 +1877,7 @@ export class MusicPlayer extends EventTarget {
   }
 
   seek(time) {
+    if (!Number.isFinite(time)) return;
     if (this.remote) {
       this.remoteControl?.('seek', time);
       return;
@@ -1880,7 +1889,6 @@ export class MusicPlayer extends EventTarget {
       this.dispatchEvent(new Event('resume-position'));
       return;
     }
-    if (!Number.isFinite(time)) return;
     if (this.nativeActive) {
       const clamped = Math.max(0, Math.min(this.duration || time, time));
       this.nativeTime = clamped;
@@ -1903,7 +1911,9 @@ export class MusicPlayer extends EventTarget {
       this.remoteControl?.('volume', value);
       return;
     }
-    this.masterVolume = Math.max(0, Math.min(1, Number(value) || 0));
+    const volume = Math.max(0, Math.min(1, Number(value) || 0));
+    if (volume === this.masterVolume) return;
+    this.masterVolume = volume;
     if (this.nativeAvailable) {
       void this.nativeAudio?.setVolume?.(this.masterVolume).catch(() => {});
     }
@@ -1931,6 +1941,7 @@ export class MusicPlayer extends EventTarget {
     this.queueUndo = null;
     this.shuffle = !this.shuffle;
     if (this.shuffle) {
+      this.queue = [...this.queue];
       this.shuffleAhead();
     } else {
       const order = new Map(this.originalOrder.map((track, idx) => [track, idx]));

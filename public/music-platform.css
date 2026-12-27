@@ -3814,7 +3814,11 @@ label.lib-tool-btn:hover {
   color: #f4f4f3;
   font-size: 12.5px;
 }
+.playlist-batch-bar[hidden] {
+  display: none;
+}
 .playlist-batch-bar {
+  flex-wrap: wrap;
   display: flex;
   align-items: center;
   gap: 10px;
@@ -4190,4 +4194,16 @@ label.lib-tool-btn:hover {
 .aw-link:hover {
   color: #fff;
   text-decoration: underline;
+}
+
+/* Reordering and selection keep a leading control when the number column collapses. */
+@container workspace (max-width: 685px) {
+  #playlist-tracks-box .music-track-row:has(> .pl-drag-num, > .pl-row-check) {
+    grid-template-columns: 28px 44px minmax(0, 1fr) auto auto;
+  }
+}
+@container workspace (max-width: 500px) {
+  #playlist-tracks-box .music-track-row:has(> .pl-drag-num, > .pl-row-check) {
+    grid-template-columns: 28px 44px minmax(0, 1fr) auto;
+  }
 }

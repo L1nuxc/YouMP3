@@ -1,6 +1,6 @@
 {
   "name": "yoump3-local",
-  "version": "1.0.5",
+  "version": "1.0.6",
   "private": true,
   "type": "module",
   "scripts": {
@@ -13,6 +13,7 @@
     "tauri:build": "cargo build --manifest-path src-tauri/Cargo.toml --release --bin yoump3",
     "tauri:bundle": "cargo build --manifest-path src-tauri/Cargo.toml --release --bins && npx --yes --package=@tauri-apps/cli@2.13.1 tauri bundle --ci --bundles nsis",
     "test:listener": "node --test test/listener-phase3.test.mjs && cargo test --manifest-path src-tauri/Cargo.toml --lib --test listener_buffer",
+    "test:listener:library": "node test/listener-library.mjs",
     "test:listener:desktop": "node test/listener-desktop.mjs src-tauri/target/release/yoump3.exe",
     "desktop": "npm run tauri:dev",
     "dist": "electron-builder --win nsis --x64 --publish never",
