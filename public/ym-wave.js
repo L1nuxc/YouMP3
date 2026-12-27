@@ -5,8 +5,10 @@ const MOOD_PALETTES = {
   discovery: { primary: [120, 146, 232], secondary: [88, 198, 214] },
   familiar: { primary: [224, 118, 146], secondary: [216, 162, 112] },
   calm: { primary: [108, 168, 186], secondary: [134, 144, 198] },
+  sad: { primary: [88, 116, 178], secondary: [118, 102, 168] },
   energetic: { primary: [242, 114, 96], secondary: [242, 178, 88] },
   focus: { primary: [118, 176, 152], secondary: [128, 152, 182] },
+  work: { primary: [96, 168, 162], secondary: [132, 158, 206] },
 };
 
 /**
@@ -120,7 +122,14 @@ export class WaveVisualizer {
       const [bass, mids, highs] = this.bands;
       const dt = Math.min((at - (this.last || at)) / 1000, 0.06);
       const pace = playing ? Number(input.pace || 0) : 0;
-      const moodSpeed = moodKey === 'energetic' ? 0.34 : moodKey === 'calm' ? 0.17 : 0.24;
+      const moodSpeed =
+        moodKey === 'energetic'
+          ? 0.34
+          : moodKey === 'calm' || moodKey === 'sad'
+            ? 0.16
+            : moodKey === 'work' || moodKey === 'focus'
+              ? 0.21
+              : 0.24;
       this.time += dt * (moodSpeed + bass * 0.72 + mids * 0.65 + highs * 0.35 + pace * 1.4);
       this.last = at;
       this.draw();

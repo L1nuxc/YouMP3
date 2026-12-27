@@ -103,6 +103,7 @@ fn asset_relative_path(url_path: &str) -> Option<&'static str> {
         "/ym-wave.css" => Some("public/ym-wave.css"),
         "/ym-wave.js" => Some("public/ym-wave.js"),
         "/artist-picker.js" => Some("public/artist-picker.js"),
+        "/hotkeys.js" => Some("public/hotkeys.js"),
         "/notifications.js" => Some("public/notifications.js"),
         "/ym-springs.js" => Some("public/ym-springs.js"),
         "/ym-tab-pill.js" => Some("public/ym-tab-pill.js"),
@@ -276,6 +277,10 @@ fn router_with_routes(state: Arc<AppState>, routes: Router<Arc<AppState>>) -> Ro
         .route(
             "/api/music/lyrics/{id}",
             get(music_routes::music_lyrics_get).patch(music_routes::music_lyrics_patch),
+        )
+        .route(
+            "/api/music/genius/{id}",
+            get(music_routes::music_genius_get).post(music_routes::music_genius_post),
         )
         .route("/api/music/library", get(music_routes::music_library))
         .route(

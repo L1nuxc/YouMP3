@@ -1922,9 +1922,8 @@ body.wide-workspace #workspace {
 .game-toast,
 #toast {
   position: fixed;
-  bottom: 115px;
-  right: 24px;
-  top: auto;
+  inset: auto 24px 115px auto;
+  margin: 0;
   background: #262626;
   color: #eee;
   border: 1px solid #ffffff20;
@@ -1935,7 +1934,7 @@ body.wide-workspace #workspace {
   max-width: 360px;
   font-size: 12px;
   line-height: 1.5;
-  animation: pageIn 0.2s;
+  animation: none;
 }
 .exported {
   overflow-wrap: anywhere;

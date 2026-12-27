@@ -120,6 +120,9 @@
       openAuthUrl: function (url) {
         return invoke('open_auth_url', { url: String(url) });
       },
+      fetchGenius: function (req) {
+        return invoke('fetch_genius_page', { req: req || {} });
+      },
       exportTracks: function (ids) {
         return invoke('export_tracks', { ids: ids });
       },

@@ -572,14 +572,13 @@ body.music-platform #settings-page .settings-card h2 {
 }
 /* Short, bounded notifications. The entire deck is one hover target. */
 body.music-platform #toast {
-  left: auto;
-  right: 22px;
-  bottom: calc(var(--ym-player-height, 76px) + 32px);
+  inset: auto 22px calc(var(--ym-player-height, 76px) + 32px) auto;
   width: min(355px, calc(100vw - 44px));
   pointer-events: auto;
   padding: 0;
   margin: 0;
   transform: none;
+  animation: none !important;
   background: transparent;
   border: 0;
   box-shadow: none;
@@ -727,4 +726,68 @@ body.music-platform #toast:popover-open {
     ) {
     transition: none !important;
   }
+}
+
+/* Settings: Customizable Hotkeys */
+#hotkeys-settings .hotkeys-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+#hotkeys-settings .hotkeys-head h2 {
+  margin-bottom: 4px;
+}
+.hotkeys-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 8px;
+}
+.hotkey-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+}
+.hotkey-row-label {
+  font-size: 12.5px;
+  color: #e4e5e8;
+  min-width: 0;
+}
+.hotkey-capture-btn {
+  min-width: 96px;
+  min-height: 30px;
+  padding: 4px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.06);
+  color: #f4f4f3;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background 0.16s ease,
+    border-color 0.16s ease,
+    color 0.16s ease;
+}
+.hotkey-capture-btn:hover {
+  background: rgba(255, 255, 255, 0.12);
+  border-color: rgba(255, 255, 255, 0.25);
+}
+.hotkey-capture-btn.is-recording {
+  background: rgba(255, 214, 102, 0.16);
+  border-color: rgba(255, 214, 102, 0.72);
+  color: #ffe38e;
+}
+#hotkeys-status:not(:empty) {
+  margin-top: 8px;
+  color: #f6b26b;
 }

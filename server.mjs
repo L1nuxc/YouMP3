@@ -1460,6 +1460,7 @@ export const server = http.createServer(async (req, res) => {
       '/ym-wave.css': 'ym-wave.css',
       '/ym-wave.js': 'ym-wave.js',
       '/artist-picker.js': 'artist-picker.js',
+      '/hotkeys.js': 'hotkeys.js',
       '/notifications.js': 'notifications.js',
       '/ym-springs.js': 'ym-springs.js',
       '/ym-tab-pill.js': 'ym-tab-pill.js',

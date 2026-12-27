@@ -75,6 +75,8 @@ fn main() {
                 webview_unloaded: AtomicBool::new(false),
                 minimize_to_tray: AtomicBool::new(false),
                 flush_notify: Arc::new(Notify::new()),
+                genius_lock: Arc::new(tokio::sync::Mutex::new(())),
+                window_bounds: parking_lot::Mutex::new(None),
             });
 
             app.manage(desktop_state.clone());
@@ -127,6 +129,7 @@ fn main() {
             desktop::backup_restore,
             desktop::open_auth_url,
             desktop::open_source,
+            desktop::fetch_genius_page,
         ])
         .build(tauri::generate_context!())
         .expect("error while building YouMP3")

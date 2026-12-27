@@ -6,7 +6,7 @@ use crate::audio::{symphonia_hint_for_mime, DeckSource, NativeAudioEngine, Nativ
 use crate::AppState;
 use futures_util::StreamExt;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use souvlaki::MediaControlEvent;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -40,7 +40,19 @@ const ALLOWED_SOURCE_HOSTS: &[&str] = &[
     "m.youtube.com",
     "www.deezer.com",
     "deezer.com",
+    "genius.com",
+    "www.genius.com",
 ];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WindowBounds {
+    pub width: f64,
+    pub height: f64,
+    pub x: f64,
+    pub y: f64,
+    #[serde(default)]
+    pub maximized: bool,
+}
 
 // A slow resolver must never install a deck after a newer play/stop command.
 #[derive(Default)]
@@ -75,6 +87,8 @@ pub struct DesktopState {
     pub webview_unloaded: AtomicBool,
     pub minimize_to_tray: AtomicBool,
     pub flush_notify: Arc<Notify>,
+    pub genius_lock: Arc<tokio::sync::Mutex<()>>,
+    pub window_bounds: parking_lot::Mutex<Option<WindowBounds>>,
 }
 
 fn verify_trusted(window: &WebviewWindow, origin: &str) -> Result<(), String> {
@@ -318,8 +332,58 @@ async fn resolve_deck_source(
         return Ok(None); // e.g. audio/webm (Opus) -> clean HTML5 <audio> fallback
     };
     let total_len = resp.content_length();
+    let supports_range = resp
+        .headers()
+        .get("accept-ranges")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("bytes"));
     let shared = SharedAudioStream::new(total_len);
     shared.estimate_duration(req.duration_sec);
+
+    // Attach priority HTTP Range fetcher so forward seeks jump straight to target bytes without waiting for sequential download
+    if supports_range {
+        if let Some(total) = total_len {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<u64>();
+            shared.attach_range_fetcher(tx);
+            let range_shared = shared.clone();
+            let range_client = client.clone();
+            let range_url = format!("{}{}", state.origin, req.stream_url);
+            tokio::spawn(async move {
+                const PRIORITY_CHUNK: u64 = 512 * 1024;
+                while let Some(mut offset) = rx.recv().await {
+                    // Drain any queued older offsets and serve the latest seek target first
+                    while let Ok(newer) = rx.try_recv() {
+                        offset = newer;
+                    }
+                    if range_shared.is_cancelled() || offset >= total {
+                        break;
+                    }
+                    let end = (offset + PRIORITY_CHUNK - 1).min(total - 1);
+                    let header_val = format!("bytes={offset}-{end}");
+                    if let Ok(Ok(r)) = tokio::time::timeout(
+                        Duration::from_secs(8),
+                        range_client
+                            .get(&range_url)
+                            .header("Range", header_val)
+                            .send(),
+                    )
+                    .await
+                    {
+                        if r.status() == reqwest::StatusCode::PARTIAL_CONTENT
+                            || r.status() == reqwest::StatusCode::OK
+                        {
+                            if let Ok(bytes) = r.bytes().await {
+                                if !range_shared.is_cancelled() {
+                                    range_shared.push_range(offset as usize, &bytes);
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    }
+
     let shared_feeder = shared.clone();
 
     tokio::spawn(async move {
@@ -786,6 +850,308 @@ pub async fn open_source(
         .map_err(|e| e.to_string())
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeniusFetchRequest {
+    #[serde(default)]
+    pub query: String,
+    #[serde(default)]
+    pub song_url: String,
+    #[serde(default)]
+    pub song_id: i64,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub artist: String,
+}
+
+fn is_valid_genius_url(raw: &str) -> bool {
+    let Ok(u) = Url::parse(raw) else { return false };
+    u.scheme() == "https"
+        && matches!(u.host_str(), Some("genius.com" | "www.genius.com"))
+        && u.username().is_empty()
+        && u.password().is_none()
+        && u.port().is_none()
+}
+
+/// Uses a hidden WebView2 window on `https://genius.com` to bypass Cloudflare 403 keyless,
+/// running same-origin searches/referents/lyrics DOM extraction inside Chromium and returning
+/// structured JSON back to Rust over intercepted `https://genius-result.yoump3.invalid/` chunks.
+#[tauri::command]
+pub async fn fetch_genius_page(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, Arc<DesktopState>>,
+    req: GeniusFetchRequest,
+) -> Result<serde_json::Value, String> {
+    verify_trusted(&window, &state.origin)?;
+    let _guard = state.genius_lock.lock().await;
+
+    if let Some(old) = app.get_webview_window("genius-fetch") {
+        let _ = old.destroy();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+
+    let start_url_str = if !req.song_url.is_empty() && is_valid_genius_url(&req.song_url) {
+        req.song_url.clone()
+    } else {
+        "https://genius.com/".to_string()
+    };
+    let start_url = Url::parse(&start_url_str).map_err(|_| "Invalid Genius URL".to_string())?;
+
+    let req_cfg = serde_json::json!({
+        "query": req.query,
+        "songUrl": if is_valid_genius_url(&req.song_url) { req.song_url } else { String::new() },
+        "songId": req.song_id,
+        "title": req.title,
+        "artist": req.artist,
+    });
+    let cfg_json = serde_json::to_string(&req_cfg).unwrap_or_else(|_| "{}".into());
+
+    let init_script = format!(
+        r#"(function () {{
+  if (window.__ymGeniusRunner) return;
+  window.__ymGeniusRunner = true;
+  const CFG = {cfg_json};
+  const sendChunks = async (payload) => {{
+    const text = JSON.stringify(payload);
+    const enc = encodeURIComponent(text);
+    const size = 16000;
+    const total = Math.max(1, Math.ceil(enc.length / size));
+    for (let i = 0; i < total; i++) {{
+      const slice = enc.slice(i * size, (i + 1) * size);
+      location.href = 'https://genius-result.yoump3.invalid/chunk?i=' + i + '&n=' + total + '&d=' + slice;
+      await new Promise((r) => setTimeout(r, 15));
+    }}
+    location.href = 'https://genius-result.yoump3.invalid/done';
+  }};
+  const extractLinesFromDoc = (doc) => {{
+    const containers = Array.from(doc.querySelectorAll('[data-lyrics-container="true"]'));
+    const lines = [];
+    for (const orig of containers) {{
+      const clone = orig.cloneNode(true);
+      clone.querySelectorAll('[data-exclude-from-selection="true"], script, style, svg').forEach((n) => n.remove());
+      let curText = '';
+      let curRef = null;
+      const flush = () => {{
+        const t = curText.replace(/\u00a0/g, ' ').replace(/[ \t]+/g, ' ').trim();
+        if (t) {{
+          lines.push({{ text: t, is_header: /^\[[^\]]+\]$/.test(t), referent_id: curRef }});
+        }}
+        curText = '';
+        curRef = null;
+      }};
+      const walk = (node, activeRef) => {{
+        if (!node) return;
+        if (node.nodeType === 3) {{
+          const parts = String(node.nodeValue || '').split(/\r?\n/);
+          for (let i = 0; i < parts.length; i++) {{
+            if (i > 0) flush();
+            if (parts[i]) {{
+              curText += parts[i];
+              if (activeRef && !curRef) curRef = activeRef;
+            }}
+          }}
+          return;
+        }}
+        if (node.nodeType !== 1) return;
+        const tag = node.tagName.toUpperCase();
+        if (tag === 'BR') {{
+          flush();
+          return;
+        }}
+        let nextRef = activeRef;
+        if (tag === 'A') {{
+          const href = node.getAttribute('href') || '';
+          const m = href.match(/^(?:https:\/\/genius\.com)?\/(\d+)\//);
+          if (m) nextRef = m[1];
+        }}
+        for (const child of node.childNodes) walk(child, nextRef);
+        if (tag === 'DIV' || tag === 'P') flush();
+      }};
+      walk(clone, null);
+      flush();
+    }}
+    return lines;
+  }};
+  const run = async () => {{
+    try {{
+      const titleLow = (document.title || '').toLowerCase();
+      if (titleLow.includes('just a moment') || document.getElementById('challenge-running')) return;
+      let songId = Number(CFG.songId || 0);
+      let songUrl = String(CFG.songUrl || '');
+      let songTitle = String(CFG.title || '');
+      let songArtist = String(CFG.artist || '');
+      if (!songId && CFG.query) {{
+        const sr = await fetch('/api/search/multi?per_page=5&q=' + encodeURIComponent(CFG.query), {{ credentials: 'include' }});
+        if (sr.ok) {{
+          const sj = await sr.json();
+          const sections = sj?.response?.sections || [];
+          const songSec = sections.find((s) => s.type === 'song') || sections.find((s) => s.type === 'top_hit');
+          const hits = (songSec?.hits || []).filter((h) => h.type === 'song' && h.result);
+          const norm = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9а-яё]+/gi, ' ').trim();
+          const wantT = norm(CFG.title);
+          const wantA = norm(CFG.artist);
+          let best = hits[0]?.result || null;
+          let bestScore = -1;
+          for (const h of hits) {{
+            const r = h.result;
+            let sc = 0;
+            const rt = norm(r.title);
+            const ra = norm(r.primary_artist?.name);
+            if (wantT && rt === wantT) sc += 10;
+            else if (wantT && (rt.includes(wantT) || wantT.includes(rt))) sc += 5;
+            if (wantA && ra && (ra.includes(wantA) || wantA.includes(ra))) sc += 8;
+            if (sc > bestScore) {{ bestScore = sc; best = r; }}
+          }}
+          if (best) {{
+            songId = Number(best.id || 0);
+            songUrl = String(best.url || '');
+            songTitle = String(best.title || songTitle);
+            songArtist = String(best.primary_artist?.name || songArtist);
+          }}
+        }}
+      }}
+      if (!songId) {{
+        await sendChunks({{ ok: true, status: 'not_found', lines: [], annotations: {{}}, about: '' }});
+        return;
+      }}
+      const [songRes, refRes] = await Promise.all([
+        fetch('/api/songs/' + songId + '?text_format=plain', {{ credentials: 'include' }}).catch(() => null),
+        fetch('/api/referents?song_id=' + songId + '&text_format=plain&per_page=50', {{ credentials: 'include' }}).catch(() => null),
+      ]);
+      let about = '';
+      if (songRes && songRes.ok) {{
+        const dj = await songRes.json().catch(() => null);
+        const s = dj?.response?.song;
+        if (s) {{
+          songTitle = s.title || songTitle;
+          songArtist = s.primary_artist?.name || songArtist;
+          songUrl = s.url || songUrl;
+          const desc = String(s.description?.plain || '').trim();
+          if (desc && desc !== '?') about = desc;
+        }}
+      }}
+      const annotations = {{}};
+      if (refRes && refRes.ok) {{
+        const rj = await refRes.json().catch(() => null);
+        for (const r of (rj?.response?.referents || []).slice(0, 45)) {{
+          const id = String(r.id || '');
+          const ann = (r.annotations || [])[0];
+          const body = String(ann?.body?.plain || '').trim();
+          if (!id || !body) continue;
+          annotations[id] = {{
+            fragment: String(r.fragment || '').trim(),
+            body: body.slice(0, 1200),
+            verified: Boolean(ann?.verified),
+            votes: Number(ann?.votes_total || 0),
+          }};
+        }}
+      }}
+      let lines = [];
+      if (songUrl && location.href.replace(/\/$/, '') === songUrl.replace(/\/$/, '')) {{
+        lines = extractLinesFromDoc(document);
+      }}
+      if (!lines.length && songUrl) {{
+        const pathUrl = songUrl.replace(/^https:\/\/genius\.com/, '');
+        const hr = await fetch(pathUrl, {{ credentials: 'include' }}).catch(() => null);
+        if (hr && hr.ok) {{
+          const html = await hr.text();
+          const parsed = new DOMParser().parseFromString(html, 'text/html');
+          lines = extractLinesFromDoc(parsed);
+        }}
+      }}
+      await sendChunks({{
+        ok: true,
+        song_id: songId,
+        title: songTitle,
+        artist: songArtist,
+        url: songUrl,
+        about,
+        lines,
+        annotations,
+      }});
+    }} catch (err) {{
+      await sendChunks({{ ok: false, error: String(err && err.message || err) }});
+    }}
+  }};
+  if (document.readyState === 'complete' || document.readyState === 'interactive') {{
+    setTimeout(run, 180);
+  }} else {{
+    window.addEventListener('DOMContentLoaded', () => setTimeout(run, 180), {{ once: true }});
+  }}
+}})();"#,
+    );
+
+    let chunks: Arc<parking_lot::Mutex<Vec<String>>> = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let chunks_cb = chunks.clone();
+    let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+    let tx_slot = Arc::new(parking_lot::Mutex::new(Some(tx)));
+    let tx_cb = tx_slot.clone();
+
+    let win = WebviewWindowBuilder::new(&app, "genius-fetch", WebviewUrl::External(start_url))
+        .title("Genius")
+        .inner_size(900.0, 700.0)
+        .decorations(false)
+        .visible(false)
+        .focused(false)
+        .skip_taskbar(true)
+        .initialization_script(&init_script)
+        .on_navigation(move |nav_url| {
+            if nav_url.host_str() == Some("genius-result.yoump3.invalid") {
+                match nav_url.path() {
+                    "/chunk" => {
+                        let mut idx = 0usize;
+                        let mut total = 1usize;
+                        let mut data = String::new();
+                        for (k, v) in nav_url.query_pairs() {
+                            match k.as_ref() {
+                                "i" => idx = v.parse().unwrap_or(0),
+                                "n" => total = v.parse().unwrap_or(1).max(1),
+                                "d" => data = v.into_owned(),
+                                _ => {}
+                            }
+                        }
+                        let mut buf = chunks_cb.lock();
+                        if buf.len() < total {
+                            buf.resize(total, String::new());
+                        }
+                        if idx < buf.len() {
+                            buf[idx] = data;
+                        }
+                    }
+                    "/done" => {
+                        let joined = chunks_cb.lock().join("");
+                        let decoded = urlencoding::decode(&joined)
+                            .map(|s| s.into_owned())
+                            .unwrap_or(joined);
+                        if let Some(sender) = tx_cb.lock().take() {
+                            let _ = sender.send(decoded);
+                        }
+                    }
+                    _ => {}
+                }
+                return false;
+            }
+            matches!(
+                nav_url.host_str(),
+                Some("genius.com" | "www.genius.com" | "challenges.cloudflare.com")
+            ) || nav_url.as_str() == "about:blank"
+        })
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let result = tokio::time::timeout(Duration::from_secs(15), rx).await;
+    let _ = win.destroy();
+
+    match result {
+        Ok(Ok(raw)) => serde_json::from_str::<serde_json::Value>(&raw)
+            .map_err(|_| "Не удалось разобрать ответ Genius".to_string()),
+        Ok(Err(_)) => Err("Запрос к Genius был прерван".into()),
+        Err(_) => Err("Превышено время ожидания Genius".into()),
+    }
+}
+
 pub async fn flush_before_exit(window: &WebviewWindow, state: &DesktopState) {
     state.app_state.wait_for_maintenance().await;
     if state.webview_unloaded.load(Ordering::SeqCst) {
@@ -1035,27 +1401,111 @@ pub fn create_splash_window(app: &AppHandle, version: &str) -> tauri::Result<Web
         .build()
 }
 
+fn load_saved_window_bounds(downloads_dir: &std::path::Path) -> Option<WindowBounds> {
+    let path = downloads_dir.join("window-bounds.json");
+    let raw = std::fs::read_to_string(path).ok()?;
+    let b: WindowBounds = serde_json::from_str(&raw).ok()?;
+    if !b.width.is_finite() || !b.height.is_finite() || !b.x.is_finite() || !b.y.is_finite() {
+        return None;
+    }
+    if b.width < 760.0 || b.height < 640.0 || b.width > 7680.0 || b.height > 4320.0 {
+        return None;
+    }
+    Some(b)
+}
+
+fn save_window_bounds_sync(downloads_dir: &std::path::Path, bounds: &WindowBounds) {
+    let path = downloads_dir.join("window-bounds.json");
+    if let Ok(text) = serde_json::to_string(bounds) {
+        let tmp = downloads_dir.join("window-bounds.json.tmp");
+        if std::fs::write(&tmp, text).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+
+fn compute_initial_window_geometry(
+    app: &AppHandle,
+    saved: Option<&WindowBounds>,
+) -> (f64, f64, Option<(f64, f64)>, bool) {
+    // Default logical size from primary monitor work area (scaled by DPI)
+    let (mut def_w, mut def_h) = (1280.0_f64, 800.0_f64);
+    if let Ok(Some(mon)) = app.primary_monitor() {
+        let scale = mon.scale_factor().max(0.5);
+        let work = mon.work_area();
+        let work_w = (work.size.width as f64) / scale;
+        let work_h = (work.size.height as f64) / scale;
+        def_w = (work_w * 0.88).min(1320.0).max(760.0).min(work_w);
+        def_h = (work_h * 0.88).min(840.0).max(640.0).min(work_h);
+    }
+
+    let Some(b) = saved else {
+        return (def_w, def_h, None, false);
+    };
+
+    // Verify saved position intersects at least one available monitor work area
+    let monitors = app.available_monitors().unwrap_or_default();
+    let cx = b.x + b.width * 0.5;
+    let cy = b.y + b.height * 0.5;
+    let mut matched_mon = None;
+    for mon in &monitors {
+        let scale = mon.scale_factor().max(0.5);
+        let work = mon.work_area();
+        let left = (work.position.x as f64) / scale;
+        let top = (work.position.y as f64) / scale;
+        let right = left + (work.size.width as f64) / scale;
+        let bottom = top + (work.size.height as f64) / scale;
+        if cx >= left && cx <= right && cy >= top && cy <= bottom {
+            matched_mon = Some((left, top, right - left, bottom - top));
+            break;
+        }
+    }
+
+    if let Some((left, top, mw, mh)) = matched_mon {
+        let w = b.width.min(mw).max(760.0);
+        let h = b.height.min(mh).max(640.0);
+        let x = b.x.clamp(left, (left + mw - w).max(left));
+        let y = b.y.clamp(top, (top + mh - h).max(top));
+        (w, h, Some((x, y)), b.maximized)
+    } else {
+        (def_w, def_h, None, b.maximized)
+    }
+}
+
 pub fn create_main_window(
     app: &AppHandle,
     desktop_state: Arc<DesktopState>,
 ) -> tauri::Result<WebviewWindow> {
     let url = Url::parse(&desktop_state.origin).expect("valid local origin");
     let origin_guard = desktop_state.origin.clone();
+    let saved_bounds = load_saved_window_bounds(&desktop_state.app_state.downloads_dir);
+    let (init_w, init_h, init_pos, init_max) =
+        compute_initial_window_geometry(app, saved_bounds.as_ref());
+    if let Some(b) = saved_bounds {
+        *desktop_state.window_bounds.lock() = Some(b);
+    }
 
-    let win = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
+    let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
         .title("YouMP3")
-        .inner_size(1440.0, 960.0)
+        .inner_size(init_w, init_h)
         .min_inner_size(760.0, 640.0)
         .decorations(false)
         .background_color(tauri::window::Color(11, 11, 11, 255))
-        .center()
         .visible(false)
         .initialization_script(desktop_state.bridge.script(&desktop_state.origin))
         .on_navigation(move |nav_url| {
             nav_url.as_str() == "about:blank"
                 || nav_url.origin().ascii_serialization() == origin_guard
-        })
-        .build()?;
+        });
+    if let Some((x, y)) = init_pos {
+        builder = builder.position(x, y);
+    } else {
+        builder = builder.center();
+    }
+    let win = builder.build()?;
+    if init_max {
+        let _ = win.maximize();
+    }
 
     setup_smtc(&win, app, &desktop_state);
     let _ = setup_tray(app, desktop_state.clone());
@@ -1064,24 +1514,60 @@ pub fn create_main_window(
     let win_clone = win.clone();
     let state_clone = desktop_state.clone();
     let app_close = app.clone();
-    let last_max = Arc::new(AtomicBool::new(false));
+    let last_max = Arc::new(AtomicBool::new(init_max));
     let last_max_clone = last_max.clone();
+
+    let capture_bounds = |w: &WebviewWindow, st: &DesktopState| {
+        if w.is_minimized().unwrap_or(false) {
+            return;
+        }
+        let is_max = w.is_maximized().unwrap_or(false);
+        let mut guard = st.window_bounds.lock();
+        if is_max {
+            if let Some(ref mut prev) = *guard {
+                prev.maximized = true;
+            }
+            return;
+        }
+        let scale = w.scale_factor().unwrap_or(1.0).max(0.5);
+        if let (Ok(size), Ok(pos)) = (w.inner_size(), w.outer_position()) {
+            let lw = (size.width as f64) / scale;
+            let lh = (size.height as f64) / scale;
+            if lw >= 760.0 && lh >= 640.0 {
+                *guard = Some(WindowBounds {
+                    width: lw.round(),
+                    height: lh.round(),
+                    x: ((pos.x as f64) / scale).round(),
+                    y: ((pos.y as f64) / scale).round(),
+                    maximized: false,
+                });
+            }
+        }
+    };
 
     win.on_window_event(move |event| match event {
         WindowEvent::Resized(_) => {
+            capture_bounds(&win_clone, &state_clone);
             if let Ok(is_max) = win_clone.is_maximized() {
                 if last_max_clone.swap(is_max, Ordering::SeqCst) != is_max {
                     if !state_clone.bridge.send("window-maximized", is_max) {
-                    let _ = win_clone.eval(&format!(
-                        "window.__yoump3OnWindowMaximized?.({})",
-                        if is_max { "true" } else { "false" }
-                    ));
+                        let _ = win_clone.eval(&format!(
+                            "window.__yoump3OnWindowMaximized?.({})",
+                            if is_max { "true" } else { "false" }
+                        ));
                     }
                     let _ = win_clone.emit("window-maximized", is_max);
                 }
             }
         }
+        WindowEvent::Moved(_) => {
+            capture_bounds(&win_clone, &state_clone);
+        }
         WindowEvent::CloseRequested { api, .. } => {
+            capture_bounds(&win_clone, &state_clone);
+            if let Some(ref b) = *state_clone.window_bounds.lock() {
+                save_window_bounds_sync(&state_clone.app_state.downloads_dir, b);
+            }
             if state_clone.closing.load(Ordering::SeqCst) {
                 return;
             }

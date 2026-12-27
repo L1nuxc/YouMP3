@@ -14,6 +14,10 @@
       }
     </style>
     <link rel="icon" href="/logo.svg" type="image/svg+xml" />
+    <link rel="preconnect" href="https://cdn-images.dzcdn.net" crossorigin />
+    <link rel="preconnect" href="https://e-cdns-images.dzcdn.net" crossorigin />
+    <link rel="preconnect" href="https://i.ytimg.com" crossorigin />
+    <link rel="preconnect" href="https://i1.sndcdn.com" crossorigin />
     <link rel="stylesheet" href="/timeline.css" />
     <link rel="stylesheet" href="/style.css" />
     <link rel="stylesheet" href="/workspace.css" />
@@ -289,7 +293,7 @@
           <div class="page-heading">
             <h1>Настройки</h1>
             <span id="settings-message" role="status"></span>
-            <span class="version-badge">v1.0.3</span>
+            <span class="version-badge">v1.0.4</span>
           </div>
           <div class="settings-card">
             <section id="account-settings">
@@ -333,53 +337,141 @@
                 </button>
               </div>
               <div id="taste-artists-preview" class="taste-artists-chips"></div>
-              <div class="lastfm-key-row">
-                <div>
-                  <strong>Last.fm API (опционально)</strong>
+              <div class="wave-sources-box">
+                <div class="wave-sources-head">
+                  <strong>Источники рекомендаций (работают вместе без ключей)</strong>
                   <p class="hint">
-                    Улучшает похожих артистов и теги настроения без входа в аккаунт Last.fm.
+                    Все включённые источники дополняют друг друга; совпадения сразу в нескольких
+                    получают повышенный приоритет.
                   </p>
                 </div>
-                <div class="lastfm-key-input-wrap">
-                  <input
-                    id="lastfm-api-key-input"
-                    type="password"
-                    autocomplete="off"
-                    placeholder="API Key (необязательно)"
-                    aria-label="Last.fm API Key"
-                  />
-                  <button type="button" id="lastfm-api-key-save">Сохранить</button>
+                <div class="wave-sources-list">
+                  <label class="toggle-row wave-source-row">
+                    <span>
+                      <strong>Deezer</strong>
+                      <small>
+                        + Быстрый базовый граф артистов, BPM и громкость треков · − Меньше нишевых и
+                        локальных связей
+                      </small>
+                    </span>
+                    <input
+                      type="checkbox"
+                      id="wave-src-deezer"
+                      data-wave-source="deezer"
+                      role="switch"
+                      checked
+                    />
+                  </label>
+                  <label class="toggle-row wave-source-row">
+                    <span>
+                      <strong>YouTube Music Radio</strong>
+                      <small>
+                        + Мощные живые радио-миксы и «Поклонникам также нравится» без входа · − Чуть
+                        медленнее при первом поиске (далее из кэша)
+                      </small>
+                    </span>
+                    <input
+                      type="checkbox"
+                      id="wave-src-ytmusic"
+                      data-wave-source="ytmusic"
+                      role="switch"
+                      checked
+                    />
+                  </label>
+                  <label class="toggle-row wave-source-row">
+                    <span>
+                      <strong>Плейлисты слушателей</strong>
+                      <small>
+                        + Реальные соседние треки и артисты из пользовательских подборок · − Зависит
+                        от популярности трека в публичных плейлистах
+                      </small>
+                    </span>
+                    <input
+                      type="checkbox"
+                      id="wave-src-playlists"
+                      data-wave-source="playlists"
+                      role="switch"
+                      checked
+                    />
+                  </label>
+                  <label class="toggle-row wave-source-row">
+                    <span>
+                      <strong>Music-Map</strong>
+                      <small>
+                        + Отличные «карты вкуса» для зарубежного инди, рока и электроники · − Слабо
+                        знает свежий русский андеграунд и новые локальные релизы
+                      </small>
+                    </span>
+                    <input
+                      type="checkbox"
+                      id="wave-src-musicmap"
+                      data-wave-source="musicmap"
+                      role="switch"
+                      checked
+                    />
+                  </label>
                 </div>
               </div>
-              <details class="lastfm-guide">
-                <summary>Как получить API-ключ Last.fm?</summary>
+              <div class="genius-token-row">
+                <div>
+                  <strong>Genius API Token (опционально)</strong>
+                  <p class="hint">
+                    По умолчанию Genius загружается без ключа через встроенный движок. Бесплатный
+                    токен делает загрузку аннотаций и блока «О треке» мгновенной.
+                  </p>
+                </div>
+                <div class="genius-token-input-wrap">
+                  <input
+                    id="genius-api-token-input"
+                    type="password"
+                    autocomplete="off"
+                    placeholder="Client Access Token (необязательно)"
+                    aria-label="Genius API Token"
+                  />
+                  <button type="button" id="genius-api-token-save">Сохранить</button>
+                </div>
+              </div>
+              <details class="genius-guide">
+                <summary>Как получить бесплатный Genius API Token за 30 секунд?</summary>
                 <ol>
                   <li>
                     Откройте
                     <a
-                      href="https://www.last.fm/api/account/create"
+                      href="https://genius.com/api-clients"
                       target="_blank"
                       rel="noopener noreferrer"
-                      >last.fm/api/account/create</a
+                      >genius.com/api-clients</a
                     >
-                    и войдите в аккаунт Last.fm (нужно только один раз, чтобы получить ключ — в
-                    YouMP3 авторизация не требуется).
+                    и войдите в бесплатный аккаунт Genius (или создайте его).
                   </li>
                   <li>
-                    Заполните <strong>Application name</strong> (например, <code>YouMP3</code>) и
-                    <strong>Application description</strong> (например, <code>Music wave</code>),
-                    остальные поля можно оставить пустыми, затем нажмите <strong>Submit</strong>.
+                    Нажмите <strong>New API Client</strong>, введите
+                    <strong>App Name</strong> (например, <code>YouMP3</code>) и
+                    <strong>App Website URL</strong> (например, <code>https://localhost</code>),
+                    затем нажмите <strong>Save</strong>.
                   </li>
                   <li>
-                    Скопируйте значение из поля <strong>API key</strong> (<em>Shared secret</em> не
-                    нужен), вставьте его выше и нажмите <strong>Сохранить</strong>.
+                    Нажмите <strong>Generate Access Token</strong>, скопируйте
+                    <strong>Client Access Token</strong>, вставьте в поле выше и нажмите
+                    <strong>Сохранить</strong>.
                   </li>
                 </ol>
-                <p class="lastfm-guide-note">
-                  Ключ необязателен: «Моя волна» работает и без него, но с ключом дополнительно
-                  подгружаются похожие артисты и теги настроения из Last.fm.
-                </p>
               </details>
+            </section>
+            <section id="hotkeys-settings">
+              <div class="settings-section-icon" data-icon="sliders-horizontal"></div>
+              <div class="hotkeys-head">
+                <div>
+                  <h2>Горячие клавиши</h2>
+                  <p class="hint">
+                    Нажмите на клавишу, чтобы переназначить. Навигация назад/вперёд также работает
+                    боковыми кнопками мыши и Alt + ← / →.
+                  </p>
+                </div>
+                <button type="button" id="hotkeys-reset">Сбросить по умолчанию</button>
+              </div>
+              <div id="hotkeys-list" class="hotkeys-grid"></div>
+              <p id="hotkeys-status" class="hint" role="status"></p>
             </section>
             <section id="playback-settings">
               <div class="settings-section-icon" data-icon="hard-drive"></div>

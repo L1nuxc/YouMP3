@@ -3,6 +3,7 @@ import { createIcon as icon } from './icons.js';
 import { renderLibrary } from './library-view.js';
 import { closeActiveSpringSelect, mountNativeSpringSelect } from './ym-spring-controls.js';
 import { mountJellySlider } from './ym-jelly-slider.js';
+import { HOTKEY_ACTIONS, formatBinding, loadHotkeys } from './hotkeys.js';
 const $ = (s) => document.querySelector(s),
   all = (s) => [...document.querySelectorAll(s)];
 const el = (tag, text, cls) => {
@@ -1694,19 +1695,17 @@ export function installWorkspace(ctx) {
       syncSeekStepLabels();
     });
   }
-  const playerSettingsActions = el('div', undefined, 'settings-actions');
-  playerSettingsActions.append(button('Горячие клавиши', showShortcuts));
-  stepSection.append(playerSettingsActions);
   function showShortcuts() {
     const d = el('dialog', undefined, 'shortcuts-dialog');
     d.append(el('h2', 'Горячие клавиши'));
+    const live = loadHotkeys();
+    for (const action of HOTKEY_ACTIONS) {
+      const row = el('p');
+      row.append(el('kbd', formatBinding(live[action.id])), el('span', action.label));
+      d.append(row);
+    }
     for (const [key, label] of [
-      ['Пробел или K', 'Воспроизведение / пауза'],
-      ['Ctrl + K', 'Перейти к поиску музыки'],
-      ['← →', 'Перемотка (шаг задаётся в настройках)'],
-      ['Shift + ← →', 'Перемотка на 15 секунд'],
-      ['↑ ↓', 'Громкость ±5%'],
-      ['M', 'Включить / выключить звук'],
+      ['Alt + ← / →', 'Навигация назад / вперёд (или кнопки мыши)'],
       ['Ctrl + F', 'Поиск в текущем разделе'],
       ['Escape', 'Закрыть меню или панель'],
       ['?', 'Эта подсказка'],
@@ -1735,6 +1734,11 @@ export function installWorkspace(ctx) {
       )
         return;
       const editing = e.target.matches('input,textarea,select') || e.target.isContentEditable;
+      if (ctx.handlePlayerKey?.(e, read('seek-step', 5), { editing, online })) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        return;
+      }
       if ((e.ctrlKey || e.metaKey) && e.code === 'KeyK' && !e.altKey) {
         e.preventDefault();
         if (typeof window.yoump3QuickSearch === 'function') {
@@ -1772,11 +1776,6 @@ export function installWorkspace(ctx) {
         return;
       }
       if (editing || e.ctrlKey || e.metaKey || e.altKey) return;
-      if (!online && ctx.handlePlayerKey?.(e, read('seek-step', 5))) {
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        return;
-      }
       if (!ctx.playing() && !isSoundCloud() && e.key !== '?') return;
       let handled = true;
       switch (e.code) {

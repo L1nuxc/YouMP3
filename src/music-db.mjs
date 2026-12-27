@@ -253,6 +253,39 @@ export function createMusicDb(downloadsDir, mode = 'listener') {
       updated_at INTEGER NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS artist_graph_cache (
+      artist_id INTEGER NOT NULL,
+      related_artist_id INTEGER NOT NULL,
+      related_name TEXT DEFAULT '',
+      related_picture TEXT DEFAULT '',
+      source TEXT NOT NULL DEFAULT 'deezer',
+      weight REAL NOT NULL DEFAULT 1.0,
+      updated_at INTEGER NOT NULL,
+      PRIMARY KEY (artist_id, related_artist_id, source)
+    );
+
+    CREATE TABLE IF NOT EXISTS wave_radio_cache (
+      seed_key TEXT PRIMARY KEY,
+      source TEXT NOT NULL,
+      tracks_json TEXT NOT NULL DEFAULT '[]',
+      updated_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS genius_cache (
+      track_id TEXT PRIMARY KEY,
+      song_id INTEGER DEFAULT 0,
+      title TEXT DEFAULT '',
+      artist TEXT DEFAULT '',
+      url TEXT DEFAULT '',
+      about TEXT DEFAULT '',
+      lyrics_html TEXT DEFAULT '',
+      lines_json TEXT DEFAULT '[]',
+      annotations_json TEXT DEFAULT '{}',
+      status TEXT NOT NULL,
+      source TEXT DEFAULT 'genius',
+      updated_at INTEGER NOT NULL
+    );
+
     CREATE INDEX IF NOT EXISTS idx_tracks_fav ON tracks(is_favorite, added_at DESC);
     CREATE INDEX IF NOT EXISTS idx_play_history_at ON play_history(played_at DESC, id DESC);
     CREATE INDEX IF NOT EXISTS idx_playlist_tracks_pos ON playlist_tracks(playlist_id, position ASC);
@@ -1433,7 +1466,7 @@ export function createMusicDb(downloadsDir, mode = 'listener') {
       );
       artists.forEach((a, pos) => {
         const id = Number(a?.id ?? a?.artist_id ?? 0);
-        if (!Number.isFinite(id) || id <= 0 || seen.has(id) || saved.length >= 50) return;
+        if (!Number.isFinite(id) || id <= 0 || seen.has(id) || saved.length >= 500) return;
         seen.add(id);
         const name = String(a?.name || '').trim() || `Artist #${id}`;
         const pic = String(a?.picture_url || '').trim();
@@ -1478,6 +1511,135 @@ export function createMusicDb(downloadsDir, mode = 'listener') {
         String(sessionId || ''),
         Date.now(),
         String(outcome || 'started'),
+      );
+  }
+
+  function getCachedGraphNeighborsBySource(artistId, source, maxAgeMs) {
+    const minTs = Date.now() - maxAgeMs;
+    return sqlite
+      .prepare(
+        'SELECT related_artist_id AS artist_id, related_name AS name, related_picture AS picture_url, weight, source FROM artist_graph_cache WHERE artist_id = ? AND source = ? AND updated_at >= ? ORDER BY weight DESC',
+      )
+      .all(Number(artistId), String(source), minTs)
+      .map((r) => ({
+        artist_id: Number(r.artist_id),
+        name: r.name || '',
+        picture_url: r.picture_url || '',
+        weight: Number(r.weight || 1),
+        source: r.source || source,
+      }));
+  }
+
+  function saveGraphNeighbors(artistId, source, neighbors = []) {
+    if (!artistId || !Array.isArray(neighbors) || !neighbors.length) return;
+    const now = Date.now();
+    const stmt = sqlite.prepare(`
+      INSERT INTO artist_graph_cache (artist_id, related_artist_id, related_name, related_picture, source, weight, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(artist_id, related_artist_id, source) DO UPDATE SET
+        related_name = CASE WHEN excluded.related_name != '' THEN excluded.related_name ELSE artist_graph_cache.related_name END,
+        related_picture = CASE WHEN excluded.related_picture != '' THEN excluded.related_picture ELSE artist_graph_cache.related_picture END,
+        weight = excluded.weight,
+        updated_at = excluded.updated_at
+    `);
+    runTransaction(() => {
+      for (const n of neighbors) {
+        const rid = Number(n?.artist_id || n?.id || 0);
+        if (!rid || rid === Number(artistId)) continue;
+        stmt.run(
+          Number(artistId),
+          rid,
+          String(n.name || ''),
+          String(n.picture_url || ''),
+          String(source),
+          Number(n.weight || 1),
+          now,
+        );
+      }
+    });
+  }
+
+  function getWaveRadioCache(seedKey, maxAgeMs) {
+    const row = sqlite
+      .prepare('SELECT tracks_json FROM wave_radio_cache WHERE seed_key = ? AND updated_at >= ?')
+      .get(String(seedKey), Date.now() - maxAgeMs);
+    if (!row?.tracks_json) return null;
+    try {
+      const parsed = JSON.parse(row.tracks_json);
+      return Array.isArray(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function saveWaveRadioCache(seedKey, source, tracks = []) {
+    if (!seedKey) return;
+    sqlite
+      .prepare(
+        `INSERT INTO wave_radio_cache (seed_key, source, tracks_json, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(seed_key) DO UPDATE SET
+           source = excluded.source,
+           tracks_json = excluded.tracks_json,
+           updated_at = excluded.updated_at`,
+      )
+      .run(String(seedKey), String(source), JSON.stringify(tracks || []), Date.now());
+  }
+
+  function getGeniusCache(trackId) {
+    const row = sqlite
+      .prepare('SELECT * FROM genius_cache WHERE track_id = ?')
+      .get(String(trackId));
+    if (!row) return null;
+    return {
+      track_id: row.track_id,
+      song_id: Number(row.song_id || 0),
+      title: row.title || '',
+      artist: row.artist || '',
+      url: row.url || '',
+      about: row.about || '',
+      lyrics_html: row.lyrics_html || '',
+      lines_json: row.lines_json || '[]',
+      annotations_json: row.annotations_json || '{}',
+      status: row.status || 'not_found',
+      source: row.source || 'genius',
+      updated_at: Number(row.updated_at || 0),
+    };
+  }
+
+  function saveGeniusCache(entry) {
+    if (!entry?.track_id) return;
+    sqlite
+      .prepare(
+        `INSERT INTO genius_cache (
+          track_id, song_id, title, artist, url, about, lyrics_html, lines_json, annotations_json, status, source, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(track_id) DO UPDATE SET
+          song_id = excluded.song_id,
+          title = excluded.title,
+          artist = excluded.artist,
+          url = excluded.url,
+          about = excluded.about,
+          lyrics_html = excluded.lyrics_html,
+          lines_json = excluded.lines_json,
+          annotations_json = excluded.annotations_json,
+          status = excluded.status,
+          source = excluded.source,
+          updated_at = excluded.updated_at`,
+      )
+      .run(
+        String(entry.track_id),
+        Number(entry.song_id || 0),
+        String(entry.title || ''),
+        String(entry.artist || ''),
+        String(entry.url || ''),
+        String(entry.about || ''),
+        String(entry.lyrics_html || ''),
+        String(entry.lines_json || '[]'),
+        String(entry.annotations_json || '{}'),
+        String(entry.status || 'not_found'),
+        String(entry.source || 'genius'),
+        Number(entry.updated_at || Date.now()),
       );
   }
 
@@ -1561,6 +1723,12 @@ export function createMusicDb(downloadsDir, mode = 'listener') {
     getLyricsOffset,
     getAllLyricsOffsets,
     setLyricsOffset,
+    getCachedGraphNeighborsBySource,
+    saveGraphNeighbors,
+    getWaveRadioCache,
+    saveWaveRadioCache,
+    getGeniusCache,
+    saveGeniusCache,
     close,
   };
 }

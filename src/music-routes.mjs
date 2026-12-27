@@ -1,5 +1,6 @@
 import { Readable } from 'node:stream';
-import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { mkdir, readFile, stat, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
 const COVER_ALLOWLIST = [
@@ -69,6 +70,16 @@ export function createMusicRouter({
   settings,
   onLibraryMutate,
 }) {
+  const coverMemCache = new Map();
+  const COVER_MEM_LIMIT = 240;
+  function putCoverMem(key, entry) {
+    if (coverMemCache.size >= COVER_MEM_LIMIT) {
+      const oldest = coverMemCache.keys().next().value;
+      if (oldest !== undefined) coverMemCache.delete(oldest);
+    }
+    coverMemCache.set(key, entry);
+  }
+
   async function resolveTrackRecord(id, bodyTrack = null, searchParams = null) {
     if (bodyTrack && typeof bodyTrack === 'object') {
       const normalized = { ...bodyTrack, id: bodyTrack.id || id };
@@ -166,6 +177,16 @@ export function createMusicRouter({
           addArtist(t.artist_id, t.artist, delta);
         }
       }
+      for (const c of t.contributors || []) {
+        if (c.id > 0 && c.id !== t.artist_id) {
+          const prev = favCap.get(c.id) || 0;
+          if (prev < 12) {
+            const delta = Math.min(2.5, 12 - prev);
+            favCap.set(c.id, prev + delta);
+            addArtist(c.id, c.name, delta);
+          }
+        }
+      }
       addAlbumId(t.album_id);
     }
     const plCap = new Map();
@@ -177,6 +198,16 @@ export function createMusicRouter({
             const delta = Math.min(3, 12 - prev);
             plCap.set(t.artist_id, prev + delta);
             addArtist(t.artist_id, t.artist, delta);
+          }
+        }
+        for (const c of t.contributors || []) {
+          if (c.id > 0 && c.id !== t.artist_id) {
+            const prev = plCap.get(c.id) || 0;
+            if (prev < 8) {
+              const delta = Math.min(1.5, 8 - prev);
+              plCap.set(c.id, prev + delta);
+              addArtist(c.id, c.name, delta);
+            }
           }
         }
       }
@@ -209,8 +240,7 @@ export function createMusicRouter({
 
     const seedArtists = [...artistMap.values()]
       .filter((a) => a.weight > 0 && !dislikedArtistSet.has(a.id))
-      .sort((a, b) => b.weight - a.weight)
-      .slice(0, 30);
+      .sort((a, b) => b.weight - a.weight);
 
     const now = Date.now();
     const waveRecentTrackIds = db.getWaveRecentTrackIds
@@ -320,6 +350,13 @@ export function createMusicRouter({
         .split(',')
         .map(Number)
         .filter((n) => n > 0);
+      const sourcesRaw = u.searchParams.get('sources') || '';
+      const sources = sourcesRaw
+        ? sourcesRaw
+            .split(',')
+            .map((s) => s.trim().toLowerCase())
+            .filter(Boolean)
+        : null;
       const result = await catalog.getPersonalWave(buildUserProfile(), {
         excludeIds,
         mood,
@@ -327,6 +364,8 @@ export function createMusicRouter({
         language,
         sessionLiked,
         sessionSkipped,
+        sources,
+        db,
       });
       json(res, 200, result);
       return true;
@@ -534,6 +573,37 @@ export function createMusicRouter({
         const updated = lyrics.updateLyricsOffset(db, id, body.offset_ms);
         onLibraryMutate?.();
         json(res, 200, updated);
+        return true;
+      }
+      json(res, 405, { error: 'Метод не поддерживается' });
+      return true;
+    }
+
+    const geniusMatch = pathname.match(/^\/api\/music\/genius\/([^/]+)$/);
+    if (geniusMatch) {
+      const id = decodeSegment(geniusMatch[1]);
+      if (req.method === 'GET') {
+        const track = await resolveTrackRecord(id, null, u.searchParams);
+        if (!track) {
+          json(res, 404, { error: 'Трек не найден' });
+          return true;
+        }
+        const token =
+          process.env.GENIUS_API_TOKEN ||
+          u.searchParams.get('token') ||
+          settings?.geniusApiToken ||
+          '';
+        const result = await lyrics.getGenius(db, track, {
+          apiToken: token,
+          force: u.searchParams.get('force') === '1',
+        });
+        json(res, 200, result);
+        return true;
+      }
+      if (req.method === 'POST') {
+        const body = await bodyJSON(req, 2 * 1024 * 1024);
+        const saved = lyrics.saveGeniusFromWebview(db, id, body);
+        json(res, 200, saved);
         return true;
       }
       json(res, 405, { error: 'Метод не поддерживается' });
@@ -916,8 +986,8 @@ export function createMusicRouter({
       if (req.method === 'PUT') {
         const body = await bodyJSON(req);
         const list = Array.isArray(body.artists) ? body.artists : [];
-        if (list.length > 50) {
-          json(res, 400, { error: 'Выберите не больше 50 исполнителей.' });
+        if (list.length > 500) {
+          json(res, 400, { error: 'Выберите не больше 500 исполнителей.' });
           return true;
         }
         const saved = db.setTasteArtists ? db.setTasteArtists(list) : [];
@@ -1046,6 +1116,48 @@ export function createMusicRouter({
         json(res, 400, { error: 'Недопустимый URL обложки' });
         return true;
       }
+      const cacheKey = createHash('sha1').update(target).digest('hex');
+      const etag = `"${cacheKey}"`;
+      if (req.headers['if-none-match'] === etag) {
+        res.writeHead(304, {
+          'Cache-Control': 'public, max-age=31536000, immutable',
+          ETag: etag,
+        });
+        res.end();
+        return true;
+      }
+      const sendCached = (contentType, buf) => {
+        res.writeHead(200, {
+          'Content-Type': contentType,
+          'Content-Length': buf.length,
+          'Cache-Control': 'public, max-age=31536000, immutable',
+          ETag: etag,
+        });
+        res.end(req.method === 'HEAD' ? undefined : buf);
+      };
+      const memHit = coverMemCache.get(cacheKey);
+      if (memHit) {
+        sendCached(memHit.contentType, memHit.buf);
+        return true;
+      }
+      const coverCacheDir = downloads ? path.join(downloads, 'cover-cache') : '';
+      const binPath = coverCacheDir ? path.join(coverCacheDir, `${cacheKey}.bin`) : '';
+      const ctPath = coverCacheDir ? path.join(coverCacheDir, `${cacheKey}.ct`) : '';
+      if (binPath) {
+        try {
+          const info = await stat(binPath);
+          if (info.size > 0 && info.size <= 8 * 1024 * 1024) {
+            const [buf, ctRaw] = await Promise.all([
+              readFile(binPath),
+              readFile(ctPath, 'utf8').catch(() => 'image/jpeg'),
+            ]);
+            const ct = ctRaw.trim().startsWith('image/') ? ctRaw.trim() : 'image/jpeg';
+            putCoverMem(cacheKey, { contentType: ct, buf });
+            sendCached(ct, buf);
+            return true;
+          }
+        } catch {}
+      }
       const upstream = await fetch(target, {
         signal: AbortSignal.timeout(8000),
       });
@@ -1065,23 +1177,29 @@ export function createMusicRouter({
         json(res, 415, { error: 'Ответ не является изображением' });
         return true;
       }
-      const headers = {
-        'Content-Type': contentType,
-        'Cache-Control': 'public, max-age=86400',
-      };
-      const contentLength = upstream.headers.get('content-length');
-      if (contentLength) headers['Content-Length'] = contentLength;
-      res.writeHead(200, headers);
       if (req.method === 'HEAD' || !upstream.body) {
+        const headers = {
+          'Content-Type': contentType,
+          'Cache-Control': 'public, max-age=31536000, immutable',
+          ETag: etag,
+        };
+        const contentLength = upstream.headers.get('content-length');
+        if (contentLength) headers['Content-Length'] = contentLength;
+        res.writeHead(200, headers);
         res.end();
         return true;
       }
-      const stream = Readable.fromWeb(upstream.body);
-      stream.on('error', () => {
-        if (!res.destroyed) res.destroy();
-      });
-      res.on('close', () => stream.destroy());
-      stream.pipe(res);
+      const arr = await upstream.arrayBuffer();
+      const buf = Buffer.from(arr);
+      if (buf.length > 0 && buf.length <= 8 * 1024 * 1024) {
+        putCoverMem(cacheKey, { contentType, buf });
+        if (coverCacheDir) {
+          void mkdir(coverCacheDir, { recursive: true })
+            .then(() => Promise.all([writeFile(ctPath, contentType), writeFile(binPath, buf)]))
+            .catch(() => {});
+        }
+      }
+      sendCached(contentType, buf);
       return true;
     }
 

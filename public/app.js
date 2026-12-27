@@ -13,6 +13,17 @@ import { mountPillGroups, selectPillButton, syncTabPill } from './ym-tab-pill.js
 import { createMusicPlatformController, jobToMusicTrack } from './music-views.js';
 import { mountAccountWidget } from './account-widget.js';
 import { toast } from './notifications.js';
+import {
+  HOTKEY_ACTIONS,
+  DEFAULT_HOTKEYS,
+  loadHotkeys,
+  saveHotkeys,
+  eventToBinding,
+  formatBinding,
+  findHotkeyConflict,
+  isReservedBinding,
+  matchHotkeyAction,
+} from './hotkeys.js';
 const $ = (s) => document.querySelector(s);
 mountWindowControls($('.titlebar'));
 document.body.dataset.mode = localStorage.getItem('app-mode') === 'studio' ? 'studio' : 'listener';
@@ -2380,7 +2391,7 @@ const workspace = installWorkspace({
   inspected: () => inspectedId,
   pageName: () => activePage,
   openCatalog: () => page('discover'),
-  handlePlayerKey: (event, step) => handlePlayerKey?.(event, step),
+  handlePlayerKey: (event, step, opts) => handlePlayerKey?.(event, step, opts),
   pausePlayback: () => pausePlayback?.(),
   audio,
   clearPlaying: () => {
@@ -2769,10 +2780,123 @@ scheduleRefresh();
     }
     syncPlayback();
   });
+  const navHistory = [];
+  let navIndex = -1;
+  let navRestoring = false;
+
+  function currentNavEntry(name) {
+    return {
+      page: name,
+      detail: name === 'detail' ? musicPlatform?.getDetailSnapshot?.() || null : null,
+      scroll: 0,
+    };
+  }
+
+  function sameNavEntry(a, b) {
+    if (!a || !b || a.page !== b.page) return false;
+    if (a.page !== 'detail') return true;
+    return a.detail?.kind === b.detail?.kind && String(a.detail?.id) === String(b.detail?.id);
+  }
+
+  function recordNavEntry(name) {
+    if (navRestoring) return;
+    if (navIndex >= 0 && navHistory[navIndex]) {
+      navHistory[navIndex].scroll = $('#workspace')?.scrollTop || 0;
+    }
+    const entry = currentNavEntry(name);
+    if (navIndex >= 0 && sameNavEntry(navHistory[navIndex], entry)) {
+      navHistory[navIndex].detail = entry.detail;
+      return;
+    }
+    navHistory.splice(navIndex + 1);
+    navHistory.push(entry);
+    if (navHistory.length > 60) navHistory.shift();
+    navIndex = navHistory.length - 1;
+  }
+
+  function navigateHistory(delta) {
+    if (document.querySelector('dialog[open]')) return false;
+    const nextIdx = navIndex + delta;
+    if (nextIdx < 0 || nextIdx >= navHistory.length) return false;
+    if (navIndex >= 0 && navHistory[navIndex]) {
+      navHistory[navIndex].scroll = $('#workspace')?.scrollTop || 0;
+      if (navHistory[navIndex].page === 'detail') {
+        navHistory[navIndex].detail =
+          musicPlatform?.getDetailSnapshot?.() || navHistory[navIndex].detail;
+      }
+    }
+    navIndex = nextIdx;
+    const target = navHistory[navIndex];
+    navRestoring = true;
+    try {
+      if (target.page === 'detail' && target.detail) {
+        musicPlatform?.restoreDetailSnapshot?.(target.detail);
+        page('detail');
+      } else {
+        page(target.page);
+      }
+      requestAnimationFrame(() => {
+        if ($('#workspace')) $('#workspace').scrollTop = target.scroll || 0;
+      });
+    } finally {
+      navRestoring = false;
+    }
+    return true;
+  }
+
+  // Seed initial navigation entry
+  recordNavEntry(activePage);
+
+  // Mouse Back / Forward side buttons (button 3 & 4) + Alt+Left / Alt+Right
+  const suppressSideMouse = (e) => {
+    if (e.button === 3 || e.button === 4) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  };
+  window.addEventListener('mousedown', suppressSideMouse, true);
+  window.addEventListener('auxclick', suppressSideMouse, true);
+  window.addEventListener(
+    'mouseup',
+    (e) => {
+      if (e.button === 3) {
+        e.preventDefault();
+        e.stopPropagation();
+        navigateHistory(-1);
+      } else if (e.button === 4) {
+        e.preventDefault();
+        e.stopPropagation();
+        navigateHistory(1);
+      }
+    },
+    true,
+  );
+  window.addEventListener(
+    'keydown',
+    (e) => {
+      if (e.defaultPrevented || !e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      const t = e.target instanceof Element ? e.target : null;
+      if (t?.closest('input,textarea,select,[contenteditable]')) return;
+      if (e.key === 'ArrowLeft') {
+        if (navigateHistory(-1)) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+        }
+      } else if (e.key === 'ArrowRight') {
+        if (navigateHistory(1)) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+        }
+      }
+    },
+    true,
+  );
+
   const prevPageFn = page;
   page = (name) => {
     prevPageFn(name);
-    if (name === 'detail') $('#workspace').scrollTop = 0;
+    recordNavEntry(name);
+    if (name === 'detail' && !navRestoring) $('#workspace').scrollTop = 0;
     const isListener = musicPlatform?.state.mode === 'listener';
     const catalogLibrary = isListener || document.body.dataset.studioView === 'catalog';
     if (name === 'home' && isListener) void musicPlatform.renderHomePage();
@@ -2869,6 +2993,7 @@ scheduleRefresh();
       floatingSidebar?.renderPlaylists(playlists, activeId);
     },
     onShowPage: (name) => page(name),
+    onNavigateBack: () => navigateHistory(-1),
     onModeChanged: (mode) => {
       savePlayback();
       playbackMode = mode;
@@ -2984,6 +3109,80 @@ scheduleRefresh();
         if (!res.ok) throw new Error('Не удалось загрузить текст');
         return res.json();
       },
+      fetchGenius: async (track, { signal, force = false } = {}) => {
+        const qs = new URLSearchParams({
+          title: track.title || '',
+          artist: track.artist || '',
+          album: track.album || '',
+          duration: String(Math.round(track.duration_sec || 0)),
+        });
+        if (force) qs.set('force', '1');
+        const token = (localStorage.getItem('genius-api-token') || '').trim();
+        if (token) qs.set('token', token);
+        const res = await fetch(
+          `/api/music/genius/${encodeURIComponent(track.id)}?${qs.toString()}`,
+          { signal, headers: { 'X-YouMP3-Mode': document.body.dataset.mode } },
+        );
+        if (!res.ok) throw new Error('Не удалось загрузить Genius');
+        let data = await res.json();
+        if (
+          data?.status === 'needs_webview' &&
+          typeof window.desktop?.fetchGenius === 'function' &&
+          !signal?.aborted
+        ) {
+          try {
+            const wv = await window.desktop.fetchGenius({
+              query: data.search_query || `${track.artist || ''} ${track.title || ''}`.trim(),
+              songUrl: data.url || '',
+              songId: Number(data.song_id || 0),
+              title: track.title || '',
+              artist: track.artist || '',
+            });
+            if (signal?.aborted) return data;
+            if (wv && wv.ok) {
+              const saveRes = await fetch(`/api/music/genius/${encodeURIComponent(track.id)}`, {
+                method: 'POST',
+                signal,
+                headers: {
+                  'Content-Type': 'application/json',
+                  'X-YouMP3-Mode': document.body.dataset.mode,
+                },
+                body: JSON.stringify({
+                  song_id: wv.song_id || data.song_id || 0,
+                  title: wv.title || data.title || track.title || '',
+                  artist: wv.artist || data.artist || track.artist || '',
+                  url: wv.url || data.url || '',
+                  about: wv.about || data.about || '',
+                  lines: Array.isArray(wv.lines) ? wv.lines : [],
+                  annotations:
+                    wv.annotations && Object.keys(wv.annotations).length
+                      ? wv.annotations
+                      : data.annotations || {},
+                }),
+              });
+              if (saveRes.ok) data = await saveRes.json();
+            }
+          } catch {
+            // Keep backend fallback data
+          }
+        }
+        return data;
+      },
+      handleHotkey: (event, opts) => {
+        const step = Math.max(5, Math.min(30, Number(localStorage.getItem('seek-step')) || 5));
+        if (
+          handlePlayerKey(event, step, {
+            editing: false,
+            online: false,
+            inFullPlayer: opts?.inFullPlayer,
+          })
+        ) {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          return true;
+        }
+        return false;
+      },
       onSaveLyricsOffset: async (track, offsetMs) => {
         if (!track?.id) return;
         try {
@@ -3001,36 +3200,102 @@ scheduleRefresh();
     },
   });
 
-  // Bridge local YouMP3 playTrack() into the unified YaMusic player engine
+  // Bridge local YouMP3 playTrack() into the unified YaMusic player engine + Customizable Hotkeys
   pausePlayback = () => musicEngine.pause();
-  handlePlayerKey = (event, step) => {
-    if (!musicEngine.current) return false;
-    const direction = ['ArrowLeft', 'ArrowDown'].includes(event.code) ? -1 : 1;
-    switch (event.code) {
-      case 'Space':
-        if (event.target.closest('button,summary,a,[role=button]')) return false;
-        if (!event.repeat) musicEngine.toggle();
-        break;
-      case 'KeyK':
-        if (!event.repeat) musicEngine.toggle();
-        break;
-      case 'ArrowRight':
-      case 'ArrowLeft':
-        musicEngine.seek(
-          musicEngine.seekPosition + direction * (event.shiftKey ? 15 : Number(step) || 5),
-        );
-        break;
-      case 'ArrowUp':
-      case 'ArrowDown':
-        musicEngine.setVolume(Math.round((musicEngine.volume + direction * 0.05) * 100) / 100);
-        break;
-      case 'KeyM':
-        if (!event.repeat) $('#ym-player-bar .mute-button')?.click();
-        break;
-      default:
-        return false;
+  let hotkeysMap = loadHotkeys();
+  let recordingHotkeyAction = '';
+
+  function openQuickSearchAction() {
+    if (typeof window.yoump3QuickSearch === 'function') {
+      window.yoump3QuickSearch();
+      return;
     }
-    return true;
+    page('discover');
+    if ($('#catalog-mode-box')?.hidden) $('[data-search-source=catalog]')?.click();
+    const input = $('#catalog-search-input');
+    input?.focus();
+    input?.select();
+  }
+
+  handlePlayerKey = (event, step, opts = {}) => {
+    if (recordingHotkeyAction) return false;
+    const target = event.target instanceof Element ? event.target : null;
+    const editing =
+      opts.editing ??
+      Boolean(target?.matches('input,textarea,select') || target?.isContentEditable);
+    const hasModifier = event.ctrlKey || event.metaKey || event.altKey;
+    const matched = matchHotkeyAction(event, hotkeysMap);
+
+    // Quick search works even when typing if bound with a modifier (e.g. Ctrl+K)
+    if (matched === 'quickSearch' && (!editing || hasModifier) && !opts.inFullPlayer) {
+      if (!event.repeat) openQuickSearchAction();
+      return true;
+    }
+    if (editing) return false;
+    if (opts.online && matched !== 'quickSearch') return false;
+
+    const runAction = (actionId) => {
+      if (actionId === 'quickSearch') {
+        if (opts.inFullPlayer) ymPlayerUI?.collapseFullPlayer();
+        if (!event.repeat) openQuickSearchAction();
+        return true;
+      }
+      if (actionId === 'toggleFullscreen') {
+        if (!musicEngine.current) return false;
+        if (!event.repeat) {
+          if ($('#ym-full-player')?.open) ymPlayerUI.collapseFullPlayer();
+          else ymPlayerUI.openFullPlayer(true);
+        }
+        return true;
+      }
+      if (!musicEngine.current) return false;
+      switch (actionId) {
+        case 'playPause':
+          if (event.code === 'Space' && target?.closest('button,summary,a,[role=button]'))
+            return false;
+          if (!event.repeat) musicEngine.toggle();
+          return true;
+        case 'seekForward':
+          musicEngine.seek(musicEngine.seekPosition + (Number(step) || 5));
+          return true;
+        case 'seekBack':
+          musicEngine.seek(musicEngine.seekPosition - (Number(step) || 5));
+          return true;
+        case 'nextTrack':
+          if (!event.repeat) musicEngine.next();
+          return true;
+        case 'prevTrack':
+          if (!event.repeat) musicEngine.previous(false);
+          return true;
+        case 'volumeUp':
+          musicEngine.setVolume(Math.round((musicEngine.volume + 0.05) * 100) / 100);
+          return true;
+        case 'volumeDown':
+          musicEngine.setVolume(Math.round((musicEngine.volume - 0.05) * 100) / 100);
+          return true;
+        case 'mute':
+          if (!event.repeat) $('#ym-player-bar .mute-button')?.click();
+          return true;
+        default:
+          return false;
+      }
+    };
+
+    if (matched) return runAction(matched);
+
+    // Convenience non-conflicting secondary defaults (Shift+Arrows = ±15s, KeyK = toggle)
+    if (!hasModifier && musicEngine.current) {
+      if (event.shiftKey && (event.code === 'ArrowRight' || event.code === 'ArrowLeft')) {
+        const dir = event.code === 'ArrowLeft' ? -1 : 1;
+        musicEngine.seek(musicEngine.seekPosition + dir * 15);
+        return true;
+      }
+      if (!event.shiftKey && event.code === 'KeyK') {
+        if (!event.repeat) musicEngine.toggle();
+        return true;
+      }
+    }
+    return false;
   };
   enqueueLocalJob = (job) => {
     ymPlayerUI.enqueueTrack(jobToMusicTrack(job), true);
@@ -3145,21 +3410,135 @@ scheduleRefresh();
     void musicPlatform.openTasteArtistsPicker((saved) => renderTasteArtistsSettings(saved));
   });
 
-  const lfmInput = $('#lastfm-api-key-input');
-  const lfmSave = $('#lastfm-api-key-save');
-  if (lfmInput) {
-    lfmInput.value = localStorage.getItem('lastfm-api-key') || '';
+  // Settings: Recommendations — 4 Keyless Wave Sources + Genius API Token + Custom Hotkeys
+  const ALL_WAVE_SOURCES = ['deezer', 'ytmusic', 'playlists', 'musicmap'];
+  function loadWaveSourcesSet() {
+    const raw = (localStorage.getItem('wave-sources') || '').trim();
+    if (!raw) return new Set(ALL_WAVE_SOURCES);
+    const list = raw
+      .split(',')
+      .map((s) => s.trim().toLowerCase())
+      .filter((s) => ALL_WAVE_SOURCES.includes(s));
+    return new Set(list.length ? list : ALL_WAVE_SOURCES);
   }
-  lfmSave?.addEventListener('click', async () => {
-    if (!lfmInput) return;
-    const key = lfmInput.value.trim();
-    localStorage.setItem('lastfm-api-key', key);
+  const activeWaveSources = loadWaveSourcesSet();
+  for (const input of document.querySelectorAll('input[data-wave-source]')) {
+    const src = input.dataset.waveSource;
+    input.checked = activeWaveSources.has(src);
+    input.addEventListener('change', async () => {
+      if (input.checked) {
+        activeWaveSources.add(src);
+      } else {
+        if (activeWaveSources.size <= 1) {
+          input.checked = true;
+          toast('Оставьте включённым хотя бы один источник рекомендаций');
+          return;
+        }
+        activeWaveSources.delete(src);
+      }
+      localStorage.setItem('wave-sources', [...activeWaveSources].join(','));
+      try {
+        await window.yoump3FlushPreferences?.();
+      } catch {}
+    });
+  }
+
+  const geniusTokenInput = $('#genius-api-token-input');
+  const geniusTokenSave = $('#genius-api-token-save');
+  if (geniusTokenInput) {
+    geniusTokenInput.value = localStorage.getItem('genius-api-token') || '';
+  }
+  geniusTokenSave?.addEventListener('click', async () => {
+    if (!geniusTokenInput) return;
+    const tok = geniusTokenInput.value.trim();
+    localStorage.setItem('genius-api-token', tok);
     try {
       await window.yoump3FlushPreferences?.();
-      toast(key ? 'Last.fm API ключ сохранён' : 'Last.fm API ключ очищен');
+      toast(tok ? 'Genius API Token сохранён' : 'Genius API Token очищен');
     } catch {
-      toast('Не удалось сохранить ключ Last.fm');
+      toast('Не удалось сохранить Genius API Token');
     }
+  });
+
+  // Settings: Customizable Hotkeys UI
+  const hotkeysListEl = $('#hotkeys-list');
+  const hotkeysStatusEl = $('#hotkeys-status');
+  function renderHotkeysSettings() {
+    if (!hotkeysListEl) return;
+    hotkeysListEl.innerHTML = '';
+    for (const action of HOTKEY_ACTIONS) {
+      const row = document.createElement('div');
+      row.className = 'hotkey-row';
+      const label = document.createElement('span');
+      label.className = 'hotkey-row-label';
+      label.textContent = action.label;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'hotkey-capture-btn';
+      btn.dataset.hotkeyAction = action.id;
+      const isRec = recordingHotkeyAction === action.id;
+      btn.classList.toggle('is-recording', isRec);
+      btn.textContent = isRec ? 'Нажмите клавишу…' : formatBinding(hotkeysMap[action.id]);
+      btn.onclick = () => {
+        recordingHotkeyAction = isRec ? '' : action.id;
+        if (hotkeysStatusEl) {
+          hotkeysStatusEl.textContent = recordingHotkeyAction
+            ? `Нажмите новую клавишу для «${action.label}» (Esc — отмена)`
+            : '';
+        }
+        renderHotkeysSettings();
+      };
+      row.append(label, btn);
+      hotkeysListEl.append(row);
+    }
+  }
+  renderHotkeysSettings();
+
+  window.addEventListener(
+    'keydown',
+    (e) => {
+      if (!recordingHotkeyAction) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      if (e.key === 'Escape') {
+        recordingHotkeyAction = '';
+        if (hotkeysStatusEl) hotkeysStatusEl.textContent = '';
+        renderHotkeysSettings();
+        return;
+      }
+      const binding = eventToBinding(e);
+      if (!binding) return;
+      if (isReservedBinding(binding)) {
+        if (hotkeysStatusEl) {
+          hotkeysStatusEl.textContent = `Комбинация «${formatBinding(binding)}» зарезервирована системой.`;
+        }
+        return;
+      }
+      const conflict = findHotkeyConflict(hotkeysMap, recordingHotkeyAction, binding);
+      if (conflict) {
+        if (hotkeysStatusEl) {
+          hotkeysStatusEl.textContent = `Клавиша «${formatBinding(binding)}» уже используется для «${conflict.label}».`;
+        }
+        return;
+      }
+      hotkeysMap[recordingHotkeyAction] = binding;
+      hotkeysMap = saveHotkeys(hotkeysMap);
+      recordingHotkeyAction = '';
+      if (hotkeysStatusEl) hotkeysStatusEl.textContent = '';
+      renderHotkeysSettings();
+      toast('Горячая клавиша сохранена');
+      void window.yoump3FlushPreferences?.().catch(() => {});
+    },
+    true,
+  );
+
+  $('#hotkeys-reset')?.addEventListener('click', () => {
+    recordingHotkeyAction = '';
+    hotkeysMap = saveHotkeys({ ...DEFAULT_HOTKEYS });
+    if (hotkeysStatusEl) hotkeysStatusEl.textContent = '';
+    renderHotkeysSettings();
+    toast('Горячие клавиши сброшены по умолчанию');
+    void window.yoump3FlushPreferences?.().catch(() => {});
   });
 
   // Settings: Mode Switcher + Crossfade + Audio Cache

@@ -51,11 +51,26 @@
 }
 
 .ym-wave-controls {
-  display: flex;
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
   align-items: center;
-  justify-content: center;
   gap: 16px;
+  width: 100%;
   margin-top: 20px;
+}
+
+.ym-wave-controls-left {
+  display: inline-flex;
+  align-items: center;
+  justify-self: end;
+  gap: 12px;
+}
+
+.ym-wave-controls-right {
+  display: inline-flex;
+  align-items: center;
+  justify-self: start;
+  gap: 12px;
 }
 
 .ym-wave-hero button.ym-wave-ctrl-btn {
@@ -316,7 +331,7 @@
 .ym-wave-tuner-footer {
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-end;
   gap: 10px;
   padding-top: 10px;
   border-top: 1px solid rgba(255, 255, 255, 0.08);
@@ -406,7 +421,72 @@
   justify-content: center;
 }
 
-.lastfm-key-row {
+.wave-sources-block {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.wave-sources-head {
+  margin-bottom: 10px;
+}
+
+.wave-sources-head strong {
+  display: block;
+  font-size: 13px;
+}
+
+.wave-sources-list {
+  display: grid;
+  gap: 8px;
+}
+
+.wave-source-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: nowrap !important;
+  gap: 16px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.065);
+  cursor: pointer;
+}
+
+.wave-source-row > span {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.wave-source-row > input {
+  flex: 0 0 auto;
+}
+
+.wave-source-row:hover {
+  background: rgba(255, 255, 255, 0.055);
+}
+
+.wave-source-meta {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.wave-source-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text, #f4f4f3);
+}
+
+.wave-source-desc {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: rgba(255, 255, 255, 0.6);
+}
+
+.genius-token-row {
   margin-top: 14px;
   padding-top: 14px;
   border-top: 1px solid rgba(255, 255, 255, 0.07);
@@ -417,15 +497,15 @@
   flex-wrap: wrap;
 }
 
-.lastfm-key-input-wrap {
+.genius-token-input-wrap {
   display: flex;
   align-items: center;
   gap: 8px;
-  flex: 0 1 320px;
-  min-width: 200px;
+  flex: 0 1 340px;
+  min-width: 210px;
 }
 
-.lastfm-key-input-wrap input {
+.genius-token-input-wrap input {
   flex: 1;
   min-width: 0;
   height: 34px;
@@ -437,7 +517,7 @@
   font-size: 12px;
 }
 
-.lastfm-guide {
+.genius-guide {
   margin-top: 10px;
   border-radius: 12px;
   border: 1px solid rgba(255, 255, 255, 0.08);
@@ -448,7 +528,7 @@
   color: rgba(255, 255, 255, 0.72);
 }
 
-.lastfm-guide summary {
+.genius-guide summary {
   cursor: pointer;
   font-weight: 600;
   color: rgba(255, 255, 255, 0.88);
@@ -459,11 +539,11 @@
   user-select: none;
 }
 
-.lastfm-guide summary::-webkit-details-marker {
+.genius-guide summary::-webkit-details-marker {
   display: none;
 }
 
-.lastfm-guide summary::before {
+.genius-guide summary::before {
   content: '▸';
   display: inline-block;
   font-size: 11px;
@@ -471,28 +551,28 @@
   transition: transform 160ms ease;
 }
 
-.lastfm-guide[open] summary::before {
+.genius-guide[open] summary::before {
   transform: rotate(90deg);
 }
 
-.lastfm-guide ol {
+.genius-guide ol {
   margin: 10px 0 6px;
   padding-left: 18px;
   display: grid;
   gap: 6px;
 }
 
-.lastfm-guide a {
+.genius-guide a {
   color: #93c5fd;
   text-decoration: underline;
   text-underline-offset: 2px;
 }
 
-.lastfm-guide a:hover {
+.genius-guide a:hover {
   color: #bfdbfe;
 }
 
-.lastfm-guide code {
+.genius-guide code {
   padding: 1px 5px;
   border-radius: 5px;
   background: rgba(255, 255, 255, 0.08);
@@ -500,7 +580,7 @@
   font-size: 11px;
 }
 
-.lastfm-guide-note {
+.genius-guide-note {
   margin: 8px 0 0;
   font-size: 11px;
   color: rgba(255, 255, 255, 0.52);

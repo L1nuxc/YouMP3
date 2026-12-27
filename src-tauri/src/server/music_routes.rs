@@ -11,7 +11,6 @@ use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use base64::Engine;
-use futures_util::StreamExt;
 use once_cell::sync::Lazy;
 use regex::Regex;
 use serde_json::{json, Value};
@@ -328,6 +327,16 @@ pub fn build_user_profile(db: &MusicDb) -> UserProfile {
                 add_artist(t.artist_id, &t.artist, delta);
             }
         }
+        for c in &t.contributors {
+            if c.id > 0 && c.id != t.artist_id {
+                let acc = fav_artist_cap.entry(c.id).or_insert(0.0);
+                if *acc < 12.0 {
+                    let delta = (2.5_f64).min(12.0 - *acc);
+                    *acc += delta;
+                    add_artist(c.id, &c.name, delta);
+                }
+            }
+        }
         add_album(t.album_id);
     }
 
@@ -341,6 +350,16 @@ pub fn build_user_profile(db: &MusicDb) -> UserProfile {
                     let delta = (3.0_f64).min(12.0 - *acc);
                     *acc += delta;
                     add_artist(t.artist_id, &t.artist, delta);
+                }
+            }
+            for c in &t.contributors {
+                if c.id > 0 && c.id != t.artist_id {
+                    let acc = pl_artist_cap.entry(c.id).or_insert(0.0);
+                    if *acc < 8.0 {
+                        let delta = (1.5_f64).min(8.0 - *acc);
+                        *acc += delta;
+                        add_artist(c.id, &c.name, delta);
+                    }
                 }
             }
         }
@@ -410,8 +429,7 @@ pub fn build_user_profile(db: &MusicDb) -> UserProfile {
         })
         .collect();
     seed_artists.sort_by(|a, b| b.weight.cmp(&a.weight));
-    seed_artists.truncate(30);
-    album_ids.truncate(8);
+    album_ids.truncate(24);
 
     // Wave Memory cooldowns & artist fatigue
     let wave_recent_track_ids = db.get_wave_recent_track_ids(now - 14 * 86_400_000, 400);
@@ -533,18 +551,12 @@ pub async fn catalog_wave(
 ) -> Response {
     let profile = get_profile(&state, pick_mode(&headers, &params));
     let up = build_user_profile(&profile.db);
-    let lastfm_key = std::env::var("LASTFM_API_KEY")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            state
-                .preferences
-                .read()
-                .get("lastfm-api-key")
-                .cloned()
-                .filter(|s| !s.trim().is_empty())
-        });
-    let wave_params = WaveParams::from_query(&params, lastfm_key);
+    let saved_sources = state
+        .preferences
+        .read()
+        .get("wave-sources")
+        .cloned();
+    let wave_params = WaveParams::from_query(&params, saved_sources.as_deref());
     match wave::generate_personal_wave(&state.catalog, &profile.db, &up, &wave_params).await {
         Ok(v) => Json(v).into_response(),
         Err(e) => json_err(StatusCode::BAD_GATEWAY, e.to_string()),
@@ -603,8 +615,8 @@ pub async fn music_taste_artists_put(
 
     let mut list: Vec<TasteArtist> = Vec::new();
     if let Some(arr) = val.get("artists").and_then(|v| v.as_array()) {
-        if arr.len() > 50 {
-            return json_err(StatusCode::BAD_REQUEST, "Выберите не больше 50 исполнителей.");
+        if arr.len() > 500 {
+            return json_err(StatusCode::BAD_REQUEST, "Выберите не больше 500 исполнителей.");
         }
         for (pos, item) in arr.iter().enumerate() {
             let id = item
@@ -635,8 +647,8 @@ pub async fn music_taste_artists_put(
             });
         }
     } else if let Some(ids) = val.get("artist_ids").and_then(|v| v.as_array()) {
-        if ids.len() > 50 {
-            return json_err(StatusCode::BAD_REQUEST, "Выберите не больше 50 исполнителей.");
+        if ids.len() > 500 {
+            return json_err(StatusCode::BAD_REQUEST, "Выберите не больше 500 исполнителей.");
         }
         for (pos, raw_id) in ids.iter().enumerate() {
             let id = raw_id.as_i64().unwrap_or(0);
@@ -907,6 +919,51 @@ pub async fn music_lyrics_get(
         Ok(res) => Json(res).into_response(),
         Err(e) => json_err(StatusCode::BAD_GATEWAY, e.to_string()),
     }
+}
+
+pub async fn music_genius_get(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let profile = get_profile(&state, pick_mode(&headers, &params));
+    let Some(track) = resolve_track_record(&state, &profile.db, &id, None, &params).await else {
+        return json_err(StatusCode::NOT_FOUND, "Трек не найден");
+    };
+    let force = params.get("force").map(|s| s.as_str()) == Some("1");
+    let token = std::env::var("GENIUS_API_TOKEN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            state
+                .preferences
+                .read()
+                .get("genius-api-token")
+                .cloned()
+                .filter(|s| !s.trim().is_empty())
+        });
+    match lyrics::get_genius(&state.http_client, &profile.db, &track, token.as_deref(), force).await
+    {
+        Ok(res) => Json(res).into_response(),
+        Err(e) => json_err(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+pub async fn music_genius_post(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+    AxumPath(id): AxumPath<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    let profile = get_profile(&state, pick_mode(&headers, &params));
+    let val = match parse_json_body(&body, false) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let saved = lyrics::save_genius_from_webview(&profile.db, &id, &val);
+    Json(saved).into_response()
 }
 
 pub async fn music_lyrics_patch(
@@ -1767,15 +1824,97 @@ pub async fn music_cache_clear(
     Json(json!({ "ok": ok, "cleared": cleared })).into_response()
 }
 
+fn cover_cache_key(url: &str) -> String {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    // Deterministic 128-bit FNV-1a-like hex key using two salted hashers (no extra crates needed)
+    let mut h1 = DefaultHasher::new();
+    "yoump3-cover-v1".hash(&mut h1);
+    url.hash(&mut h1);
+    let mut h2 = DefaultHasher::new();
+    url.len().hash(&mut h2);
+    url.as_bytes().iter().rev().for_each(|b| b.hash(&mut h2));
+    format!("{:016x}{:016x}", h1.finish(), h2.finish())
+}
+
+fn cover_response(
+    method: &Method,
+    ct: &str,
+    bytes: axum::body::Bytes,
+    etag: &str,
+) -> Response {
+    let builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, ct)
+        .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
+        .header(header::ETAG, etag)
+        .header(header::CONTENT_LENGTH, bytes.len().to_string());
+    if *method == Method::HEAD {
+        builder.body(Body::empty()).unwrap()
+    } else {
+        builder.body(Body::from(bytes)).unwrap()
+    }
+}
+
 pub async fn music_cover_proxy(
     State(state): State<Arc<AppState>>,
     method: Method,
+    headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
     let target = params.get("url").map(|s| s.as_str()).unwrap_or("");
     if !is_allowed_cover_url(target) {
         return json_err(StatusCode::BAD_REQUEST, "Недопустимый URL обложки");
     }
+
+    let key = cover_cache_key(target);
+    let etag = format!("\"{key}\"");
+    if headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v == etag)
+    {
+        return Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
+            .header(header::ETAG, etag)
+            .body(Body::empty())
+            .unwrap();
+    }
+
+    // 1. In-memory cache hit (<0.1ms)
+    if let Some(entry) = state.cover_cache.get(&key) {
+        let (ct, bytes) = entry.value();
+        return cover_response(&method, ct, bytes.clone(), &etag);
+    }
+
+    // 2. Local disk cache hit (<1ms)
+    let cache_dir = state.downloads_dir.join("cover-cache");
+    let bin_path = cache_dir.join(format!("{key}.bin"));
+    let meta_path = cache_dir.join(format!("{key}.ct"));
+    if let Ok(raw) = tokio::fs::read(&bin_path).await {
+        if !raw.is_empty() && raw.len() <= 8 * 1024 * 1024 {
+            let ct = tokio::fs::read_to_string(&meta_path)
+                .await
+                .unwrap_or_else(|_| "image/jpeg".to_string());
+            let ct = ct.trim().to_string();
+            let ct = if ct.starts_with("image/") {
+                ct
+            } else {
+                "image/jpeg".to_string()
+            };
+            let bytes = axum::body::Bytes::from(raw);
+            if state.cover_cache.len() > 240 {
+                state.cover_cache.clear();
+            }
+            state
+                .cover_cache
+                .insert(key.clone(), (ct.clone(), bytes.clone()));
+            return cover_response(&method, &ct, bytes, &etag);
+        }
+    }
+
+    // 3. Upstream fetch via HTTP/2 pooled client
     let Ok(upstream) = state
         .http_client
         .get(target)
@@ -1808,20 +1947,36 @@ pub async fn music_cover_proxy(
             "Ответ не является изображением",
         );
     }
-    let mut builder = Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, ct)
-        .header(header::CACHE_CONTROL, "public, max-age=86400");
-    if let Some(cl) = upstream.headers().get("content-length") {
-        if let Ok(v) = cl.to_str() {
-            builder = builder.header(header::CONTENT_LENGTH, v);
-        }
-    }
     if method == Method::HEAD {
+        let mut builder = Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, ct)
+            .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
+            .header(header::ETAG, etag);
+        if let Some(cl) = upstream.headers().get("content-length") {
+            if let Ok(v) = cl.to_str() {
+                builder = builder.header(header::CONTENT_LENGTH, v);
+            }
+        }
         return builder.body(Body::empty()).unwrap();
     }
-    let stream = upstream
-        .bytes_stream()
-        .map(|r| r.map_err(std::io::Error::other));
-    builder.body(Body::from_stream(stream)).unwrap()
+    let Ok(bytes) = upstream.bytes().await else {
+        return json_err(StatusCode::BAD_GATEWAY, "Не удалось загрузить обложку");
+    };
+    if !bytes.is_empty() && bytes.len() <= 8 * 1024 * 1024 {
+        if state.cover_cache.len() > 240 {
+            state.cover_cache.clear();
+        }
+        state
+            .cover_cache
+            .insert(key.clone(), (ct.clone(), bytes.clone()));
+        let bytes_disk = bytes.clone();
+        let ct_disk = ct.clone();
+        tokio::spawn(async move {
+            let _ = tokio::fs::create_dir_all(&cache_dir).await;
+            let _ = tokio::fs::write(&meta_path, ct_disk.as_bytes()).await;
+            let _ = tokio::fs::write(&bin_path, &bytes_disk).await;
+        });
+    }
+    cover_response(&method, &ct, bytes, &etag)
 }

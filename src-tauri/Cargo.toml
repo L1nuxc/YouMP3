@@ -1,6 +1,6 @@
 [package]
 name = "yoump3"
-version = "1.0.3"
+version = "1.0.4"
 description = "YouMP3 — локальная аудиотека YouTube и SoundCloud"
 authors = ["YouMP3"]
 license = "AGPL-3.0"

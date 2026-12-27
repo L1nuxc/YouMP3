@@ -111,6 +111,7 @@ async fn dispatch(app: &AppHandle, Message { cmd, args }: Message) -> Result<Val
         "backup_restore" => json!(backup_restore(app.clone(), win, state).await?),
         "open_auth_url" => json!(open_auth_url(app.clone(), win, state, arg(&args, "url")?).await?),
         "open_source" => json!(open_source(app.clone(), win, state, arg(&args, "url")?).await?),
+        "fetch_genius_page" => json!(fetch_genius_page(app.clone(), win, state, arg(&args, "req")?).await?),
         _ => return Err("Unknown desktop command".into()),
     };
     Ok(response)

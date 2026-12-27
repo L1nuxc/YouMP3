@@ -362,6 +362,24 @@ pub struct GraphNeighbor {
     pub picture_url: String,
     #[serde(default)]
     pub weight: f64,
+    #[serde(default)]
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct GeniusCacheEntry {
+    pub track_id: String,
+    pub song_id: i64,
+    pub title: String,
+    pub artist: String,
+    pub url: String,
+    pub about: String,
+    pub lyrics_html: String,
+    pub lines_json: String,
+    pub annotations_json: String,
+    pub status: String,
+    pub source: String,
+    pub updated_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

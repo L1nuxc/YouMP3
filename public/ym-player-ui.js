@@ -1,4 +1,3 @@
-import { mountWindowControls } from './window-controls.js';
 import { iconMarkup } from './icons.js';
 import {
   animateDropdown,
@@ -250,10 +249,16 @@ export function createYaMusicPlayerUI({
   let lastVolume = engine.volume || 0.8;
   let fullPlayerClosing;
   let lyricsRequest;
+  let geniusRequest;
   let lyricLines = [];
   let plainLyricLines = [];
   let activeLyric = -1;
   let followLyrics = true;
+  let lyricsReturnTimer = 0;
+  let lyricsTab = 'synced'; // 'synced' | 'genius'
+  let geniusData = null;
+  let geniusTrackKey = '';
+  let activeReferentId = '';
   let lyricOffsetMs = 0;
   let renderedQueue;
   let queueLimit = 60;
@@ -491,14 +496,15 @@ export function createYaMusicPlayerUI({
   function updateProgress() {
     updateLyrics();
     updateBufferProgress();
+    const pos = engine.seekPosition;
     for (const root of [barEl, dialogEl]) {
       for (const el of root.querySelectorAll('[data-seek]')) {
         el.max = String(engine.duration);
-        if (!el.matches(':active')) el.value = String(engine.seekPosition);
+        if (!el.matches(':active')) el.value = String(pos);
         fillRange(el);
       }
       for (const el of root.querySelectorAll('[data-elapsed]')) {
-        el.textContent = formatTime(engine.time);
+        el.textContent = formatTime(pos);
       }
       for (const el of root.querySelectorAll('[data-duration]')) {
         el.textContent = formatTime(engine.duration);
@@ -1129,11 +1135,54 @@ export function createYaMusicPlayerUI({
       });
   }
 
+  function clearLyricsReturnTimer() {
+    if (lyricsReturnTimer) {
+      window.clearTimeout(lyricsReturnTimer);
+      lyricsReturnTimer = 0;
+    }
+  }
+
+  function updateReturnPill() {
+    const pill = dialogEl.querySelector('.lyrics-return-pill');
+    if (!pill) return;
+    const show =
+      dialogEl.open &&
+      dialogEl.classList.contains('show-lyrics') &&
+      lyricsTab === 'synced' &&
+      !followLyrics &&
+      lyricLines.length > 0;
+    pill.hidden = !show;
+  }
+
   function setLyricsFollowing(enabled) {
     followLyrics = enabled;
     const scroll = dialogEl.querySelector('.lyrics-scroll');
-    if (!enabled && scroll) stopLyricsScroll(scroll);
-    dialogEl.querySelector('.follow-lyrics')?.setAttribute('aria-pressed', String(enabled));
+    if (enabled) {
+      clearLyricsReturnTimer();
+    } else if (scroll) {
+      stopLyricsScroll(scroll);
+    }
+    updateReturnPill();
+  }
+
+  function onManualLyricsScroll() {
+    if (lyricsTab !== 'synced' || !lyricLines.length) return;
+    setLyricsFollowing(false);
+    clearLyricsReturnTimer();
+    lyricsReturnTimer = window.setTimeout(() => {
+      lyricsReturnTimer = 0;
+      if (
+        !dialogEl.open ||
+        !dialogEl.classList.contains('show-lyrics') ||
+        lyricsTab !== 'synced' ||
+        !lyricLines.length
+      ) {
+        return;
+      }
+      setLyricsFollowing(true);
+      activeLyric = -1;
+      updateLyrics(true);
+    }, 5000);
   }
 
   function updateOffsetUI(syncedAvailable) {
@@ -1141,7 +1190,8 @@ export function createYaMusicPlayerUI({
     const label = dialogEl.querySelector('[data-lyrics-offset-label]');
     const dock = dialogEl.querySelector('.lyrics-control-dock');
     if (!wrap || !label) return;
-    const shown = dialogEl.classList.contains('show-lyrics') && syncedAvailable;
+    const shown =
+      dialogEl.classList.contains('show-lyrics') && lyricsTab === 'synced' && syncedAvailable;
     wrap.hidden = !shown;
     dock?.classList.toggle('has-sync', shown);
     const sec = (lyricOffsetMs / 1000).toFixed(1);
@@ -1198,15 +1248,19 @@ export function createYaMusicPlayerUI({
 
   function updateLyrics(animate = true) {
     if (!dialogEl.open || !dialogEl.classList.contains('show-lyrics')) return;
+    if (lyricsTab !== 'synced') {
+      updateOffsetUI(false);
+      updateReturnPill();
+      return;
+    }
     const synchronized = engine.mode === 'full' && lyricLines.length > 0;
-    const follow = dialogEl.querySelector('.follow-lyrics');
-    if (follow) follow.disabled = !synchronized;
     updateOffsetUI(lyricLines.length > 0);
+    updateReturnPill();
     if (!lyricLines.length) return;
     dialogEl.querySelectorAll('.lyric-line').forEach((line) => {
       line.disabled = !synchronized;
     });
-    const index = synchronized ? activeLine(lyricLines, engine.time, lyricOffsetMs) : -1;
+    const index = synchronized ? activeLine(lyricLines, engine.seekPosition, lyricOffsetMs) : -1;
     if (index === activeLyric) return;
     const previous = activeLyric;
     activeLyric = index;
@@ -1228,6 +1282,272 @@ export function createYaMusicPlayerUI({
     if (current && scroll && scroll.clientHeight > 0 && followLyrics) {
       scrollToLyric(scroll, current);
     }
+  }
+
+  function closeGeniusAnnotation() {
+    activeReferentId = '';
+    const body = dialogEl.querySelector('.lyrics-panel-body');
+    const card = dialogEl.querySelector('.genius-annotation-card');
+    if (body) body.classList.remove('has-annotation-open');
+    if (card) {
+      card.hidden = true;
+      card.innerHTML = '';
+    }
+    dialogEl
+      .querySelectorAll('.genius-line.is-selected')
+      .forEach((el) => el.classList.remove('is-selected'));
+  }
+
+  function openGeniusAnnotation(referentId) {
+    const rid = String(referentId || '');
+    if (!rid || rid === activeReferentId) {
+      closeGeniusAnnotation();
+      return;
+    }
+    const ann = geniusData?.annotations?.[rid];
+    if (!ann || !ann.body) {
+      closeGeniusAnnotation();
+      return;
+    }
+    activeReferentId = rid;
+    const body = dialogEl.querySelector('.lyrics-panel-body');
+    const card = dialogEl.querySelector('.genius-annotation-card');
+    if (!body || !card) return;
+    dialogEl.querySelectorAll('.genius-line.has-annotation').forEach((el) => {
+      el.classList.toggle('is-selected', el.dataset.referentId === rid);
+    });
+    const paragraphs = String(ann.body)
+      .split(/\n{2,}/)
+      .map((p) => p.trim())
+      .filter(Boolean)
+      .map((p) => `<p>${escapeHtml(p).replace(/\n/g, '<br />')}</p>`)
+      .join('');
+    card.innerHTML = `
+      <header class="genius-annotation-header">
+        <span class="genius-annotation-badge">${ann.verified ? 'Проверено артистом · Genius' : 'Аннотация · Genius'}</span>
+        <button type="button" class="icon-button genius-annotation-close" data-action="close-genius-annotation" aria-label="Закрыть аннотацию">${iconMarkup('x')}</button>
+      </header>
+      ${ann.fragment ? `<blockquote class="genius-annotation-quote">${escapeHtml(ann.fragment)}</blockquote>` : ''}
+      <div class="genius-annotation-text">${paragraphs || `<p>${escapeHtml(ann.body)}</p>`}</div>`;
+    card.hidden = false;
+    body.classList.add('has-annotation-open');
+  }
+
+  function renderGeniusContent() {
+    const container = dialogEl.querySelector('.lyrics-scroll');
+    if (!container || !dialogEl.open) return;
+    closeGeniusAnnotation();
+    const creditEl = dialogEl.querySelector('.lyrics-credit');
+    if (creditEl) creditEl.textContent = 'Genius · Текст и аннотации';
+    const syncNotice = dialogEl.querySelector('[data-lyrics-sync]');
+    if (syncNotice) syncNotice.hidden = true;
+
+    const data = geniusData;
+    const lines = Array.isArray(data?.lines) ? data.lines : [];
+    const annotations =
+      data?.annotations && typeof data.annotations === 'object' ? data.annotations : {};
+    const about = String(data?.about || '').trim();
+    const songUrl = String(data?.url || '').trim();
+
+    if (!lines.length && !about) {
+      const hint =
+        data?.status === 'needs_webview'
+          ? 'Genius временно ограничил автоматический доступ. Вы можете указать бесплатный Genius API Token в Настройках для мгновенной загрузки.'
+          : 'На Genius пока нет страницы или аннотаций для этой композиции.';
+      container.innerHTML = emptyMarkup(
+        'На Genius не найдено',
+        hint,
+        'sparkles',
+        '<button type="button" class="secondary-button" data-action="retry-genius">Попробовать ещё раз</button>',
+      );
+      return;
+    }
+
+    const linesHtml = lines
+      .map((line) => {
+        const text = String(line?.text || '').trim();
+        if (!text) return '';
+        if (line.is_header) {
+          return `<div class="genius-section-header">${escapeHtml(text)}</div>`;
+        }
+        const rid = line.referent_id ? String(line.referent_id) : '';
+        const hasAnn = Boolean(rid && annotations[rid]?.body);
+        if (hasAnn) {
+          return `<button type="button" class="genius-line has-annotation" data-action="genius-annotation" data-referent-id="${escapeHtml(rid)}"><span>${escapeHtml(text)}</span></button>`;
+        }
+        return `<p class="genius-line">${escapeHtml(text)}</p>`;
+      })
+      .join('');
+
+    const aboutHtml = about
+      ? `<aside class="genius-about-card">
+          <div class="genius-about-head">
+            <span class="genius-about-title">${iconMarkup('sparkles')}О треке</span>
+            ${songUrl ? `<button type="button" class="genius-ext-link" data-action="open-genius-url" data-url="${escapeHtml(songUrl)}">Открыть на Genius ${iconMarkup('arrow-up-right')}</button>` : ''}
+          </div>
+          <div class="genius-about-body">${about
+            .split(/\n{2,}/)
+            .map((p) => p.trim())
+            .filter(Boolean)
+            .map((p) => `<p>${escapeHtml(p).replace(/\n/g, '<br />')}</p>`)
+            .join('')}</div>
+        </aside>`
+      : songUrl
+        ? `<div class="genius-about-link-only"><button type="button" class="genius-ext-link" data-action="open-genius-url" data-url="${escapeHtml(songUrl)}">Открыть на Genius ${iconMarkup('arrow-up-right')}</button></div>`
+        : '';
+
+    const annCount = Object.keys(annotations).length;
+    const hintBanner = annCount
+      ? `<div class="genius-hint">Нажмите на подсвеченную строку, чтобы открыть разбор (${annCount})</div>`
+      : '';
+
+    container.innerHTML = `<div class="genius-lyrics-wrap">${hintBanner}${linesHtml}${aboutHtml}</div>`;
+    container.scrollTop = 0;
+  }
+
+  async function loadGenius(force = false) {
+    const t = engine.current;
+    const container = dialogEl.querySelector('.lyrics-scroll');
+    if (!t || !container || !dialogEl.open) return;
+    const trackKey = getTrackId(t);
+    if (
+      !force &&
+      geniusData &&
+      geniusTrackKey === trackKey &&
+      geniusData.status !== 'needs_webview'
+    ) {
+      renderGeniusContent();
+      return;
+    }
+    geniusRequest?.abort();
+    const controller = new AbortController();
+    geniusRequest = controller;
+    closeGeniusAnnotation();
+    stopLyricsScroll(container);
+    container.innerHTML = loadingMarkup();
+    updateOffsetUI(false);
+    updateReturnPill();
+
+    try {
+      const data = callbacks.fetchGenius
+        ? await callbacks.fetchGenius(t, { signal: controller.signal, force })
+        : null;
+      if (
+        controller.signal.aborted ||
+        getTrackId(engine.current) !== trackKey ||
+        !dialogEl.open ||
+        lyricsTab !== 'genius' ||
+        !container.isConnected
+      ) {
+        return;
+      }
+      geniusTrackKey = trackKey;
+      geniusData = data || { status: 'not_found', lines: [], annotations: {}, about: '' };
+      renderGeniusContent();
+    } catch (error) {
+      if (controller.signal.aborted || !container.isConnected || lyricsTab !== 'genius') return;
+      container.innerHTML = emptyMarkup(
+        'Не удалось загрузить Genius',
+        error instanceof Error ? error.message : 'Попробуйте ещё раз.',
+        'circle-alert',
+        '<button type="button" class="secondary-button" data-action="retry-genius">Попробовать ещё раз</button>',
+      );
+    }
+  }
+
+  function updateLyricsTabButtons() {
+    const shown = dialogEl.classList.contains('show-lyrics');
+    dialogEl.querySelectorAll('[data-action="lyrics-tab"]').forEach((btn) => {
+      const tab = btn.dataset.tab;
+      const selected = shown && lyricsTab === tab;
+      btn.classList.toggle('selected', selected);
+      btn.setAttribute('aria-pressed', String(selected));
+    });
+    dialogEl.querySelector('.lyrics-control-dock')?.classList.toggle('is-open', shown);
+  }
+
+  function selectLyricsTab(tab) {
+    const deck = dialogEl.querySelector('.expanded-deck');
+    const panel = dialogEl.querySelector('.lyrics-panel');
+    if (!deck || !panel) return;
+    const currentlyShown = dialogEl.classList.contains('show-lyrics');
+    if (currentlyShown && lyricsTab === tab) {
+      // Clicking active tab hides the lyrics panel
+      const previous = deck.getBoundingClientRect();
+      deck.getAnimations().forEach((a) => a.cancel());
+      dialogEl.classList.remove('show-lyrics');
+      panel.hidden = true;
+      closeGeniusAnnotation();
+      clearLyricsReturnTimer();
+      animateDeck(deck, previous);
+      updateLyricsTabButtons();
+      updateOffsetUI(false);
+      updateReturnPill();
+      return;
+    }
+
+    const previous = !currentlyShown ? deck.getBoundingClientRect() : null;
+    lyricsTab = tab;
+    if (!currentlyShown) {
+      deck.getAnimations().forEach((a) => a.cancel());
+      dialogEl.classList.add('show-lyrics');
+      panel.hidden = false;
+      animateDeck(deck, previous);
+      if (interfaceMotion()) {
+        panel.animate(
+          [
+            { opacity: 0, translate: '0 8px' },
+            { opacity: 1, translate: '0 0' },
+          ],
+          { duration: 280, easing: 'ease-out' },
+        );
+      }
+    }
+    updateLyricsTabButtons();
+    if (tab === 'genius') {
+      clearLyricsReturnTimer();
+      updateReturnPill();
+      updateOffsetUI(false);
+      void loadGenius(false);
+    } else {
+      closeGeniusAnnotation();
+      setLyricsFollowing(true);
+      if (lyricLines.length || plainLyricLines.some(Boolean)) {
+        renderSyncedLyricsFromState();
+      } else {
+        void loadLyrics();
+      }
+    }
+  }
+
+  function renderSyncedLyricsFromState() {
+    const container = dialogEl.querySelector('.lyrics-scroll');
+    if (!container || !dialogEl.open) return;
+    const isPlain = plainLyricLines.some(Boolean);
+    const syncNotice = dialogEl.querySelector('[data-lyrics-sync]');
+    if (syncNotice) syncNotice.hidden = !isPlain;
+    const creditEl = dialogEl.querySelector('.lyrics-credit');
+    if (creditEl) creditEl.textContent = 'Тексты · LRCLIB';
+    if (lyricLines.length) {
+      container.innerHTML = lyricLines
+        .map(
+          (line, i) => `
+        <button type="button" class="lyric-line" data-action="seek-lyric" data-time="${line.time}" data-line="${i}" aria-label="${escapeHtml(line.text)}, ${formatTime(line.time)}">
+          <span class="lyric-text">${escapeHtml(line.text)}</span>
+        </button>`,
+        )
+        .join('');
+    } else if (isPlain) {
+      container.innerHTML = `<div class="plain-lyrics">${plainLyricLines.map((line, i) => `<p data-plain-line="${i}">${escapeHtml(line) || '&nbsp;'}</p>`).join('')}</div>`;
+    } else {
+      container.innerHTML = emptyMarkup(
+        'Текст пока не найден',
+        'В LRCLIB пока нет текста именно этой версии песни.',
+        'mic-2',
+      );
+    }
+    activeLyric = -1;
+    updateLyrics(false);
   }
 
   async function loadLyrics() {
@@ -1294,11 +1614,6 @@ export function createYaMusicPlayerUI({
       const isPlain = plainLyricLines.some(Boolean);
       const syncNotice = dialogEl.querySelector('[data-lyrics-sync]');
       if (syncNotice) syncNotice.hidden = !isPlain;
-      const followControl = dialogEl.querySelector('.follow-lyrics-control');
-      const tip = followControl?.querySelector('.lyrics-tooltip');
-      if (tip) tip.textContent = isPlain ? 'Текст без синхронизации' : 'К текущей строке';
-      if (isPlain && followControl)
-        followControl.setAttribute('aria-label', 'Текст без синхронизации');
 
       const creditEl = dialogEl.querySelector('.lyrics-credit');
       if (creditEl && data.source) {
@@ -1307,6 +1622,7 @@ export function createYaMusicPlayerUI({
           : `Тексты · ${data.source}`;
       }
 
+      if (lyricsTab !== 'synced') return;
       if (data.instrumental) {
         container.innerHTML = emptyMarkup(
           'Только музыка',
@@ -1333,46 +1649,13 @@ export function createYaMusicPlayerUI({
       }
       updateLyrics();
     } catch (error) {
-      if (controller.signal.aborted || !container.isConnected) return;
+      if (controller.signal.aborted || !container.isConnected || lyricsTab !== 'synced') return;
       container.innerHTML = emptyMarkup(
         'Не удалось загрузить текст',
         error instanceof Error ? error.message : 'Попробуйте ещё раз.',
         'circle-alert',
         '<button type="button" class="secondary-button" data-action="retry-lyrics">Попробовать ещё раз</button>',
       );
-    }
-  }
-
-  function toggleLyricsView(button) {
-    const deck = dialogEl.querySelector('.expanded-deck');
-    const panel = dialogEl.querySelector('.lyrics-panel');
-    if (!deck || !panel) return;
-    const previous = deck.getBoundingClientRect();
-    deck.getAnimations().forEach((animation) => animation.cancel());
-    const shown = dialogEl.classList.toggle('show-lyrics');
-    button.setAttribute('aria-pressed', String(shown));
-    button.classList.toggle('selected', shown);
-    button.dataset.tooltip = shown ? 'Скрыть текст песни' : 'Показать текст песни';
-    dialogEl.querySelector('.lyrics-control-dock')?.classList.toggle('is-open', shown);
-    panel.hidden = !shown;
-    animateDeck(deck, previous);
-    setLyricsFollowing(shown);
-    updateOffsetUI(lyricLines.length > 0);
-    if (shown) {
-      activeLyric = -1;
-      updateLyrics(false);
-      if (interfaceMotion()) {
-        panel.animate(
-          [
-            { opacity: 0, translate: '0 8px' },
-            { opacity: 1, translate: '0 0' },
-          ],
-          {
-            duration: 300,
-            easing: 'ease-out',
-          },
-        );
-      }
     }
   }
 
@@ -1393,17 +1676,24 @@ export function createYaMusicPlayerUI({
 
     const id = getTrackId(t);
     const cover = getTrackCover(t);
+    clearLyricsReturnTimer();
     lyricLines = [];
     plainLyricLines = [];
     activeLyric = -1;
     followLyrics = true;
+    activeReferentId = '';
+    if (geniusTrackKey !== id) {
+      geniusData = null;
+      geniusTrackKey = '';
+    }
+    if (!alreadyOpen) lyricsTab = 'synced';
     lyricOffsetMs = Number(offsetsMap[id]) || 0;
 
     dialogEl.className = `full-player-dialog${lyrics ? ' show-lyrics' : ''}`;
     dialogEl.innerHTML = `
       <div class="expanded-header">
-        ${volumeControlMarkup()}
         ${actionButton('collapse-player', 'chevron-down', 'Свернуть плеер', alreadyOpen ? '' : 'autofocus')}
+        ${volumeControlMarkup()}
       </div>
       <div class="expanded-player">
         <div class="expanded-deck">
@@ -1431,8 +1721,8 @@ export function createYaMusicPlayerUI({
           </div>
           <div class="expanded-transport">
             <div class="expanded-timeline">
-              <span data-elapsed>${formatTime(engine.time)}</span>
-              ${playerRange('seek', engine.time, engine.duration)}
+              <span data-elapsed>${formatTime(engine.seekPosition)}</span>
+              ${playerRange('seek', engine.seekPosition, engine.duration)}
               <span data-duration>${formatTime(engine.duration)}</span>
             </div>
             <div class="transport-buttons">
@@ -1445,7 +1735,8 @@ export function createYaMusicPlayerUI({
           </div>
           <div class="lyrics-tabs">
             <div class="lyrics-control-dock${lyrics ? ' is-open' : ''}">
-              <button type="button" class="lyrics-toggle-btn${lyrics ? ' selected' : ''}" data-action="lyrics-view" aria-pressed="${lyrics}" aria-controls="player-lyrics" data-tooltip="${lyrics ? 'Скрыть текст песни' : 'Показать текст песни'}">${iconMarkup('mic-2')}<span>Текст</span></button>
+              <button type="button" class="lyrics-toggle-btn${lyrics && lyricsTab === 'synced' ? ' selected' : ''}" data-action="lyrics-tab" data-tab="synced" aria-pressed="${lyrics && lyricsTab === 'synced'}" aria-controls="player-lyrics" data-tooltip="Синхронизированный текст">${iconMarkup('mic-2')}<span>Текст</span></button>
+              <button type="button" class="lyrics-toggle-btn${lyrics && lyricsTab === 'genius' ? ' selected' : ''}" data-action="lyrics-tab" data-tab="genius" aria-pressed="${lyrics && lyricsTab === 'genius'}" aria-controls="player-lyrics" data-tooltip="Разбор строк и факты о треке с Genius">${iconMarkup('sparkles')}<span>Genius</span></button>
               <span class="lyrics-sync-offset" data-lyrics-offset-wrap hidden>
                 <span class="lyrics-dock-divider" aria-hidden="true"></span>
                 <span class="lyrics-sync-icon" data-tooltip="Синхронизация текста с музыкой">${iconMarkup('clock')}</span>
@@ -1457,20 +1748,14 @@ export function createYaMusicPlayerUI({
           </div>
         </div>
         <section id="player-lyrics" class="lyrics-panel" aria-label="Текст песни" ${lyrics ? '' : 'hidden'}>
-          <div class="expanded-side-header">
-            <div class="lyrics-tools">
-              <span class="follow-lyrics-control" tabindex="0">
-                <button type="button" class="icon-button follow-lyrics" data-action="follow-lyrics" aria-label="Вернуться к текущей строке" aria-pressed="true" disabled>
-                  ${iconMarkup('locate-fixed')}
-                </button>
-                <span class="lyrics-tooltip" aria-hidden="true">К текущей строке</span>
-              </span>
-            </div>
-          </div>
           <div class="lyrics-panel-body">
-            <div class="lyrics-scroll" tabindex="0" aria-label="Строки песни">${loadingMarkup()}</div>
+            <div class="lyrics-body-split">
+              <div class="lyrics-scroll" tabindex="0" aria-label="Строки песни">${loadingMarkup()}</div>
+              <aside class="genius-annotation-card" aria-label="Аннотация Genius" hidden></aside>
+            </div>
+            <button type="button" class="lyrics-return-pill" data-action="follow-lyrics" hidden>${iconMarkup('locate-fixed')}<span>К текущей строке</span></button>
             <div class="lyrics-footer">
-              <span class="lyrics-credit">Тексты · LRCLIB</span>
+              <span class="lyrics-credit">${lyricsTab === 'genius' ? 'Genius · Текст и аннотации' : 'Тексты · LRCLIB'}</span>
               <span class="lyrics-credit" data-lyrics-sync hidden>Текст без синхронизации</span>
             </div>
           </div>
@@ -1481,7 +1766,6 @@ export function createYaMusicPlayerUI({
         <span role="status" data-playback-label></span>
       </div>`;
 
-    mountWindowControls(dialogEl.querySelector('.expanded-header'));
     dialogEl.setAttribute('aria-label', 'Полноэкранный плеер');
     if (!alreadyOpen) dialogEl.showModal();
     disposeCoverRipple?.();
@@ -1491,7 +1775,11 @@ export function createYaMusicPlayerUI({
     mountPlayerRanges(dialogEl);
     updatePlayerControls();
     updateProgress();
-    void loadLyrics();
+    if (lyricsTab === 'genius') {
+      void loadGenius(false);
+    } else {
+      void loadLyrics();
+    }
   }
 
   // Marquee hover/focus title scrolling (exact port of toggleTitle)
@@ -1779,8 +2067,20 @@ export function createYaMusicPlayerUI({
         openFullPlayer(true);
       } else if (action === 'collapse-player') {
         collapseFullPlayer();
-      } else if (action === 'lyrics-view') {
-        toggleLyricsView(target);
+      } else if (action === 'lyrics-tab') {
+        selectLyricsTab(target.dataset.tab || 'synced');
+      } else if (action === 'genius-annotation') {
+        openGeniusAnnotation(target.dataset.referentId || '');
+      } else if (action === 'close-genius-annotation') {
+        closeGeniusAnnotation();
+      } else if (action === 'retry-genius') {
+        void loadGenius(true);
+      } else if (action === 'open-genius-url') {
+        const gUrl = target.dataset.url || '';
+        if (gUrl) {
+          if (window.desktop?.openSource) void window.desktop.openSource(gUrl);
+          else window.open(gUrl, '_blank', 'noopener');
+        }
       } else if (action === 'lyrics-offset') {
         const delta = Number(target.dataset.delta) || 0;
         lyricOffsetMs = Math.max(-15000, Math.min(15000, lyricOffsetMs + delta));
@@ -1902,6 +2202,12 @@ export function createYaMusicPlayerUI({
           showCurrentVolume(input);
         } else if (input.matches('[data-seek]')) {
           fillRange(input);
+          const pos = Number(input.value);
+          if (Number.isFinite(pos)) {
+            for (const el of root.querySelectorAll('[data-elapsed]')) {
+              el.textContent = formatTime(pos);
+            }
+          }
         }
       },
       { signal },
@@ -1997,6 +2303,8 @@ export function createYaMusicPlayerUI({
     () => {
       if (!dialogEl.open) {
         lyricsRequest?.abort();
+        geniusRequest?.abort();
+        clearLyricsReturnTimer();
         disposeCoverRipple?.();
         disposeCoverRipple = null;
         hideTooltip();
@@ -2024,7 +2332,7 @@ export function createYaMusicPlayerUI({
     'wheel',
     (event) => {
       if (event.target instanceof Element && event.target.closest('.lyrics-scroll'))
-        setLyricsFollowing(false);
+        onManualLyricsScroll();
     },
     { passive: true, signal },
   );
@@ -2033,7 +2341,7 @@ export function createYaMusicPlayerUI({
     'touchmove',
     (event) => {
       if (event.target instanceof Element && event.target.closest('.lyrics-scroll'))
-        setLyricsFollowing(false);
+        onManualLyricsScroll();
     },
     { passive: true, signal },
   );
@@ -2046,7 +2354,7 @@ export function createYaMusicPlayerUI({
         event.target.closest('.lyrics-scroll') &&
         ['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End'].includes(event.key)
       ) {
-        setLyricsFollowing(false);
+        onManualLyricsScroll();
         event.stopPropagation();
       }
     },
@@ -2077,6 +2385,7 @@ export function createYaMusicPlayerUI({
 
       // Keyboard playback shortcuts when fullscreen player is open
       if (!dialogEl.open || !dialogEl.classList.contains('full-player-dialog')) return;
+      if (callbacks.handleHotkey?.(event, { inFullPlayer: true, dialogEl })) return;
       if (event.ctrlKey || event.metaKey || event.altKey) return;
       const target = event.target instanceof Element ? event.target : null;
       if (target?.closest('input, textarea, select, [contenteditable]')) {
@@ -2157,7 +2466,9 @@ export function createYaMusicPlayerUI({
 
   function destroy() {
     hideTooltip();
+    clearLyricsReturnTimer();
     lyricsRequest?.abort();
+    geniusRequest?.abort();
     closeQueue();
     closePlaylistMenu();
     closeSongActions();

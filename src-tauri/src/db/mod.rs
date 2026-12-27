@@ -1,9 +1,9 @@
 pub mod backup;
 
 use crate::models::{
-    AudioCacheEntry, Contributor, DislikedItem, FollowedArtist, GraphNeighbor, HistoryEntry,
-    LyricsEntry, Playlist, SavedAlbum, SearchHistoryEntry, SourceMapping, TasteArtist, Tombstone,
-    Track, TrackFeatures,
+    AudioCacheEntry, Contributor, DislikedItem, FollowedArtist, GeniusCacheEntry, GraphNeighbor,
+    HistoryEntry, LyricsEntry, Playlist, SavedAlbum, SearchHistoryEntry, SourceMapping,
+    TasteArtist, Tombstone, Track, TrackFeatures,
 };
 use crate::utils::now_ms;
 use anyhow::{anyhow, Result};
@@ -375,6 +375,28 @@ impl MusicDb {
               release_year INTEGER DEFAULT 0,
               rank INTEGER DEFAULT 0,
               tags_json TEXT DEFAULT '[]',
+              updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS wave_radio_cache (
+              seed_key TEXT PRIMARY KEY,
+              source TEXT NOT NULL,
+              tracks_json TEXT NOT NULL DEFAULT '[]',
+              updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS genius_cache (
+              track_id TEXT PRIMARY KEY,
+              song_id INTEGER DEFAULT 0,
+              title TEXT DEFAULT '',
+              artist TEXT DEFAULT '',
+              url TEXT DEFAULT '',
+              about TEXT DEFAULT '',
+              lyrics_html TEXT DEFAULT '',
+              lines_json TEXT DEFAULT '[]',
+              annotations_json TEXT DEFAULT '{}',
+              status TEXT NOT NULL,
+              source TEXT DEFAULT 'genius',
               updated_at INTEGER NOT NULL
             );
 
@@ -2136,7 +2158,7 @@ impl MusicDb {
         let mut seen = HashSet::new();
         let mut saved = Vec::new();
         for (pos, a) in artists.iter().enumerate() {
-            if a.id <= 0 || !seen.insert(a.id) || saved.len() >= 50 {
+            if a.id <= 0 || !seen.insert(a.id) || saved.len() >= 500 {
                 continue;
             }
             let name = if a.name.trim().is_empty() {
@@ -2256,6 +2278,37 @@ impl MusicDb {
 
     // --- Artist Graph & Track Audio Features Cache ---
 
+    pub fn get_cached_graph_neighbors_by_source(
+        &self,
+        artist_id: i64,
+        source: &str,
+        max_age_ms: i64,
+    ) -> Vec<GraphNeighbor> {
+        let min_ts = now_ms() - max_age_ms;
+        let conn = self.conn.lock();
+        let Ok(mut stmt) = conn.prepare(
+            r#"
+            SELECT related_artist_id, related_name, related_picture, weight, source
+            FROM artist_graph_cache
+            WHERE artist_id = ?1 AND source = ?2 AND updated_at >= ?3
+            ORDER BY weight DESC
+            "#,
+        ) else {
+            return vec![];
+        };
+        stmt.query_map(params![artist_id, source, min_ts], |r| {
+            Ok(GraphNeighbor {
+                artist_id: r.get(0)?,
+                name: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                picture_url: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                weight: r.get::<_, Option<f64>>(3)?.unwrap_or(1.0),
+                source: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+            })
+        })
+        .map(|it| it.flatten().collect())
+        .unwrap_or_default()
+    }
+
     pub fn get_cached_graph_neighbors(
         &self,
         artist_id: i64,
@@ -2265,7 +2318,7 @@ impl MusicDb {
         let conn = self.conn.lock();
         let Ok(mut stmt) = conn.prepare(
             r#"
-            SELECT related_artist_id, MAX(related_name), MAX(related_picture), SUM(weight) AS w
+            SELECT related_artist_id, MAX(related_name), MAX(related_picture), SUM(weight) AS w, MAX(source)
             FROM artist_graph_cache
             WHERE artist_id = ?1 AND updated_at >= ?2
             GROUP BY related_artist_id
@@ -2280,10 +2333,147 @@ impl MusicDb {
                 name: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
                 picture_url: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
                 weight: r.get::<_, Option<f64>>(3)?.unwrap_or(1.0),
+                source: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
             })
         })
         .map(|it| it.flatten().collect())
         .unwrap_or_default()
+    }
+
+    pub fn get_wave_radio_cache(&self, seed_key: &str, max_age_ms: i64) -> Option<Vec<Track>> {
+        let min_ts = now_ms() - max_age_ms;
+        let conn = self.conn.lock();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT tracks_json FROM wave_radio_cache WHERE seed_key = ?1 AND updated_at >= ?2",
+                params![seed_key, min_ts],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        raw.and_then(|s| serde_json::from_str::<Vec<Track>>(&s).ok())
+    }
+
+    pub fn save_wave_radio_cache(&self, seed_key: &str, source: &str, tracks: &[Track]) {
+        if seed_key.is_empty() {
+            return;
+        }
+        let Ok(json_str) = serde_json::to_string(tracks) else {
+            return;
+        };
+        let conn = self.conn.lock();
+        let _ = conn.execute(
+            r#"
+            INSERT INTO wave_radio_cache (seed_key, source, tracks_json, updated_at)
+            VALUES (?1, ?2, ?3, ?4)
+            ON CONFLICT(seed_key) DO UPDATE SET
+              source = excluded.source,
+              tracks_json = excluded.tracks_json,
+              updated_at = excluded.updated_at
+            "#,
+            params![seed_key, source, json_str, now_ms()],
+        );
+    }
+
+    pub fn get_genius_cache(&self, track_id: &str) -> Option<GeniusCacheEntry> {
+        let conn = self.conn.lock();
+        conn.query_row(
+            r#"
+            SELECT track_id, song_id, title, artist, url, about, lyrics_html, lines_json, annotations_json, status, source, updated_at
+            FROM genius_cache WHERE track_id = ?1
+            "#,
+            params![track_id],
+            |r| {
+                Ok(GeniusCacheEntry {
+                    track_id: r.get(0)?,
+                    song_id: r.get::<_, Option<i64>>(1)?.unwrap_or(0),
+                    title: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                    artist: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                    url: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                    about: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                    lyrics_html: r.get::<_, Option<String>>(6)?.unwrap_or_default(),
+                    lines_json: r
+                        .get::<_, Option<String>>(7)?
+                        .unwrap_or_else(|| "[]".to_string()),
+                    annotations_json: r
+                        .get::<_, Option<String>>(8)?
+                        .unwrap_or_else(|| "{}".to_string()),
+                    status: r.get(9)?,
+                    source: r
+                        .get::<_, Option<String>>(10)?
+                        .unwrap_or_else(|| "genius".to_string()),
+                    updated_at: r.get::<_, Option<i64>>(11)?.unwrap_or(0),
+                })
+            },
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    pub fn save_genius_cache(&self, entry: &GeniusCacheEntry) {
+        if entry.track_id.is_empty() {
+            return;
+        }
+        let ts = if entry.updated_at > 0 {
+            entry.updated_at
+        } else {
+            now_ms()
+        };
+        let conn = self.conn.lock();
+        let _ = conn.execute(
+            r#"
+            INSERT INTO genius_cache (
+              track_id, song_id, title, artist, url, about, lyrics_html, lines_json, annotations_json, status, source, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+            ON CONFLICT(track_id) DO UPDATE SET
+              song_id = excluded.song_id,
+              title = excluded.title,
+              artist = excluded.artist,
+              url = excluded.url,
+              about = excluded.about,
+              lyrics_html = excluded.lyrics_html,
+              lines_json = excluded.lines_json,
+              annotations_json = excluded.annotations_json,
+              status = excluded.status,
+              source = excluded.source,
+              updated_at = excluded.updated_at
+            "#,
+            params![
+                entry.track_id,
+                entry.song_id,
+                entry.title,
+                entry.artist,
+                entry.url,
+                entry.about,
+                entry.lyrics_html,
+                entry.lines_json,
+                entry.annotations_json,
+                entry.status,
+                entry.source,
+                ts,
+            ],
+        );
+    }
+
+    pub fn get_instrumental_track_ids(&self, track_ids: &[String]) -> HashSet<String> {
+        let mut out = HashSet::new();
+        if track_ids.is_empty() {
+            return out;
+        }
+        let conn = self.conn.lock();
+        let Ok(mut stmt) =
+            conn.prepare("SELECT track_id FROM lyrics_cache WHERE track_id = ?1 AND instrumental = 1")
+        else {
+            return out;
+        };
+        for tid in track_ids {
+            if stmt.query_row(params![tid], |r| r.get::<_, String>(0)).is_ok() {
+                out.insert(tid.clone());
+            }
+        }
+        out
     }
 
     pub fn save_graph_neighbors(

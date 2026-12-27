@@ -1604,6 +1604,384 @@ export async function getArtistSuggestions(userProfile = null, index = 0) {
   return { artists: out, next_index: out.length >= 20 && index < 96 ? index + 24 : null };
 }
 
+const WAVE_GRAPH_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const YTMUSIC_SEARCH_URL = 'https://music.youtube.com/youtubei/v1/search?prettyPrint=false';
+const YTMUSIC_NEXT_URL = 'https://music.youtube.com/youtubei/v1/next?prettyPrint=false';
+const YTMUSIC_BROWSE_URL = 'https://music.youtube.com/youtubei/v1/browse?prettyPrint=false';
+
+const SAD_HINTS = [
+  'sad',
+  'lonely',
+  'tears',
+  'cry',
+  'rain',
+  'broken',
+  'miss',
+  'goodbye',
+  'empty',
+  'hurt',
+  'pain',
+  'sorry',
+  'melancholy',
+  'ballad',
+  'acoustic',
+  'груст',
+  'тоск',
+  'боль',
+  'слёз',
+  'слез',
+  'один',
+  'дожд',
+  'прощай',
+  'пустот',
+  'холод',
+  'ночь',
+  'осень',
+];
+const WORK_HINTS = [
+  'ambient',
+  'lofi',
+  'lo-fi',
+  'instrumental',
+  'chill',
+  'study',
+  'focus',
+  'flow',
+  'theme',
+  'soundtrack',
+  'beat',
+  'beats',
+  'interlude',
+  'synth',
+  'deep',
+];
+const INSTRUMENTAL_HINTS = [
+  'instrumental',
+  'инструментал',
+  'без слов',
+  'piano',
+  'ambient',
+  'lo-fi',
+  'lofi',
+  'soundtrack',
+  'original score',
+  'ost',
+  'interlude',
+  'overture',
+  'nocturne',
+  'etude',
+  'prelude',
+  'beat',
+  'type beat',
+  'chillhop',
+  'synthwave',
+  'post-rock',
+  'minimal',
+  'orchestral',
+];
+
+function collectJsonNodes(root, key, out = []) {
+  if (!root || typeof root !== 'object') return out;
+  if (Array.isArray(root)) {
+    for (const item of root) collectJsonNodes(item, key, out);
+    return out;
+  }
+  if (root[key] && typeof root[key] === 'object') out.push(root[key]);
+  for (const val of Object.values(root)) {
+    if (val && typeof val === 'object') collectJsonNodes(val, key, out);
+  }
+  return out;
+}
+
+function ytRunsText(v) {
+  return Array.isArray(v?.runs)
+    ? v.runs
+        .map((r) => r?.text || '')
+        .join('')
+        .trim()
+    : '';
+}
+
+function parseMusicMapHtml(html, seedName) {
+  const seedKey = artistKey(seedName || '');
+  const out = [];
+  const seen = new Set();
+  const re = /<a[^>]*class=["']S["'][^>]*>([^<]+)<\/a>/gi;
+  let match;
+  let idx = 0;
+  while ((match = re.exec(html)) !== null) {
+    const decoded = match[1]
+      .trim()
+      .replace(/&amp;/g, '&')
+      .replace(/&#39;/g, "'")
+      .replace(/&quot;/g, '"');
+    const k = artistKey(decoded);
+    if (idx++ > 0 && k && k !== seedKey && !seen.has(k)) {
+      seen.add(k);
+      out.push(decoded);
+    }
+  }
+  return out;
+}
+
+function isInstrumentalTrack(t) {
+  const txt = `${t?.title || ''} ${t?.album || ''}`.toLowerCase();
+  return INSTRUMENTAL_HINTS.some((h) => txt.includes(h));
+}
+
+function normalizeWaveSources(sources) {
+  if (!sources || !sources.length) {
+    return { deezer: true, ytmusic: true, playlists: true, musicmap: true };
+  }
+  const set = new Set(sources.map((s) => String(s).toLowerCase()));
+  const out = {
+    deezer: set.has('deezer'),
+    ytmusic: set.has('ytmusic'),
+    playlists: set.has('playlists'),
+    musicmap: set.has('musicmap'),
+  };
+  if (!out.deezer && !out.ytmusic && !out.playlists && !out.musicmap) out.deezer = true;
+  return out;
+}
+
+async function resolveArtistDeezer(name, excludeId) {
+  if (!name?.trim()) return null;
+  try {
+    const res = await fetchDeezer(`/search/artist?q=${encodeURIComponent(name.trim())}&limit=3`, {
+      priority: 'low',
+    });
+    const want = artistKey(name);
+    for (const raw of res?.data || []) {
+      const a = normalizeDeezerArtist(raw);
+      if (a.id > 0 && a.id !== excludeId && artistKey(a.name) === want) return a;
+    }
+  } catch {}
+  return null;
+}
+
+async function resolveTrackDeezer(title, artist) {
+  try {
+    const q = `${artist} ${title}`.trim();
+    const res = await fetchDeezer(`/search/track?q=${encodeURIComponent(q)}&limit=4`, {
+      priority: 'low',
+    });
+    const wantTitle = normText(title);
+    const wantArtist = artistKey(artist);
+    for (const raw of res?.data || []) {
+      const t = normalizeDeezerTrack(raw);
+      if (!t.id || noisePenalty(t.title, '') < 0) continue;
+      const gt = normText(t.title);
+      const ga = artistKey(t.artist);
+      if (
+        (gt === wantTitle || gt.includes(wantTitle) || wantTitle.includes(gt)) &&
+        (ga === wantArtist || ga.includes(wantArtist) || wantArtist.includes(ga))
+      ) {
+        return t;
+      }
+    }
+  } catch {}
+  return null;
+}
+
+async function fetchYtMusicSignals(seed, db) {
+  if (!seed?.id || !seed?.name?.trim()) return { neighbors: [], tracks: [] };
+  const cachedNbrs =
+    db?.getCachedGraphNeighborsBySource?.(seed.id, 'ytmusic', WAVE_GRAPH_TTL_MS) || [];
+  const cacheKey = `ytmusic:artist:${seed.id}`;
+  const cachedTracks = db?.getWaveRadioCache?.(cacheKey, WAVE_GRAPH_TTL_MS);
+  if (cachedNbrs.length && Array.isArray(cachedTracks)) {
+    return { neighbors: cachedNbrs, tracks: cachedTracks };
+  }
+  try {
+    const context = {
+      client: { clientName: 'WEB_REMIX', clientVersion: '1.20250401.01.00', hl: 'ru', gl: 'RU' },
+    };
+    const sr = await fetch(YTMUSIC_SEARCH_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'https://music.youtube.com' },
+      body: JSON.stringify({ context, query: seed.name.trim() }),
+      signal: AbortSignal.timeout(3000),
+    });
+    if (!sr.ok) return { neighbors: cachedNbrs, tracks: cachedTracks || [] };
+    const sj = await sr.json();
+    const watch = collectJsonNodes(sj, 'watchEndpoint').find(
+      (w) => String(w?.videoId || '').length === 11,
+    );
+    const browse = collectJsonNodes(sj, 'browseEndpoint').find((b) =>
+      String(b?.browseId || '').startsWith('UC'),
+    );
+
+    let tracks = Array.isArray(cachedTracks) ? cachedTracks : [];
+    if (!Array.isArray(cachedTracks) && watch?.videoId) {
+      const nr = await fetch(YTMUSIC_NEXT_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: 'https://music.youtube.com' },
+        body: JSON.stringify({
+          context,
+          videoId: watch.videoId,
+          playlistId: `RDAMVM${watch.videoId}`,
+          isAudioOnly: true,
+        }),
+        signal: AbortSignal.timeout(3000),
+      }).catch(() => null);
+      if (nr?.ok) {
+        const nj = await nr.json();
+        const pairs = collectJsonNodes(nj, 'playlistPanelVideoRenderer')
+          .map((r) => ({
+            title: ytRunsText(r.title),
+            artist: r.shortBylineText?.runs?.[0]?.text || r.longBylineText?.runs?.[0]?.text || '',
+          }))
+          .filter((p) => p.title && p.artist)
+          .slice(0, 8);
+        const resolved = await Promise.all(pairs.map((p) => resolveTrackDeezer(p.title, p.artist)));
+        tracks = resolved.filter(Boolean);
+        if (tracks.length) db?.saveWaveRadioCache?.(cacheKey, 'ytmusic', tracks);
+      }
+    }
+
+    let neighbors = cachedNbrs;
+    if (!neighbors.length && browse?.browseId) {
+      const br = await fetch(YTMUSIC_BROWSE_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: 'https://music.youtube.com' },
+        body: JSON.stringify({ context, browseId: browse.browseId }),
+        signal: AbortSignal.timeout(3000),
+      }).catch(() => null);
+      if (br?.ok) {
+        const bj = await br.json();
+        const shelves = collectJsonNodes(bj, 'musicCarouselShelfRenderer').filter((sh) => {
+          const h = ytRunsText(
+            sh.header?.musicCarouselShelfBasicHeaderRenderer?.title,
+          ).toLowerCase();
+          return h.includes('also like') || h.includes('поклонникам') || h.includes('похожи');
+        });
+        const names = [];
+        for (const sh of shelves) {
+          for (const card of collectJsonNodes(sh, 'musicTwoRowItemRenderer')) {
+            const n = ytRunsText(card.title);
+            if (n) names.push(n);
+          }
+        }
+        const resolved = await Promise.all(
+          names.slice(0, 5).map((n) => resolveArtistDeezer(n, seed.id)),
+        );
+        neighbors = resolved.filter(Boolean).map((a, idx) => ({
+          artist_id: a.id,
+          name: a.name,
+          picture_url: a.picture_url,
+          weight: Math.max(0.55, 1.15 - idx * 0.08),
+          source: 'ytmusic',
+        }));
+        if (neighbors.length) db?.saveGraphNeighbors?.(seed.id, 'ytmusic', neighbors);
+      }
+    }
+    return { neighbors, tracks };
+  } catch {
+    return { neighbors: cachedNbrs, tracks: cachedTracks || [] };
+  }
+}
+
+async function fetchPlaylistCooc(seed, db) {
+  if (!seed?.id || !seed?.name?.trim()) return { neighbors: [], tracks: [] };
+  const cachedNbrs =
+    db?.getCachedGraphNeighborsBySource?.(seed.id, 'playlists', WAVE_GRAPH_TTL_MS) || [];
+  const cacheKey = `playlists:artist:${seed.id}`;
+  const cachedTracks = db?.getWaveRadioCache?.(cacheKey, WAVE_GRAPH_TTL_MS);
+  if (cachedNbrs.length && Array.isArray(cachedTracks)) {
+    return { neighbors: cachedNbrs, tracks: cachedTracks };
+  }
+  try {
+    const search = await fetchDeezer(
+      `/search/playlist?q=${encodeURIComponent(seed.name.trim())}&limit=8`,
+      { priority: 'low' },
+    );
+    const pids = (search?.data || [])
+      .filter((p) => p?.id > 0 && Number(p.nb_tracks) >= 8 && Number(p.nb_tracks) <= 250)
+      .slice(0, 4)
+      .map((p) => p.id);
+    if (!pids.length) return { neighbors: [], tracks: [] };
+    const lists = await Promise.all(
+      pids.map((pid) =>
+        fetchDeezer(`/playlist/${pid}/tracks?limit=50`, { priority: 'low' }).catch(() => ({
+          data: [],
+        })),
+      ),
+    );
+    const artCo = new Map();
+    const trkCo = new Map();
+    for (const l of lists) {
+      const tracks = (l?.data || [])
+        .map(normalizeDeezerTrack)
+        .filter((t) => t.id && noisePenalty(t.title, '') >= 0);
+      const step = tracks.some((t) => t.artist_id === seed.id) ? 2 : 1;
+      const seenA = new Set();
+      const seenT = new Set();
+      for (const t of tracks) {
+        if (t.artist_id > 0 && t.artist_id !== seed.id && !seenA.has(t.artist_id)) {
+          seenA.add(t.artist_id);
+          const cur = artCo.get(t.artist_id) || { artist_id: t.artist_id, name: t.artist, cnt: 0 };
+          cur.cnt += step;
+          artCo.set(t.artist_id, cur);
+        }
+        if (t.artist_id !== seed.id && !seenT.has(t.id)) {
+          seenT.add(t.id);
+          const cur = trkCo.get(t.id) || { track: t, cnt: 0 };
+          cur.cnt += step;
+          trkCo.set(t.id, cur);
+        }
+      }
+    }
+    const neighbors = [...artCo.values()]
+      .filter((x) => x.cnt >= 2)
+      .sort((a, b) => b.cnt - a.cnt)
+      .slice(0, 12)
+      .map((x) => ({
+        artist_id: x.artist_id,
+        name: x.name,
+        picture_url: '',
+        weight: Math.min(1.5, 0.55 + x.cnt * 0.16),
+        source: 'playlists',
+      }));
+    const tracks = [...trkCo.values()]
+      .sort((a, b) => b.cnt - a.cnt)
+      .slice(0, 14)
+      .map((x) => x.track);
+    if (neighbors.length) db?.saveGraphNeighbors?.(seed.id, 'playlists', neighbors);
+    if (tracks.length) db?.saveWaveRadioCache?.(cacheKey, 'playlists', tracks);
+    return { neighbors, tracks };
+  } catch {
+    return { neighbors: cachedNbrs, tracks: cachedTracks || [] };
+  }
+}
+
+async function fetchMusicMapNeighbors(seed, db) {
+  if (!seed?.id || !seed?.name?.trim()) return [];
+  const cached =
+    db?.getCachedGraphNeighborsBySource?.(seed.id, 'musicmap', WAVE_GRAPH_TTL_MS) || [];
+  if (cached.length) return cached;
+  try {
+    const slug = seed.name.trim().split(/\s+/).join('+');
+    const res = await fetch(`https://www.music-map.com/${encodeURIComponent(slug)}`, {
+      signal: AbortSignal.timeout(2400),
+    });
+    if (!res.ok) return [];
+    const html = await res.text();
+    const names = parseMusicMapHtml(html, seed.name).slice(0, 5);
+    const resolved = await Promise.all(names.map((n) => resolveArtistDeezer(n, seed.id)));
+    const out = resolved.filter(Boolean).map((a, idx) => ({
+      artist_id: a.id,
+      name: a.name,
+      picture_url: a.picture_url,
+      weight: Math.max(0.45, 0.95 - idx * 0.08),
+      source: 'musicmap',
+    }));
+    if (out.length) db?.saveGraphNeighbors?.(seed.id, 'musicmap', out);
+    return out;
+  } catch {
+    return [];
+  }
+}
+
 export async function getPersonalWave(
   userProfile = null,
   {
@@ -1613,6 +1991,8 @@ export async function getPersonalWave(
     language = 'any',
     sessionLiked = [],
     sessionSkipped = [],
+    sources = null,
+    db = null,
   } = {},
 ) {
   const effChar = ['familiar', 'balance', 'discovery'].includes(character)
@@ -1629,7 +2009,12 @@ export async function getPersonalWave(
         ? 'energetic'
         : mood === 'focus'
           ? 'focus'
-          : 'any';
+          : mood === 'sad'
+            ? 'sad'
+            : mood === 'work'
+              ? 'work'
+              : 'any';
+  const srcFlags = normalizeWaveSources(sources);
 
   const dislikedTracks = new Set(userProfile?.dislikedTrackIds || []);
   const dislikedArtists = new Set((userProfile?.dislikedArtistIds || []).map(Number));
@@ -1650,7 +2035,6 @@ export async function getPersonalWave(
   const seedArtists = (userProfile?.seedArtists || []).filter(
     (a) => a.id > 0 && !dislikedArtists.has(Number(a.id)),
   );
-  // Weighted stochastic sampling without replacement
   const pool = seedArtists.map((a) => ({
     artist: a,
     w:
@@ -1672,21 +2056,44 @@ export async function getPersonalWave(
     sampled.push(pool.splice(pick, 1)[0].artist);
   }
 
-  const [radioLists, relLists, seedTops] = await Promise.all([
-    Promise.all(
-      sampled.slice(0, 4).map((s) =>
-        fetchDeezer(`/artist/${s.id}/radio?limit=35`, { priority: 'normal' })
-          .then((res) => ({ seed: s, data: res?.data || [] }))
-          .catch(() => ({ seed: s, data: [] })),
-      ),
-    ),
-    Promise.all(
-      sampled.slice(0, 5).map((s) =>
-        fetchDeezer(`/artist/${s.id}/related?limit=12`, { priority: 'normal' })
-          .then((res) => ({ seed: s, data: res?.data || [] }))
-          .catch(() => ({ seed: s, data: [] })),
-      ),
-    ),
+  const [radioLists, relLists, ytLists, plLists, mmLists, seedTops, instLists] = await Promise.all([
+    srcFlags.deezer
+      ? Promise.all(
+          sampled.slice(0, 4).map((s) =>
+            fetchDeezer(`/artist/${s.id}/radio?limit=35`, { priority: 'normal' })
+              .then((res) => ({ seed: s, data: res?.data || [] }))
+              .catch(() => ({ seed: s, data: [] })),
+          ),
+        )
+      : Promise.resolve([]),
+    srcFlags.deezer
+      ? Promise.all(
+          sampled.slice(0, 5).map((s) =>
+            fetchDeezer(`/artist/${s.id}/related?limit=12`, { priority: 'normal' })
+              .then((res) => ({ seed: s, data: res?.data || [] }))
+              .catch(() => ({ seed: s, data: [] })),
+          ),
+        )
+      : Promise.resolve([]),
+    srcFlags.ytmusic
+      ? Promise.all(
+          sampled
+            .slice(0, 2)
+            .map((s) => fetchYtMusicSignals(s, db).then((r) => ({ seed: s, ...r }))),
+        )
+      : Promise.resolve([]),
+    srcFlags.playlists
+      ? Promise.all(
+          sampled.slice(0, 2).map((s) => fetchPlaylistCooc(s, db).then((r) => ({ seed: s, ...r }))),
+        )
+      : Promise.resolve([]),
+    srcFlags.musicmap
+      ? Promise.all(
+          sampled
+            .slice(0, 2)
+            .map((s) => fetchMusicMapNeighbors(s, db).then((nbrs) => ({ seed: s, nbrs }))),
+        )
+      : Promise.resolve([]),
     effChar === 'discovery'
       ? Promise.resolve([])
       : Promise.all(
@@ -1696,22 +2103,61 @@ export async function getPersonalWave(
               .catch(() => ({ seed: s, data: [] })),
           ),
         ),
+    language === 'instrumental'
+      ? Promise.all(
+          sampled.slice(0, 3).map((s) =>
+            fetchDeezer(
+              `/search/track?q=${encodeURIComponent((s.name || 'ambient') + ' instrumental')}&limit=12`,
+              {
+                priority: 'normal',
+              },
+            )
+              .then((res) => ({ seed: s, data: res?.data || [] }))
+              .catch(() => ({ seed: s, data: [] })),
+          ),
+        )
+      : Promise.resolve([]),
   ]);
 
   const seedSet = new Set(seedArtists.map((a) => a.id));
   const relAgg = new Map();
+  const absorbNbr = (aid, via, srcTag, weight = 1) => {
+    if (aid <= 0 || dislikedArtists.has(aid) || sessionSkippedSet.has(aid)) return;
+    if (effChar === 'discovery' && seedSet.has(aid)) return;
+    const cur = relAgg.get(aid) || {
+      id: aid,
+      overlap: 0,
+      weight: 0,
+      sources: new Set(),
+      via: via || '',
+    };
+    cur.overlap++;
+    cur.weight += weight;
+    cur.sources.add(srcTag);
+    relAgg.set(aid, cur);
+  };
   for (const { seed, data } of relLists) {
-    for (const raw of data) {
-      const aid = Number(raw?.id || 0);
-      if (aid <= 0 || dislikedArtists.has(aid) || sessionSkippedSet.has(aid)) continue;
-      if (effChar === 'discovery' && seedSet.has(aid)) continue;
-      const cur = relAgg.get(aid) || { id: aid, overlap: 0, via: seed.name || '' };
-      cur.overlap++;
-      relAgg.set(aid, cur);
-    }
+    for (const raw of data) absorbNbr(Number(raw?.id || 0), seed.name, 'deezer', 1);
   }
+  for (const { seed, neighbors } of ytLists) {
+    for (const n of neighbors || [])
+      absorbNbr(Number(n.artist_id || 0), seed.name, 'ytmusic', n.weight || 1);
+  }
+  for (const { seed, neighbors } of plLists) {
+    for (const n of neighbors || [])
+      absorbNbr(Number(n.artist_id || 0), seed.name, 'playlists', n.weight || 1);
+  }
+  for (const { seed, nbrs } of mmLists) {
+    for (const n of nbrs || [])
+      absorbNbr(Number(n.artist_id || 0), seed.name, 'musicmap', n.weight || 0.9);
+  }
+
   const topNeighbors = [...relAgg.values()]
-    .map((n) => ({ ...n, jitterScore: n.overlap + Math.random() }))
+    .map((n) => ({
+      ...n,
+      jitterScore:
+        n.overlap * 2 + n.weight + Math.max(0, n.sources.size - 1) * 1.85 + Math.random(),
+    }))
     .sort((a, b) => b.jitterScore - a.jitterScore)
     .slice(0, effChar === 'discovery' ? 6 : 4);
   const nbrTops = await Promise.all(
@@ -1723,9 +2169,9 @@ export async function getPersonalWave(
   );
 
   const candidates = [];
-  const seen = new Set();
-  const push = (t, score, reason) => {
-    if (!t?.id || seen.has(t.id) || exclude.has(t.id) || recentSet.has(t.id)) return;
+  const byId = new Map();
+  const push = (t, score, srcTags, reason) => {
+    if (!t?.id || exclude.has(t.id) || recentSet.has(t.id)) return;
     if (dislikedArtists.has(Number(t.artist_id))) return;
     if (effChar === 'discovery' && (likedSet.has(t.id) || seedSet.has(Number(t.artist_id)))) return;
     if (
@@ -1740,13 +2186,34 @@ export async function getPersonalWave(
       (hasCyrillic(t.title) || hasCyrillic(t.artist) || RU_ARTIST_IDS.has(t.artist_id))
     )
       return;
-    seen.add(t.id);
-    candidates.push({ track: { ...t, wave_reason: reason }, score: score + Math.random() * 1.6 });
+    const existing = byId.get(t.id);
+    if (existing) {
+      for (const st of srcTags) existing.sources.add(st);
+      if (score > existing.baseScore) existing.baseScore = score;
+      if (existing.sources.size >= 2) {
+        existing.track.wave_reason = 'Рекомендовано сразу несколькими источниками';
+      }
+      return;
+    }
+    let moodAdj = 0;
+    const titleLower = String(t.title || '').toLowerCase();
+    if (effMood === 'sad' && SAD_HINTS.some((h) => titleLower.includes(h))) moodAdj += 2.0;
+    if (effMood === 'work' && WORK_HINTS.some((h) => titleLower.includes(h))) moodAdj += 1.6;
+    if (language === 'instrumental') moodAdj += isInstrumentalTrack(t) ? 4.0 : -4.2;
+
+    const entry = {
+      track: { ...t, wave_reason: reason },
+      baseScore: score + moodAdj,
+      sources: new Set(srcTags),
+      jitter: Math.random() * 1.6,
+    };
+    byId.set(t.id, entry);
+    candidates.push(entry);
   };
 
   if (effChar !== 'discovery') {
     for (const t of (userProfile?.forgottenFavorites || []).slice(0, 8)) {
-      push(t, 2.8, 'Давно не слушали');
+      push(t, 2.8, ['library'], 'Давно не слушали');
     }
   }
   for (const { seed, data } of radioLists) {
@@ -1754,20 +2221,40 @@ export async function getPersonalWave(
       push(
         normalizeDeezerTrack(raw),
         2.4,
+        ['deezer'],
         seed.name ? `Похоже на ${seed.name}` : 'В стиле вашего вкуса',
       );
     }
   }
+  for (const { seed, tracks } of ytLists) {
+    for (const t of tracks || []) {
+      push(t, 2.75, ['ytmusic'], seed.name ? `Микс по ${seed.name}` : 'Нейромикс YouTube Music');
+    }
+  }
+  for (const { seed, tracks } of plLists) {
+    for (const t of tracks || []) {
+      push(
+        t,
+        2.55,
+        ['playlists'],
+        seed.name ? `В плейлистах с ${seed.name}` : 'Из плейлистов слушателей',
+      );
+    }
+  }
   for (const { n, data } of nbrTops) {
+    const srcArr = [...n.sources];
     for (const raw of data) {
       push(
         normalizeDeezerTrack(raw),
         2.1 + Math.min(3, n.overlap) * 0.5,
-        n.overlap >= 2
-          ? 'Совпадает с несколькими вашими артистами'
-          : n.via
-            ? `Рядом с ${n.via}`
-            : 'Новое открытие',
+        srcArr,
+        srcArr.length >= 2
+          ? 'Совпадение по нескольким источникам'
+          : n.overlap >= 2
+            ? 'Совпадает с несколькими вашими артистами'
+            : n.via
+              ? `Рядом с ${n.via}`
+              : 'Новое открытие',
       );
     }
   }
@@ -1776,11 +2263,25 @@ export async function getPersonalWave(
       push(
         normalizeDeezerTrack(raw),
         idx >= 4 ? 2.3 : 1.7,
+        ['deezer'],
         seed.name ? `От ${seed.name}` : 'Из ваших артистов',
       );
     });
   }
+  for (const { seed, data } of instLists) {
+    for (const raw of data) {
+      push(
+        normalizeDeezerTrack(raw),
+        2.8,
+        ['deezer'],
+        seed.name ? `Инструментал · ${seed.name}` : 'Инструментальная подборка',
+      );
+    }
+  }
 
+  for (const c of candidates) {
+    c.score = c.baseScore + Math.max(0, c.sources.size - 1) * 1.45 + c.jitter;
+  }
   candidates.sort((a, b) => b.score - a.score);
   const out = [];
   const artCount = new Map();
@@ -1801,6 +2302,9 @@ export async function getPersonalWave(
     character: effChar,
     mood: effMood === 'any' && mood ? mood : effMood,
     language,
+    sources: Object.entries(srcFlags)
+      .filter(([, on]) => on)
+      .map(([k]) => k),
     personalized: seedArtists.length > 0,
     basis_artists: sampled
       .map((s) => s.name)

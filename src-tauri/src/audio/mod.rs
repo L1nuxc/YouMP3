@@ -144,8 +144,10 @@ impl DeckBuffer {
 
     fn request_seek(&self, sec: f64) {
         let clamped = sec.max(0.0);
-        let mut pending = self.seek_req.lock();
-        *pending = Some(clamped);
+        {
+            let mut pending = self.seek_req.lock();
+            *pending = Some(clamped);
+        }
         self.ended.store(false, Ordering::SeqCst);
         self.decoder_eof.store(false, Ordering::SeqCst);
         self.played_frames.store(
@@ -153,7 +155,10 @@ impl DeckBuffer {
             Ordering::SeqCst,
         );
         self.pcm.lock().clear();
-        self.wake.notify_one();
+        if let Some(ref s) = self.stream_ref {
+            s.notify_seek_interrupt();
+        }
+        self.wake.notify_all();
     }
 }
 
@@ -758,6 +763,13 @@ fn spawn_decode_thread(deck: Arc<DeckBuffer>, source: DeckSource) {
                             track_id: Some(track_id),
                         },
                     );
+                    if let Err(SymphoniaError::IoError(ref io_err)) = result {
+                        if io_err.kind() == std::io::ErrorKind::Interrupted {
+                            if deck.seek_req.lock().is_some() {
+                                continue;
+                            }
+                        }
+                    }
                     if let Err(e) = result {
                         *deck.error.lock() = Some(format!("Seek failed: {e}"));
                         return;
@@ -766,6 +778,10 @@ fn spawn_decode_thread(deck: Arc<DeckBuffer>, source: DeckSource) {
                     src_pos = 0.0;
                     has_prev = false;
                     deck.pcm.lock().clear();
+                    deck.played_frames.store(
+                        (seek_sec * deck.output_rate as f64).round() as u64,
+                        Ordering::SeqCst,
+                    );
                     deck.decoder_eof.store(false, Ordering::SeqCst);
                 }
 
@@ -778,6 +794,15 @@ fn spawn_decode_thread(deck: Arc<DeckBuffer>, source: DeckSource) {
 
                 let packet = match format.next_packet() {
                     Ok(p) => p,
+                    Err(SymphoniaError::IoError(e))
+                        if e.kind() == std::io::ErrorKind::Interrupted =>
+                    {
+                        if deck.stop_flag.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        // Seek interrupted blocked read -> loop immediately to handle pending seek_req
+                        continue;
+                    }
                     Err(SymphoniaError::IoError(e))
                         if e.kind() == std::io::ErrorKind::UnexpectedEof =>
                     {

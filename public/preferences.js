@@ -30,8 +30,11 @@ const keys = new Set([
   'mode-chosen',
   'sidebar-collapsed',
   'music-crossfade',
-  'lastfm-api-key',
+  'wave-sources',
   'wave-settings',
+  'genius-api-token',
+  'custom-hotkeys',
+  'window-bounds',
 ]);
 const original = Storage.prototype.setItem;
 let snapshot = {},

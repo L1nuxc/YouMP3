@@ -46,8 +46,13 @@ export async function openArtistPicker({ api, onSaved, onToast }) {
     </div>
   `;
   dialog.querySelector('[data-close-picker]')?.addEventListener('click', () => dialog.close());
-  dialog.onclick = (e) => {
-    if (e.target === dialog) dialog.close();
+  let backdropMouseDown = false;
+  dialog.onmousedown = (e) => {
+    backdropMouseDown = e.target === dialog;
+  };
+  dialog.onmouseup = (e) => {
+    if (backdropMouseDown && e.target === dialog) dialog.close();
+    backdropMouseDown = false;
   };
   if (!dialog.open) dialog.showModal();
 
@@ -130,7 +135,9 @@ export async function openArtistPicker({ api, onSaved, onToast }) {
     }
 
     function renderSelection() {
-      form.querySelector('[data-count]').textContent = `Выбрано ${selected.size} из 50`;
+      form.querySelector('[data-count]').textContent = selected.size
+        ? `Выбрано ${selected.size}`
+        : 'Никто не выбран';
       const chips = form.querySelector('.chosen-artists');
       chips.innerHTML = [...selected.values()]
         .map(
@@ -361,24 +368,12 @@ export async function openArtistPicker({ api, onSaved, onToast }) {
       if (!artist) return;
       if (selected.has(id)) {
         selected.delete(id);
-      } else if (selected.size < 50) {
+      } else if (selected.size < 500) {
         selected.set(id, artist);
       } else {
-        onToast?.('Можно выбрать до 50 исполнителей');
+        onToast?.('Можно выбрать до 500 исполнителей');
         return;
       }
-      grid.addEventListener(
-        'error',
-        (e) => {
-          const img = e.target;
-          if (!(img instanceof HTMLImageElement)) return;
-          const holder = img.closest('.artist-choice-image');
-          if (!holder) return;
-          img.insertAdjacentHTML('beforebegin', iconMarkup('circle-user-round'));
-          img.remove();
-        },
-        true,
-      );
 
       renderSelection();
       if (selected.has(id) && grid.contains(btn)) {
