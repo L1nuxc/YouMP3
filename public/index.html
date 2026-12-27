@@ -289,7 +289,7 @@
           <div class="page-heading">
             <h1>Настройки</h1>
             <span id="settings-message" role="status"></span>
-            <span class="version-badge">v1.0.2</span>
+            <span class="version-badge">v1.0.3</span>
           </div>
           <div class="settings-card">
             <section id="account-settings">
@@ -351,6 +351,35 @@
                   <button type="button" id="lastfm-api-key-save">Сохранить</button>
                 </div>
               </div>
+              <details class="lastfm-guide">
+                <summary>Как получить API-ключ Last.fm?</summary>
+                <ol>
+                  <li>
+                    Откройте
+                    <a
+                      href="https://www.last.fm/api/account/create"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      >last.fm/api/account/create</a
+                    >
+                    и войдите в аккаунт Last.fm (нужно только один раз, чтобы получить ключ — в
+                    YouMP3 авторизация не требуется).
+                  </li>
+                  <li>
+                    Заполните <strong>Application name</strong> (например, <code>YouMP3</code>) и
+                    <strong>Application description</strong> (например, <code>Music wave</code>),
+                    остальные поля можно оставить пустыми, затем нажмите <strong>Submit</strong>.
+                  </li>
+                  <li>
+                    Скопируйте значение из поля <strong>API key</strong> (<em>Shared secret</em> не
+                    нужен), вставьте его выше и нажмите <strong>Сохранить</strong>.
+                  </li>
+                </ol>
+                <p class="lastfm-guide-note">
+                  Ключ необязателен: «Моя волна» работает и без него, но с ключом дополнительно
+                  подгружаются похожие артисты и теги настроения из Last.fm.
+                </p>
+              </details>
             </section>
             <section id="playback-settings">
               <div class="settings-section-icon" data-icon="hard-drive"></div>

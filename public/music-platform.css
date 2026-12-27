@@ -1218,6 +1218,7 @@ body.music-platform[data-mode='studio'] .listener-only {
 }
 
 .detail-cover {
+  position: relative;
   width: 164px;
   height: 164px;
   border-radius: 20px;
@@ -1253,14 +1254,14 @@ body.music-platform[data-mode='studio'] .listener-only {
   gap: 8px;
 }
 
-.detail-meta:has(#detail-rename-pl) {
+.detail-meta:has(#detail-edit-pl) {
   container-type: inline-size;
 }
 @container (max-width: 525px) {
-  #detail-rename-pl span {
+  #detail-edit-pl span {
     display: none;
   }
-  #detail-rename-pl,
+  #detail-edit-pl,
   #detail-delete-pl {
     width: 40px;
     padding-inline: 0;
@@ -3730,8 +3731,12 @@ label.lib-tool-btn:hover {
   opacity: 0.78;
 }
 .pl-move-btn:disabled {
-  opacity: 0.2 !important;
+  opacity: 0;
   cursor: default;
+}
+.music-track-row:hover .pl-move-btn:disabled,
+.music-track-row:focus-within .pl-move-btn:disabled {
+  opacity: 0.22;
 }
 .pl-row-check {
   width: 18px;
@@ -3756,6 +3761,7 @@ label.lib-tool-btn:hover {
   gap: 8px;
 }
 .pl-editor-cover-preview {
+  position: relative;
   width: 112px;
   height: 112px;
   border-radius: 12px;

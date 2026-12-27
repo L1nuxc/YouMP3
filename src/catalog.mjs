@@ -1711,7 +1711,8 @@ export async function getPersonalWave(
     }
   }
   const topNeighbors = [...relAgg.values()]
-    .sort((a, b) => b.overlap + Math.random() - (a.overlap + Math.random()))
+    .map((n) => ({ ...n, jitterScore: n.overlap + Math.random() }))
+    .sort((a, b) => b.jitterScore - a.jitterScore)
     .slice(0, effChar === 'discovery' ? 6 : 4);
   const nbrTops = await Promise.all(
     topNeighbors.map((n) =>

@@ -1157,7 +1157,7 @@ impl CatalogService {
             ));
             candidates.push((s + 2.0, json!({ "kind": "album", "item": al })));
         }
-        candidates.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
         candidates.into_iter().next().map(|(_, v)| v)
     }
 
@@ -1288,8 +1288,7 @@ impl CatalogService {
         let mut artists: Vec<CatalogArtist> = artist_map.into_values().collect();
         artists.sort_by(|a, b| {
             Self::score_artist(b, &forms, query_is_ru)
-                .partial_cmp(&Self::score_artist(a, &forms, query_is_ru))
-                .unwrap_or(std::cmp::Ordering::Equal)
+                .total_cmp(&Self::score_artist(a, &forms, query_is_ru))
         });
         artists.truncate(14);
 
@@ -1302,22 +1301,20 @@ impl CatalogService {
         let mut tracks: Vec<Track> = track_map.into_values().collect();
         tracks.sort_by(|a, b| {
             self.score_track(b, &forms, &query_lower, query_is_ru, matched_artist_id)
-                .partial_cmp(&self.score_track(
+                .total_cmp(&self.score_track(
                     a,
                     &forms,
                     &query_lower,
                     query_is_ru,
                     matched_artist_id,
                 ))
-                .unwrap_or(std::cmp::Ordering::Equal)
         });
         let tracks: Vec<Track> = deduplicate_tracks_smart(tracks).into_iter().take(40).collect();
 
         let mut albums: Vec<CatalogAlbum> = album_map.into_values().collect();
         albums.sort_by(|a, b| {
             Self::score_album(b, &forms, query_is_ru, matched_artist_id)
-                .partial_cmp(&Self::score_album(a, &forms, query_is_ru, matched_artist_id))
-                .unwrap_or(std::cmp::Ordering::Equal)
+                .total_cmp(&Self::score_album(a, &forms, query_is_ru, matched_artist_id))
         });
         albums.truncate(20);
 

@@ -2,21 +2,22 @@
 .ym-wave-hero {
   position: relative;
   isolation: isolate;
-  min-height: 330px;
+  min-height: 320px;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  margin: -8px -12px 18px;
+  margin: 0 0 18px;
   padding: 26px 16px 20px;
-  overflow: visible;
+  overflow: hidden;
+  border-radius: 22px;
 }
 
 .ym-wave-canvas {
   position: absolute;
-  inset: -12px -28px -16px;
-  width: calc(100% + 56px);
-  height: calc(100% + 28px);
+  inset: 0;
+  width: 100%;
+  height: 100%;
   z-index: -1;
   opacity: 0.96;
   pointer-events: none;
@@ -57,10 +58,13 @@
   margin-top: 20px;
 }
 
-.ym-wave-ctrl-btn {
+.ym-wave-hero button.ym-wave-ctrl-btn {
   width: 40px;
   height: 40px;
+  min-width: 40px;
+  min-height: 40px;
   padding: 0;
+  gap: 0;
   border-radius: 50%;
   border: 1px solid rgba(255, 255, 255, 0.1);
   background: rgba(255, 255, 255, 0.06);
@@ -70,6 +74,7 @@
   align-items: center;
   justify-content: center;
   cursor: pointer;
+  flex-shrink: 0;
   transition:
     background 160ms ease,
     color 160ms ease,
@@ -77,33 +82,36 @@
     border-color 160ms ease;
 }
 
-.ym-wave-ctrl-btn:hover:not(:disabled) {
+.ym-wave-hero button.ym-wave-ctrl-btn:hover:not(:disabled) {
   background: rgba(255, 255, 255, 0.14);
   color: #fff;
   border-color: rgba(255, 255, 255, 0.22);
   transform: scale(1.06);
 }
 
-.ym-wave-ctrl-btn:disabled {
+.ym-wave-hero button.ym-wave-ctrl-btn:disabled {
   opacity: 0.35;
   cursor: default;
 }
 
-.ym-wave-ctrl-btn svg {
+.ym-wave-hero button.ym-wave-ctrl-btn svg {
   width: 18px;
   height: 18px;
 }
 
-.ym-wave-ctrl-btn.is-dislike:hover:not(:disabled) {
+.ym-wave-hero button.ym-wave-ctrl-btn.is-dislike:hover:not(:disabled) {
   background: rgba(255, 82, 102, 0.2);
   border-color: rgba(255, 82, 102, 0.45);
   color: #ff8a98;
 }
 
-.ym-wave-play {
+.ym-wave-hero button.ym-wave-play {
   width: 66px;
   height: 66px;
+  min-width: 66px;
+  min-height: 66px;
   padding: 0;
+  gap: 0;
   border-radius: 50%;
   border: 1px solid rgba(255, 255, 255, 0.18);
   background: rgba(255, 255, 255, 0.14);
@@ -112,6 +120,7 @@
   display: inline-grid;
   place-items: center;
   cursor: pointer;
+  flex-shrink: 0;
   box-shadow:
     0 12px 34px rgba(0, 0, 0, 0.34),
     inset 0 1px 0 rgba(255, 255, 255, 0.22);
@@ -121,7 +130,7 @@
     box-shadow 180ms ease;
 }
 
-.ym-wave-play:hover:not(:disabled) {
+.ym-wave-hero button.ym-wave-play:hover:not(:disabled) {
   transform: scale(1.06);
   background: rgba(255, 255, 255, 0.22);
   box-shadow:
@@ -129,23 +138,23 @@
     inset 0 1px 0 rgba(255, 255, 255, 0.3);
 }
 
-.ym-wave-play:active:not(:disabled) {
+.ym-wave-hero button.ym-wave-play:active:not(:disabled) {
   transform: scale(0.97);
 }
 
-.ym-wave-play:disabled {
+.ym-wave-hero button.ym-wave-play:disabled {
   opacity: 0.6;
   cursor: wait;
 }
 
-.ym-wave-play svg {
+.ym-wave-hero button.ym-wave-play svg {
   width: 25px;
   height: 25px;
   fill: currentColor;
   stroke-width: 1.2;
 }
 
-.ym-wave-play.is-paused svg {
+.ym-wave-hero button.ym-wave-play.is-paused svg {
   transform: translateX(1.5px);
 }
 
@@ -173,11 +182,12 @@
   margin-top: 18px;
 }
 
-.ym-wave-chip {
+.ym-wave-hero button.ym-wave-chip {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   height: 32px;
+  min-height: 32px;
   padding: 0 13px;
   border-radius: 999px;
   border: 1px solid rgba(255, 255, 255, 0.1);
@@ -194,30 +204,30 @@
     transform 140ms ease;
 }
 
-.ym-wave-chip:hover {
+.ym-wave-hero button.ym-wave-chip:hover {
   background: rgba(255, 255, 255, 0.12);
   color: #fff;
   border-color: rgba(255, 255, 255, 0.18);
 }
 
-.ym-wave-chip.active {
+.ym-wave-hero button.ym-wave-chip.active {
   background: #f4f4f3;
   color: #121214;
   border-color: transparent;
   font-weight: 600;
 }
 
-.ym-wave-chip.is-tune {
+.ym-wave-hero button.ym-wave-chip.is-tune {
   border-color: rgba(255, 255, 255, 0.16);
 }
 
-.ym-wave-chip.is-tune.has-custom {
+.ym-wave-hero button.ym-wave-chip.is-tune.has-custom {
   border-color: rgba(255, 255, 255, 0.34);
   background: rgba(255, 255, 255, 0.14);
   color: #fff;
 }
 
-.ym-wave-chip svg {
+.ym-wave-hero button.ym-wave-chip svg {
   width: 14px;
   height: 14px;
 }
@@ -228,7 +238,7 @@
   width: min(560px, 100%);
   padding: 16px 18px;
   border-radius: 18px;
-  background: rgba(20, 21, 26, 0.84);
+  background: rgba(20, 21, 26, 0.86);
   backdrop-filter: blur(22px);
   border: 1px solid rgba(255, 255, 255, 0.11);
   box-shadow: 0 18px 46px rgba(0, 0, 0, 0.45);
@@ -274,8 +284,9 @@
   gap: 6px;
 }
 
-.ym-wave-axis-btn {
+.ym-wave-tuner button.ym-wave-axis-btn {
   height: 30px;
+  min-height: 30px;
   padding: 0 12px;
   border-radius: 999px;
   border: 1px solid rgba(255, 255, 255, 0.1);
@@ -290,12 +301,12 @@
     border-color 140ms ease;
 }
 
-.ym-wave-axis-btn:hover {
+.ym-wave-tuner button.ym-wave-axis-btn:hover {
   background: rgba(255, 255, 255, 0.11);
   color: #fff;
 }
 
-.ym-wave-axis-btn.active {
+.ym-wave-tuner button.ym-wave-axis-btn.active {
   background: #f4f4f3;
   color: #121214;
   border-color: transparent;
@@ -312,11 +323,12 @@
   flex-wrap: wrap;
 }
 
-.ym-wave-tuner-link {
+.ym-wave-tuner button.ym-wave-tuner-link {
   display: inline-flex;
   align-items: center;
   gap: 7px;
   height: 30px;
+  min-height: 30px;
   padding: 0 12px;
   border-radius: 999px;
   border: 1px solid rgba(255, 255, 255, 0.12);
@@ -327,26 +339,27 @@
   cursor: pointer;
 }
 
-.ym-wave-tuner-link:hover {
+.ym-wave-tuner button.ym-wave-tuner-link:hover {
   background: rgba(255, 255, 255, 0.12);
 }
 
-.ym-wave-tuner-link svg {
+.ym-wave-tuner button.ym-wave-tuner-link svg {
   width: 14px;
   height: 14px;
 }
 
-.ym-wave-tuner-reset {
+.ym-wave-tuner button.ym-wave-tuner-reset {
   border: 0;
-  background: none;
+  min-height: 28px;
+  background: transparent;
   color: rgba(255, 255, 255, 0.55);
   font-size: 12px;
   cursor: pointer;
-  padding: 4px 8px;
+  padding: 4px 10px;
   border-radius: 8px;
 }
 
-.ym-wave-tuner-reset:hover {
+.ym-wave-tuner button.ym-wave-tuner-reset:hover {
   color: #fff;
   background: rgba(255, 255, 255, 0.08);
 }
@@ -357,6 +370,10 @@
   flex-wrap: wrap;
   gap: 7px;
   margin-top: 10px;
+}
+
+.taste-artists-chips:empty {
+  display: none;
 }
 
 .taste-artist-pill {
@@ -387,11 +404,6 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-}
-
-.taste-artist-pill-icon svg {
-  width: 13px;
-  height: 13px;
 }
 
 .lastfm-key-row {
@@ -425,52 +437,148 @@
   font-size: 12px;
 }
 
-/* --- Artist Picker Modal (ported & refined from YaMusic) --- */
+.lastfm-guide {
+  margin-top: 10px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.03);
+  padding: 10px 14px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: rgba(255, 255, 255, 0.72);
+}
+
+.lastfm-guide summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.88);
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  user-select: none;
+}
+
+.lastfm-guide summary::-webkit-details-marker {
+  display: none;
+}
+
+.lastfm-guide summary::before {
+  content: '▸';
+  display: inline-block;
+  font-size: 11px;
+  opacity: 0.7;
+  transition: transform 160ms ease;
+}
+
+.lastfm-guide[open] summary::before {
+  transform: rotate(90deg);
+}
+
+.lastfm-guide ol {
+  margin: 10px 0 6px;
+  padding-left: 18px;
+  display: grid;
+  gap: 6px;
+}
+
+.lastfm-guide a {
+  color: #93c5fd;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.lastfm-guide a:hover {
+  color: #bfdbfe;
+}
+
+.lastfm-guide code {
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.08);
+  color: #f4f4f3;
+  font-size: 11px;
+}
+
+.lastfm-guide-note {
+  margin: 8px 0 0;
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.52);
+}
+
+/* --- Artist Picker Modal (clean flex shell, inner scrollbar, zero button/dialog clashes) --- */
 dialog.artist-picker-dialog {
   width: min(760px, calc(100vw - 32px));
-  max-height: min(84vh, 760px);
-  padding: 22px 24px 20px;
+  max-width: min(760px, calc(100vw - 32px));
+  height: min(82vh, 720px);
+  max-height: min(86vh, 740px);
+  padding: 0;
   border-radius: 22px;
   border: 1px solid rgba(255, 255, 255, 0.12);
-  background: var(--surface, #17181d);
+  background: var(--surface, #16171b);
   color: var(--text, #f4f4f3);
-  box-shadow: 0 28px 80px rgba(0, 0, 0, 0.65);
-  overflow: auto;
+  box-shadow: 0 28px 80px rgba(0, 0, 0, 0.68);
+  overflow: hidden;
   overflow-anchor: none;
 }
 
+dialog.artist-picker-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+
 dialog.artist-picker-dialog::backdrop {
-  background: rgba(0, 0, 0, 0.62);
+  background: rgba(0, 0, 0, 0.64);
   backdrop-filter: blur(8px);
+}
+
+.artist-picker-shell {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
 }
 
 .artist-picker-head {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 14px;
-  margin-bottom: 14px;
+  gap: 16px;
+  padding: 20px 22px 14px;
+  flex-shrink: 0;
 }
 
-.artist-picker-head h2 {
+.artist-picker-head-text {
+  min-width: 0;
+}
+
+dialog.artist-picker-dialog .artist-picker-head h2 {
   margin: 0;
   font-size: 20px;
   font-weight: 700;
-  letter-spacing: -0.02em;
+  letter-spacing: -0.025em;
+  line-height: 1.2;
+  color: var(--text, #f4f4f3);
 }
 
-.artist-picker-head p {
-  margin: 4px 0 0;
+dialog.artist-picker-dialog .artist-picker-head p {
+  margin: 5px 0 0;
   font-size: 12px;
-  color: rgba(255, 255, 255, 0.6);
+  line-height: 1.45;
+  color: rgba(255, 255, 255, 0.58);
 }
 
-.artist-picker-close {
+dialog.artist-picker-dialog button.artist-picker-close {
   width: 34px;
   height: 34px;
+  min-width: 34px;
+  min-height: 34px;
+  padding: 0;
+  gap: 0;
   border-radius: 50%;
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.06);
   color: rgba(255, 255, 255, 0.78);
   display: inline-grid;
   place-items: center;
@@ -478,14 +586,29 @@ dialog.artist-picker-dialog::backdrop {
   flex-shrink: 0;
 }
 
-.artist-picker-close:hover {
-  background: rgba(255, 255, 255, 0.14);
+dialog.artist-picker-dialog button.artist-picker-close:hover {
+  background: rgba(255, 255, 255, 0.15);
+  border-color: rgba(255, 255, 255, 0.22);
   color: #fff;
 }
 
-.artist-picker-close svg {
+dialog.artist-picker-dialog button.artist-picker-close svg {
   width: 16px;
   height: 16px;
+  display: block;
+}
+
+.artist-picker-form {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+
+.artist-picker-top {
+  padding: 0 22px 12px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+  flex-shrink: 0;
 }
 
 .artist-picker-search {
@@ -493,25 +616,33 @@ dialog.artist-picker-dialog::backdrop {
   align-items: center;
   gap: 10px;
   padding: 0 14px;
-  height: 44px;
-  border-radius: 14px;
-  background: rgba(255, 255, 255, 0.055);
+  height: 42px;
+  border-radius: 13px;
+  background: rgba(255, 255, 255, 0.06);
   border: 1px solid rgba(255, 255, 255, 0.1);
-  margin-bottom: 14px;
+}
+
+.artist-picker-search:focus-within {
+  border-color: rgba(255, 255, 255, 0.26);
+  background: rgba(255, 255, 255, 0.08);
 }
 
 .artist-picker-search svg {
-  width: 17px;
-  height: 17px;
+  width: 16px;
+  height: 16px;
   color: rgba(255, 255, 255, 0.5);
   flex-shrink: 0;
 }
 
-.artist-picker-search input {
+dialog.artist-picker-dialog .artist-picker-search input {
   flex: 1;
   min-width: 0;
+  height: 100%;
+  margin: 0;
+  padding: 0;
   border: 0;
   outline: none;
+  box-shadow: none;
   background: transparent;
   color: var(--text, #f4f4f3);
   font-size: 13px;
@@ -520,20 +651,25 @@ dialog.artist-picker-dialog::backdrop {
 .chosen-artists {
   display: flex;
   flex-wrap: wrap;
-  gap: 7px;
-  margin-bottom: 16px;
+  gap: 6px;
+  margin-top: 10px;
+  max-height: 76px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.18) transparent;
 }
 
 .chosen-artists:empty {
   display: none;
 }
 
-.chosen-artist-chip {
+dialog.artist-picker-dialog button.chosen-artist-chip {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 29px;
-  padding: 0 10px 0 12px;
+  height: 28px;
+  min-height: 28px;
+  padding: 0 9px 0 11px;
   border-radius: 999px;
   border: 1px solid rgba(255, 255, 255, 0.16);
   background: rgba(255, 255, 255, 0.12);
@@ -543,55 +679,106 @@ dialog.artist-picker-dialog::backdrop {
   cursor: pointer;
 }
 
-.chosen-artist-chip:hover {
+dialog.artist-picker-dialog button.chosen-artist-chip:hover {
   background: rgba(255, 92, 114, 0.22);
   border-color: rgba(255, 92, 114, 0.45);
 }
 
-.chosen-artist-chip svg {
+dialog.artist-picker-dialog button.chosen-artist-chip svg {
   width: 12px;
   height: 12px;
-  opacity: 0.8;
+  opacity: 0.85;
+  flex-shrink: 0;
+}
+
+/* Dedicated inner scroll viewport so scrollbar never clips rounded dialog corners */
+.artist-picker-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 18px 22px 22px;
+  scrollbar-gutter: stable;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.2) transparent;
+}
+
+.artist-picker-body::-webkit-scrollbar {
+  width: 7px;
+}
+
+.artist-picker-body::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+.artist-picker-body::-webkit-scrollbar-track {
+  background: transparent;
+  margin: 8px 0;
+}
+
+.artist-picker-body::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.18);
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+.artist-picker-body::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.32);
+  background-clip: content-box;
 }
 
 .artist-picker-grid {
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
-  gap: 20px 14px;
+  gap: 14px 10px;
+  align-items: start;
 }
 
-.artist-choice {
-  padding: 0;
-  border: 0;
-  background: none;
-  color: var(--text, #f4f4f3);
+dialog.artist-picker-dialog button.artist-choice {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 9px;
+  width: 100%;
   min-width: 0;
+  min-height: 0;
+  padding: 8px 6px;
+  border: 0;
+  border-radius: 14px;
+  background: transparent;
+  color: var(--text, #f4f4f3);
   text-align: center;
   cursor: pointer;
+  transition: background 150ms ease;
 }
 
-.artist-choice strong {
-  font-size: 12px;
-  font-weight: 500;
-  display: block;
-  margin-top: 9px;
-  overflow-wrap: anywhere;
-  color: rgba(255, 255, 255, 0.88);
+dialog.artist-picker-dialog button.artist-choice:hover {
+  background: rgba(255, 255, 255, 0.055);
+  border-color: transparent;
+}
+
+dialog.artist-picker-dialog button.artist-choice:active {
+  transform: scale(0.97);
 }
 
 .artist-choice-image {
   display: block;
   position: relative;
-  aspect-ratio: 1;
-  max-width: 96px;
-  margin: auto;
+  width: 86px;
+  height: 86px;
+  flex: 0 0 86px;
   border-radius: 50%;
-  background: rgba(255, 255, 255, 0.06);
+  background: rgba(255, 255, 255, 0.07);
   border: 2px solid transparent;
   padding: 3px;
+  box-sizing: border-box;
   transition:
-    border-color 220ms ease,
-    transform 260ms cubic-bezier(0.2, 0.8, 0.2, 1);
+    border-color 200ms ease,
+    transform 240ms cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 
 .artist-choice-image img {
@@ -605,22 +792,24 @@ dialog.artist-picker-dialog::backdrop {
 .artist-choice-image > svg {
   width: 100%;
   height: 100%;
-  padding: 20px;
-  color: rgba(255, 255, 255, 0.45);
+  padding: 18px;
+  box-sizing: border-box;
+  color: rgba(255, 255, 255, 0.42);
+  display: block;
 }
 
-.artist-choice:hover .artist-choice-image {
-  transform: translateY(-3px);
+dialog.artist-picker-dialog button.artist-choice:hover .artist-choice-image {
+  transform: translateY(-2px);
 }
 
-.artist-choice.selected .artist-choice-image {
+dialog.artist-picker-dialog button.artist-choice.selected .artist-choice-image {
   border-color: #f4f4f3;
 }
 
 .artist-choice-check {
   position: absolute;
-  bottom: 0;
-  right: 0;
+  bottom: -1px;
+  right: -1px;
   width: 24px;
   height: 24px;
   display: grid;
@@ -628,21 +817,39 @@ dialog.artist-picker-dialog::backdrop {
   border-radius: 50%;
   background: #f4f4f3;
   color: #121214;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
   opacity: 0;
   transform: scale(0.5);
   transition:
     opacity 180ms ease,
-    transform 240ms cubic-bezier(0.2, 0.8, 0.2, 1);
+    transform 220ms cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 
-.artist-choice.selected .artist-choice-check {
+dialog.artist-picker-dialog button.artist-choice.selected .artist-choice-check {
   opacity: 1;
   transform: scale(1);
 }
 
 .artist-choice-check svg {
-  width: 14px;
-  height: 14px;
+  width: 13px;
+  height: 13px;
+  display: block;
+}
+
+.artist-choice-name {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  width: 100%;
+  margin: 0;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.32;
+  color: rgba(255, 255, 255, 0.88);
+  overflow-wrap: break-word;
+  word-break: break-word;
 }
 
 .artist-picker-status {
@@ -656,12 +863,13 @@ dialog.artist-picker-dialog::backdrop {
   display: none;
 }
 
-.artist-load-more {
-  margin: 14px auto 0;
+dialog.artist-picker-dialog button.artist-load-more {
+  margin: 16px auto 0;
   display: flex;
   align-items: center;
   justify-content: center;
   height: 36px;
+  min-height: 36px;
   padding: 0 18px;
   border-radius: 999px;
   border: 1px solid rgba(255, 255, 255, 0.14);
@@ -672,7 +880,7 @@ dialog.artist-picker-dialog::backdrop {
   cursor: pointer;
 }
 
-.artist-load-more[hidden] {
+dialog.artist-picker-dialog button.artist-load-more[hidden] {
   display: none;
 }
 
@@ -685,13 +893,10 @@ dialog.artist-picker-dialog::backdrop {
   align-items: center;
   justify-content: space-between;
   gap: 14px;
-  position: sticky;
-  bottom: -20px;
-  padding: 16px 0 4px;
-  margin-top: 20px;
-  background: var(--surface, #17181d);
-  border-top: 1px solid rgba(255, 255, 255, 0.09);
-  z-index: 2;
+  padding: 14px 22px;
+  background: rgba(255, 255, 255, 0.02);
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  flex-shrink: 0;
 }
 
 .artist-picker-count {
@@ -699,11 +904,36 @@ dialog.artist-picker-dialog::backdrop {
   color: rgba(255, 255, 255, 0.62);
 }
 
-.artist-picker-save {
-  display: inline-flex;
+.artist-picker-footer-actions {
+  display: flex;
   align-items: center;
   gap: 8px;
-  height: 38px;
+}
+
+dialog.artist-picker-dialog button.artist-picker-cancel {
+  height: 36px;
+  min-height: 36px;
+  padding: 0 16px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.05);
+  color: rgba(255, 255, 255, 0.8);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+dialog.artist-picker-dialog button.artist-picker-cancel:hover {
+  background: rgba(255, 255, 255, 0.11);
+  color: #fff;
+}
+
+dialog.artist-picker-dialog button.artist-picker-save {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 36px;
+  min-height: 36px;
   padding: 0 20px;
   border-radius: 999px;
   border: 0;
@@ -714,21 +944,23 @@ dialog.artist-picker-dialog::backdrop {
   cursor: pointer;
 }
 
-.artist-picker-save:hover:not(:disabled) {
+dialog.artist-picker-dialog button.artist-picker-save:hover:not(:disabled) {
   filter: brightness(1.06);
+  background: #fff;
+  color: #121214;
 }
 
-.artist-picker-save:disabled {
+dialog.artist-picker-dialog button.artist-picker-save:disabled {
   opacity: 0.6;
   cursor: wait;
 }
 
-.artist-picker-save svg {
-  width: 16px;
-  height: 16px;
+dialog.artist-picker-dialog button.artist-picker-save svg {
+  width: 15px;
+  height: 15px;
 }
 
-@media (max-width: 680px) {
+@media (max-width: 720px) {
   .ym-wave-hero {
     min-height: 290px;
   }
@@ -737,8 +969,18 @@ dialog.artist-picker-dialog::backdrop {
     gap: 6px;
   }
   .artist-picker-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+  .artist-choice-image {
+    width: 76px;
+    height: 76px;
+    flex-basis: 76px;
+  }
+}
+
+@media (max-width: 520px) {
+  .artist-picker-grid {
     grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 16px 10px;
   }
 }
 
@@ -753,22 +995,22 @@ dialog.artist-picker-dialog::backdrop {
 :root[data-theme='light'] .ym-wave-footnote strong {
   color: #14151a;
 }
-:root[data-theme='light'] .ym-wave-ctrl-btn {
+:root[data-theme='light'] .ym-wave-hero button.ym-wave-ctrl-btn {
   background: rgba(20, 21, 26, 0.06);
   border-color: rgba(20, 21, 26, 0.1);
   color: rgba(20, 21, 26, 0.78);
 }
-:root[data-theme='light'] .ym-wave-play {
+:root[data-theme='light'] .ym-wave-hero button.ym-wave-play {
   background: rgba(20, 21, 26, 0.12);
   border-color: rgba(20, 21, 26, 0.16);
   color: #14151a;
 }
-:root[data-theme='light'] .ym-wave-chip {
+:root[data-theme='light'] .ym-wave-hero button.ym-wave-chip {
   background: rgba(20, 21, 26, 0.06);
   border-color: rgba(20, 21, 26, 0.1);
   color: rgba(20, 21, 26, 0.8);
 }
-:root[data-theme='light'] .ym-wave-chip.active {
+:root[data-theme='light'] .ym-wave-hero button.ym-wave-chip.active {
   background: #14151a;
   color: #fff;
 }
@@ -779,12 +1021,12 @@ dialog.artist-picker-dialog::backdrop {
 :root[data-theme='light'] .ym-wave-axis-label {
   color: rgba(20, 21, 26, 0.56);
 }
-:root[data-theme='light'] .ym-wave-axis-btn {
+:root[data-theme='light'] .ym-wave-tuner button.ym-wave-axis-btn {
   background: rgba(20, 21, 26, 0.05);
   border-color: rgba(20, 21, 26, 0.1);
   color: rgba(20, 21, 26, 0.82);
 }
-:root[data-theme='light'] .ym-wave-axis-btn.active {
+:root[data-theme='light'] .ym-wave-tuner button.ym-wave-axis-btn.active {
   background: #14151a;
   color: #fff;
 }

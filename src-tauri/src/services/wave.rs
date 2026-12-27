@@ -447,7 +447,7 @@ async fn fetch_lastfm_similar_artists(
     let Ok(resp) = catalog
         .http_client()
         .get(&url)
-        .header("User-Agent", "YouMP3/1.0.2")
+        .header("User-Agent", "YouMP3/1.0.3")
         .timeout(Duration::from_millis(2400))
         .send()
         .await
@@ -501,7 +501,7 @@ async fn fetch_lastfm_track_tags(
     let Ok(resp) = catalog
         .http_client()
         .get(&url)
-        .header("User-Agent", "YouMP3/1.0.2")
+        .header("User-Agent", "YouMP3/1.0.3")
         .timeout(Duration::from_millis(2000))
         .send()
         .await
@@ -691,11 +691,7 @@ fn select_diverse_wave(
         })
         .collect();
 
-    scored.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    scored.sort_by(|a, b| b.score.total_cmp(&a.score));
 
     // Greedy diversity pass: enforce max 2 tracks/artist and min gap of 5 positions between same artist.
     let min_artist_gap: usize = 5;
@@ -954,29 +950,32 @@ pub async fn generate_personal_wave(
         }
     }
 
-    // Rank 1-hop neighbors by collaborative overlap + freshness (fatigue) + stochastic jitter
-    let mut ranked_neighbors: Vec<NeighborAgg> = neighbor_map
-        .into_values()
-        .filter(|n| {
-            if params.character == "discovery" {
-                !seed_id_set.contains(&n.artist_id)
-            } else {
-                !top_seed_set.contains(&n.artist_id)
-            }
-        })
-        .collect();
-    {
+    // Rank 1-hop neighbors by collaborative overlap + freshness (fatigue) + precomputed stochastic jitter
+    // IMPORTANT: Never call rng inside sort_by — Rust's driftsort panics if the comparator isn't a strict total order!
+    let mut ranked_neighbors: Vec<(NeighborAgg, f64)> = {
         let mut rng = rand::thread_rng();
-        ranked_neighbors.sort_by(|a, b| {
-            let fa = *profile.wave_recent_artist_counts.get(&a.artist_id).unwrap_or(&0) as f64;
-            let fb = *profile.wave_recent_artist_counts.get(&b.artist_id).unwrap_or(&0) as f64;
-            let sa = (a.overlap as f64 * 2.2 + a.weight_sum) / (1.0 + 0.5 * fa)
-                + rng.gen_range(0.0..1.4);
-            let sb = (b.overlap as f64 * 2.2 + b.weight_sum) / (1.0 + 0.5 * fb)
-                + rng.gen_range(0.0..1.4);
-            sb.partial_cmp(&sa).unwrap_or(std::cmp::Ordering::Equal)
-        });
-    }
+        neighbor_map
+            .into_values()
+            .filter(|n| {
+                if params.character == "discovery" {
+                    !seed_id_set.contains(&n.artist_id)
+                } else {
+                    !top_seed_set.contains(&n.artist_id)
+                }
+            })
+            .map(|n| {
+                let f = *profile
+                    .wave_recent_artist_counts
+                    .get(&n.artist_id)
+                    .unwrap_or(&0) as f64;
+                let score = (n.overlap as f64 * 2.2 + n.weight_sum) / (1.0 + 0.5 * f)
+                    + rng.gen_range(0.0..1.4);
+                (n, score)
+            })
+            .collect()
+    };
+    ranked_neighbors.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let ranked_neighbors: Vec<NeighborAgg> = ranked_neighbors.into_iter().map(|(n, _)| n).collect();
 
     // --- Parallel Stage 2: Neighbor Top Tracks + 2-hop Expansion for Discovery/Balance ---
     let neighbor_pick_count = match params.character.as_str() {
@@ -1353,6 +1352,7 @@ pub async fn get_artist_suggestions(
 ) -> Result<Value> {
     let mut out: Vec<CatalogArtist> = Vec::new();
     let mut seen: HashSet<i64> = HashSet::new();
+    let mut seen_names: HashSet<String> = HashSet::new();
 
     if index == 0 {
         // First show artists related to what the user already likes + chart artists
@@ -1372,22 +1372,23 @@ pub async fn get_artist_suggestions(
             catalog.fetch_deezer("/chart/0/artists?limit=30")
         );
 
+        let mut push_unique = |a: CatalogArtist| {
+            let name_key = a.name.trim().to_lowercase();
+            if a.id > 0 && !name_key.is_empty() && seen.insert(a.id) && seen_names.insert(name_key) {
+                out.push(a);
+            }
+        };
+
         for res in seed_details {
             if let Ok(raw) = res {
-                let a = CatalogService::normalize_deezer_artist_pub(&raw);
-                if a.id > 0 && !a.name.is_empty() && seen.insert(a.id) {
-                    out.push(a);
-                }
+                push_unique(CatalogService::normalize_deezer_artist_pub(&raw));
             }
         }
         for res in rel_lists {
             if let Ok(val) = res {
                 if let Some(arr) = val.get("data").and_then(|v| v.as_array()) {
                     for raw in arr {
-                        let a = CatalogService::normalize_deezer_artist_pub(raw);
-                        if a.id > 0 && !a.name.is_empty() && seen.insert(a.id) {
-                            out.push(a);
-                        }
+                        push_unique(CatalogService::normalize_deezer_artist_pub(raw));
                     }
                 }
             }
@@ -1395,10 +1396,7 @@ pub async fn get_artist_suggestions(
         if let Ok(val) = chart {
             if let Some(arr) = val.get("data").and_then(|v| v.as_array()) {
                 for raw in arr {
-                    let a = CatalogService::normalize_deezer_artist_pub(raw);
-                    if a.id > 0 && !a.name.is_empty() && seen.insert(a.id) {
-                        out.push(a);
-                    }
+                    push_unique(CatalogService::normalize_deezer_artist_pub(raw));
                 }
             }
         }
@@ -1537,5 +1535,19 @@ mod tests {
         let p2 = WaveParams::from_query(&q2, None);
         assert_eq!(p2.character, "discovery");
         assert_eq!(p2.mood, "any");
+    }
+
+    #[test]
+    fn test_neighbor_ranking_precomputed_jitter_never_panics() {
+        // Regression test: sorting 100 neighbors with precomputed stochastic scores must never panic in driftsort
+        let mut rng = rand::thread_rng();
+        let mut items: Vec<(i64, f64)> = (1..=100)
+            .map(|id| (id, (id % 5) as f64 * 2.2 + rng.gen_range(0.0..1.4)))
+            .collect();
+        items.sort_by(|a, b| b.1.total_cmp(&a.1));
+        assert_eq!(items.len(), 100);
+        for w in items.windows(2) {
+            assert!(w[0].1 >= w[1].1);
+        }
     }
 }

@@ -3288,8 +3288,12 @@ export function createMusicPlatformController({
       }
     }
     if (covers.length >= 4) {
+      const tileSize = size >= 140 ? 250 : 120;
       return `<span class="playlist-collage-2x2">${covers
-        .map((c) => `<img src="${esc(artworkSize(c, 56))}" alt="" referrerpolicy="no-referrer" />`)
+        .map(
+          (c) =>
+            `<img src="${esc(artworkSize(c, tileSize))}" alt="" referrerpolicy="no-referrer" />`,
+        )
         .join('')}</span>`;
     }
     if (covers[0]) {

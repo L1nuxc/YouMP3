@@ -32,16 +32,23 @@ export async function openArtistPicker({ api, onSaved, onToast }) {
   const active = () => session === pickerSession && dialog.open;
 
   dialog.innerHTML = `
-    <div class="artist-picker-head">
-      <div>
-        <h2>Любимые исполнители</h2>
-        <p>Выберите артистов — «Моя волна» и главная подстроятся под ваш вкус. При выборе рядом появятся похожие.</p>
+    <div class="artist-picker-shell">
+      <div class="artist-picker-head">
+        <div class="artist-picker-head-text">
+          <h2>Любимые исполнители</h2>
+          <p>Выберите артистов — «Моя волна» и главная подстроятся под ваш вкус. При выборе рядом появятся похожие.</p>
+        </div>
+        <button type="button" class="artist-picker-close" data-close-picker aria-label="Закрыть">${iconMarkup('close')}</button>
       </div>
-      <button type="button" class="artist-picker-close" data-close-picker aria-label="Закрыть">${iconMarkup('close')}</button>
+      <div class="artist-picker-body">
+        <p class="artist-picker-status" role="status">Загружаем исполнителей…</p>
+      </div>
     </div>
-    <p class="artist-picker-status" role="status">Загружаем исполнителей…</p>
   `;
   dialog.querySelector('[data-close-picker]')?.addEventListener('click', () => dialog.close());
+  dialog.onclick = (e) => {
+    if (e.target === dialog) dialog.close();
+  };
   if (!dialog.open) dialog.showModal();
 
   try {
@@ -65,25 +72,46 @@ export async function openArtistPicker({ api, onSaved, onToast }) {
     let timer = 0;
     let saving = false;
 
-    const loadingStatus = dialog.querySelector('.artist-picker-status');
-    loadingStatus.outerHTML = `<form id="artist-picker-form">
-      <div class="artist-picker-search">
-        ${iconMarkup('search')}
-        <input id="artist-picker-search" type="search" placeholder="Найти исполнителя…" autocomplete="off" maxlength="160" aria-label="Поиск исполнителя" />
+    const shell = dialog.querySelector('.artist-picker-shell');
+    shell.innerHTML = `
+      <div class="artist-picker-head">
+        <div class="artist-picker-head-text">
+          <h2>Любимые исполнители</h2>
+          <p>Выберите артистов — «Моя волна» и главная подстроятся под ваш вкус. При выборе рядом появятся похожие.</p>
+        </div>
+        <button type="button" class="artist-picker-close" data-close-picker aria-label="Закрыть">${iconMarkup('close')}</button>
       </div>
-      <div class="chosen-artists" aria-label="Выбранные исполнители"></div>
-      <div class="artist-picker-grid"></div>
-      <p class="artist-picker-status" role="status"></p>
-      <button class="artist-load-more" type="button" hidden>Загрузить ещё</button>
-      <div class="artist-picker-sentinel" aria-hidden="true"></div>
-      <div class="artist-picker-footer">
-        <span class="artist-picker-count" data-count></span>
-        <button class="artist-picker-save" type="submit">${iconMarkup('check')}<span>Сохранить</span></button>
-      </div>
-    </form>`;
+      <form id="artist-picker-form" class="artist-picker-form">
+        <div class="artist-picker-top">
+          <div class="artist-picker-search">
+            ${iconMarkup('search')}
+            <input id="artist-picker-search" type="search" placeholder="Найти исполнителя…" autocomplete="off" maxlength="160" aria-label="Поиск исполнителя" />
+          </div>
+          <div class="chosen-artists" aria-label="Выбранные исполнители"></div>
+        </div>
+        <div class="artist-picker-body" id="artist-picker-scroll">
+          <div class="artist-picker-grid"></div>
+          <p class="artist-picker-status" role="status"></p>
+          <button class="artist-load-more" type="button" hidden>Загрузить ещё</button>
+          <div class="artist-picker-sentinel" aria-hidden="true"></div>
+        </div>
+        <div class="artist-picker-footer">
+          <span class="artist-picker-count" data-count></span>
+          <div class="artist-picker-footer-actions">
+            <button type="button" class="artist-picker-cancel" data-close-picker>Отмена</button>
+            <button class="artist-picker-save" type="submit">${iconMarkup('check')}<span>Сохранить</span></button>
+          </div>
+        </div>
+      </form>
+    `;
 
-    const form = dialog.querySelector('#artist-picker-form');
+    for (const closeBtn of shell.querySelectorAll('[data-close-picker]')) {
+      closeBtn.addEventListener('click', () => dialog.close());
+    }
+
+    const form = shell.querySelector('#artist-picker-form');
     const input = form.querySelector('#artist-picker-search');
+    const scrollBody = form.querySelector('#artist-picker-scroll');
     const grid = form.querySelector('.artist-picker-grid');
     const status = form.querySelector('.artist-picker-status');
     const more = form.querySelector('.artist-load-more');
@@ -92,12 +120,12 @@ export async function openArtistPicker({ api, onSaved, onToast }) {
     function choiceMarkup(artist) {
       const pic = artist.picture_url ? artworkSize(artist.picture_url, 180) : '';
       const chosen = selected.has(artist.id);
-      return `<button type="button" class="artist-choice${chosen ? ' selected' : ''}" data-artist-id="${artist.id}" aria-pressed="${chosen}">
+      return `<button type="button" class="artist-choice${chosen ? ' selected' : ''}" data-artist-id="${artist.id}" aria-pressed="${chosen}" title="${esc(artist.name)}">
         <span class="artist-choice-image">
           ${pic ? `<img src="${esc(pic)}" alt="" loading="lazy" referrerpolicy="no-referrer" />` : iconMarkup('circle-user-round')}
           <span class="artist-choice-check">${iconMarkup('check')}</span>
         </span>
-        <strong>${esc(artist.name)}</strong>
+        <strong class="artist-choice-name">${esc(artist.name)}</strong>
       </button>`;
     }
 
@@ -127,7 +155,7 @@ export async function openArtistPicker({ api, onSaved, onToast }) {
       const moving = new Map();
       const motion = allowMotion();
       if (motion) {
-        const vp = dialog.getBoundingClientRect();
+        const vp = scrollBody.getBoundingClientRect();
         for (const tile of tiles.values()) {
           const rect = tile.getBoundingClientRect();
           if (rect.bottom >= vp.top && rect.top <= vp.bottom) moving.set(tile, rect);
@@ -164,7 +192,7 @@ export async function openArtistPicker({ api, onSaved, onToast }) {
       const split = Math.floor(neighbors.length / 2);
       anchor.before(...neighbors.slice(0, split));
       anchor.after(...neighbors.slice(split));
-      dialog.scrollTop += anchor.getBoundingClientRect().top - anchorTop;
+      scrollBody.scrollTop += anchor.getBoundingClientRect().top - anchorTop;
 
       if (!motion) return;
       for (const [tile, before] of moving) {
@@ -256,15 +284,22 @@ export async function openArtistPicker({ api, onSaved, onToast }) {
         const seen = new Set(
           [...grid.querySelectorAll('[data-artist-id]')].map((el) => Number(el.dataset.artistId)),
         );
+        const seenNames = new Set(
+          [...grid.querySelectorAll('.artist-choice-name')].map((el) =>
+            el.textContent.trim().toLowerCase(),
+          ),
+        );
         const fresh = [];
         for (const raw of artists) {
           const a = {
             id: Number(raw.id),
-            name: raw.name || '',
+            name: String(raw.name || '').trim(),
             picture_url: raw.picture_url || '',
           };
-          if (a.id > 0 && a.name && !seen.has(a.id)) {
+          const nameKey = a.name.toLowerCase();
+          if (a.id > 0 && a.name && !seen.has(a.id) && !seenNames.has(nameKey)) {
             seen.add(a.id);
+            seenNames.add(nameKey);
             known.set(a.id, a);
             fresh.push(a);
           }
@@ -294,7 +329,7 @@ export async function openArtistPicker({ api, onSaved, onToast }) {
       (entries) => {
         if (entries.some((entry) => entry.isIntersecting)) void loadPage();
       },
-      { root: dialog, rootMargin: '0px 0px 120px' },
+      { root: scrollBody, rootMargin: '0px 0px 140px' },
     );
 
     more.addEventListener('click', () => void loadPage());
@@ -312,6 +347,7 @@ export async function openArtistPicker({ api, onSaved, onToast }) {
       expanded.clear();
       nextIndex = 0;
       grid.replaceChildren();
+      scrollBody.scrollTop = 0;
       more.hidden = true;
       status.textContent = 'Загружаем исполнителей…';
       timer = window.setTimeout(() => void loadPage(), query ? 280 : 0);
@@ -331,6 +367,19 @@ export async function openArtistPicker({ api, onSaved, onToast }) {
         onToast?.('Можно выбрать до 50 исполнителей');
         return;
       }
+      grid.addEventListener(
+        'error',
+        (e) => {
+          const img = e.target;
+          if (!(img instanceof HTMLImageElement)) return;
+          const holder = img.closest('.artist-choice-image');
+          if (!holder) return;
+          img.insertAdjacentHTML('beforebegin', iconMarkup('circle-user-round'));
+          img.remove();
+        },
+        true,
+      );
+
       renderSelection();
       if (selected.has(id) && grid.contains(btn)) {
         void showNeighbors(artist, btn);
@@ -372,6 +421,19 @@ export async function openArtistPicker({ api, onSaved, onToast }) {
       dialog.removeEventListener('close', onClose);
     };
     dialog.addEventListener('close', onClose);
+
+    grid.addEventListener(
+      'error',
+      (e) => {
+        const img = e.target;
+        if (!(img instanceof HTMLImageElement)) return;
+        const holder = img.closest('.artist-choice-image');
+        if (!holder) return;
+        img.insertAdjacentHTML('beforebegin', iconMarkup('circle-user-round'));
+        img.remove();
+      },
+      true,
+    );
 
     renderSelection();
     input.focus();
