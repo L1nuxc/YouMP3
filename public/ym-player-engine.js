@@ -128,6 +128,7 @@ export class MusicPlayer extends EventTarget {
     this.finished = false;
     this.retryCount = 0;
     this.retryTime = 0;
+    this.resumeAfterSeek = false;
     this.restoredPosition = undefined;
     this.isRestoredSession = false;
     this.sequence = 0;
@@ -310,6 +311,10 @@ export class MusicPlayer extends EventTarget {
         this.retryTime = 0;
       }
       this.applyPendingSeek();
+      if (this.resumeAfterSeek && this.pendingSeek === undefined) {
+        this.resumeAfterSeek = false;
+        this.resume();
+      }
       this.tick();
     });
 
@@ -337,6 +342,10 @@ export class MusicPlayer extends EventTarget {
         this.change();
         this.tick();
       }
+      if (this.resumeAfterSeek && this.pendingSeek === undefined) {
+        this.resumeAfterSeek = false;
+        this.resume();
+      }
       this.listening.anchor(this.time, performance.now());
       this.dispatchEvent(new Event('seeked'));
     });
@@ -356,13 +365,23 @@ export class MusicPlayer extends EventTarget {
       const isRemote = this.current && this.current.source !== 'local';
       if (this.current && (established || isRemote) && this.retryCount++ === 0) {
         const resume = !this.audio.paused || this.loading || this.playing;
-        this.retryTime = this.seekPosition;
+        const targetPos = this.seekPosition;
         this.clearSeek();
+        this.retryTime = targetPos;
         this.loading = resume;
         this.playing = false;
+        this.audio.pause();
         this.audio.src = this.resolveStreamUrl(this.current, true);
         this.change();
-        if (resume) this.resume();
+        if (resume) {
+          if (targetPos > 0.25) {
+            // Wait for loadedmetadata -> seeked before playing so audio never briefly restarts from 0:00
+            this.resumeAfterSeek = true;
+            this.audio.load();
+          } else {
+            this.resume();
+          }
+        }
         return;
       }
       const failedTrack = this.current;
@@ -500,6 +519,7 @@ export class MusicPlayer extends EventTarget {
     }
     this.restoredPosition = undefined;
     this.retryTime = 0;
+    this.resumeAfterSeek = false;
     this.playing = false;
     this.loading = false;
     this.mode = 'full';
@@ -604,6 +624,7 @@ export class MusicPlayer extends EventTarget {
     this.mode = autoplay ? 'loading' : 'full';
     this.retryCount = 0;
     this.retryTime = 0;
+    this.resumeAfterSeek = false;
     this.pendingSeek = undefined;
     this.restoredPosition = autoplay ? undefined : position;
 
@@ -698,8 +719,18 @@ export class MusicPlayer extends EventTarget {
     this.nativeActive = false;
     this.nativeWantedPlay = false;
     this.retryTime = startSec > 0 ? startSec : 0;
+    this.audio.pause();
     this.audio.src = this.resolveStreamUrl(track, refresh);
-    if (autoplay) this.resume();
+    if (autoplay) {
+      if (this.retryTime > 0.25) {
+        // Defer play until seeked lands on startSec so audio never plays from 0:00 then jumps
+        this.resumeAfterSeek = true;
+        this.loading = true;
+        this.audio.load();
+      } else {
+        this.resume();
+      }
+    }
   }
 
   handleNativeState(snap) {
@@ -965,6 +996,12 @@ export class MusicPlayer extends EventTarget {
       this.loading = true;
       this.mode = 'loading';
       this.audio.src = this.resolveStreamUrl(this.current, false);
+      if (this.retryTime > 0.25) {
+        this.resumeAfterSeek = true;
+        this.audio.load();
+        this.change();
+        return;
+      }
       this.change();
     }
     if (this.mode === 'unavailable') {
@@ -1294,10 +1331,18 @@ export class MusicPlayer extends EventTarget {
       return;
     }
     if (this.fullBlob && !this.seekObjectUrl) {
-      const playing = !this.audio.paused;
+      const playing = !this.audio.paused || this.resumeAfterSeek;
       this.seekObjectUrl = URL.createObjectURL(this.fullBlob);
+      this.audio.pause();
       this.audio.src = this.seekObjectUrl;
-      if (playing) this.resume();
+      if (playing) {
+        if (target > 0.25) {
+          this.resumeAfterSeek = true;
+          this.audio.load();
+        } else {
+          this.resume();
+        }
+      }
       return;
     }
     const { seekable, duration } = this.audio;
@@ -1359,11 +1404,19 @@ export class MusicPlayer extends EventTarget {
         const body = await response.blob();
         if (controller.signal.aborted) return;
         this.seekObjectUrl = URL.createObjectURL(body);
-        const shouldPlay = !audio.paused || (resume && audio.ended);
+        const shouldPlay = !audio.paused || this.resumeAfterSeek || (resume && audio.ended);
         this.seekingTo = undefined;
+        audio.pause();
         audio.src = this.seekObjectUrl;
         this.seekDownload = undefined;
-        if (shouldPlay) this.resume();
+        if (shouldPlay) {
+          if ((this.pendingSeek ?? 0) > 0.25) {
+            this.resumeAfterSeek = true;
+            audio.load();
+          } else {
+            this.resume();
+          }
+        }
       })
       .catch(() => {
         if (controller.signal.aborted) return;
@@ -1557,6 +1610,7 @@ export class MusicPlayer extends EventTarget {
     this.sequence++;
     this.retryCount = 0;
     this.retryTime = 0;
+    this.resumeAfterSeek = false;
     this.pendingSeek = undefined;
     this.restoredPosition = undefined;
     this.mode = 'full';
@@ -1573,6 +1627,7 @@ export class MusicPlayer extends EventTarget {
   }
 
   pause() {
+    this.resumeAfterSeek = false;
     if (this.remote) {
       if (this.remote.playing) this.remoteControl?.('toggle');
       return;
@@ -1687,6 +1742,40 @@ export class MusicPlayer extends EventTarget {
     return this.editUpcoming(upcoming, order);
   }
 
+  enqueueTracks(tracks, next = false) {
+    const valid = (Array.isArray(tracks) ? tracks : []).filter((t) => getTrackId(t));
+    if (!valid.length || this.remote) return 0;
+    if (!this.current) {
+      this.play(valid[0], valid);
+      return valid.length;
+    }
+    if (this.context) {
+      // Allow queueing tracks on top of a wave by switching cleanly to editable queue mode
+      this.context = undefined;
+    }
+    const curId = getTrackId(this.current);
+    const items = valid.map((t) => ({ ...t }));
+    const existingUpcoming = this.queue.slice(this.index + 1);
+    const insertIds = new Set(items.map(getTrackId));
+    const filteredUpcoming = existingUpcoming.filter((t) => !insertIds.has(getTrackId(t)));
+    const filteredItems = items.filter((t) => getTrackId(t) !== curId);
+    if (!filteredItems.length) return 0;
+
+    const nextUpcoming = next
+      ? [...filteredItems, ...filteredUpcoming]
+      : [...filteredUpcoming, ...filteredItems];
+    const order = this.originalOrder.filter((t) => !insertIds.has(getTrackId(t)));
+    if (next) {
+      const pendingSet = new Set(filteredUpcoming);
+      const at = order.findIndex((t) => pendingSet.has(t));
+      order.splice(at < 0 ? order.length : at, 0, ...filteredItems);
+    } else {
+      order.push(...filteredItems);
+    }
+    this.editUpcoming(nextUpcoming, order);
+    return filteredItems.length;
+  }
+
   moveQueued(from, to) {
     if (
       !this.canEditQueue ||
@@ -1796,7 +1885,7 @@ export class MusicPlayer extends EventTarget {
       const clamped = Math.max(0, Math.min(this.duration || time, time));
       this.nativeTime = clamped;
       this.nativeSeekTarget = clamped;
-      this.nativeSeekLockUntil = performance.now() + 750;
+      this.nativeSeekLockUntil = performance.now() + 2000;
       this.nativeCrossfadeTriggered = false;
       void this.nativeAudio?.seek?.(clamped).catch(() => {});
       this.listening.anchor(clamped, performance.now());

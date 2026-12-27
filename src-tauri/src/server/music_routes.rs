@@ -1,6 +1,7 @@
 use crate::db::{MusicDb, PlayMeta};
 use crate::models::{Contributor, SeedArtist, TasteArtist, Track, UserProfile};
 use crate::services::catalog::CatalogService;
+use crate::services::import_external;
 use crate::services::lyrics;
 use crate::services::wave::{self, WaveParams};
 use crate::utils::now_ms;
@@ -932,16 +933,30 @@ pub async fn music_genius_get(
         return json_err(StatusCode::NOT_FOUND, "Трек не найден");
     };
     let force = params.get("force").map(|s| s.as_str()) == Some("1");
-    let token = std::env::var("GENIUS_API_TOKEN")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
+    let header_token = headers
+        .get("x-genius-token")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let query_token = params
+        .get("token")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let token = header_token
+        .or(query_token)
+        .or_else(|| {
+            std::env::var("GENIUS_API_TOKEN")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
         .or_else(|| {
             state
                 .preferences
                 .read()
                 .get("genius-api-token")
-                .cloned()
-                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
         });
     match lyrics::get_genius(&state.http_client, &profile.db, &track, token.as_deref(), force).await
     {
@@ -1979,4 +1994,20 @@ pub async fn music_cover_proxy(
         });
     }
     cover_response(&method, &ct, bytes, &etag)
+}
+
+pub async fn music_import_external_parse(
+    State(state): State<Arc<AppState>>,
+    body: axum::body::Bytes,
+) -> Response {
+    let val = match parse_json_body(&body, false) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let url = val.get("url").and_then(|v| v.as_str());
+    let text = val.get("text").and_then(|v| v.as_str());
+    match import_external::parse_external_import(&state.http_client, url, text).await {
+        Ok(res) => Json(res).into_response(),
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
 }

@@ -381,11 +381,26 @@ export function createYaMusicPlayerUI({
     );
   }
 
+  let lastElapsedText = '';
+  let lastDurationText = '';
+  let lastBufferSig = '';
+  let lastSyncedState = null;
+
   function updateBufferProgress() {
     const buffered = engine.mirroring ? undefined : engine.bufferedRanges || engine.audio.buffered;
     const duration = engine.duration;
+    const contiguous = buffered?.length === 1 && buffered.start(0) === 0 && duration > 0;
+    const endPct = contiguous ? Math.round((1000 * buffered.end(0)) / duration) / 10 : 0;
+    const sig = contiguous
+      ? `c:${endPct}`
+      : buffered && duration > 0
+        ? `m:${buffered.length}:${duration}`
+        : 'e';
+    if (sig === lastBufferSig && !dialogEl.open) return;
+    lastBufferSig = sig;
+
     const stops = ['var(--ym-range-track) 0%'];
-    if (buffered && duration > 0) {
+    if (!contiguous && buffered && duration > 0) {
       for (let index = 0; index < buffered.length; index++) {
         const start = Math.min(100, (buffered.start(index) / duration) * 100);
         const end = Math.min(100, (buffered.end(index) / duration) * 100);
@@ -395,15 +410,15 @@ export function createYaMusicPlayerUI({
       }
     }
     stops.push('var(--ym-range-track) 100%');
-    const contiguous = buffered?.length === 1 && buffered.start(0) === 0 && duration > 0;
     const layer = contiguous
       ? 'linear-gradient(to right, var(--range-buffer) 0 var(--buffer-end), var(--ym-range-track) var(--buffer-end) 100%)'
       : `linear-gradient(to right, ${stops.join(', ')})`;
-    for (const root of [barEl, dialogEl]) {
+    const roots = dialogEl.open ? [barEl, dialogEl] : [barEl];
+    const endVal = contiguous ? Math.min(100, endPct) + '%' : '0%';
+    for (const root of roots) {
       for (const input of root.querySelectorAll('[data-seek]')) {
-        const end = contiguous ? Math.min(100, (100 * buffered.end(0)) / duration) + '%' : '0%';
-        if (input.style.getPropertyValue('--buffer-end') !== end)
-          input.style.setProperty('--buffer-end', end);
+        if (input.style.getPropertyValue('--buffer-end') !== endVal)
+          input.style.setProperty('--buffer-end', endVal);
         if (input.style.getPropertyValue('--range-buffer-background') !== layer) {
           input.style.setProperty('--range-buffer-background', layer);
         }
@@ -494,20 +509,34 @@ export function createYaMusicPlayerUI({
   }
 
   function updateProgress() {
-    updateLyrics();
+    if (dialogEl.open) updateLyrics();
     updateBufferProgress();
     const pos = engine.seekPosition;
-    for (const root of [barEl, dialogEl]) {
+    const dur = engine.duration;
+    const elapsedText = formatTime(pos);
+    const durationText = formatTime(dur);
+    const elapsedChanged = elapsedText !== lastElapsedText;
+    const durationChanged = durationText !== lastDurationText;
+    lastElapsedText = elapsedText;
+    lastDurationText = durationText;
+
+    const roots = dialogEl.open ? [barEl, dialogEl] : [barEl];
+    for (const root of roots) {
       for (const el of root.querySelectorAll('[data-seek]')) {
-        el.max = String(engine.duration);
+        const maxStr = String(dur);
+        if (el.max !== maxStr) el.max = maxStr;
         if (!el.matches(':active')) el.value = String(pos);
         fillRange(el);
       }
-      for (const el of root.querySelectorAll('[data-elapsed]')) {
-        el.textContent = formatTime(pos);
+      if (elapsedChanged || dialogEl.open) {
+        for (const el of root.querySelectorAll('[data-elapsed]')) {
+          if (el.textContent !== elapsedText) el.textContent = elapsedText;
+        }
       }
-      for (const el of root.querySelectorAll('[data-duration]')) {
-        el.textContent = formatTime(engine.duration);
+      if (durationChanged || dialogEl.open) {
+        for (const el of root.querySelectorAll('[data-duration]')) {
+          if (el.textContent !== durationText) el.textContent = durationText;
+        }
       }
     }
   }
@@ -1257,9 +1286,12 @@ export function createYaMusicPlayerUI({
     updateOffsetUI(lyricLines.length > 0);
     updateReturnPill();
     if (!lyricLines.length) return;
-    dialogEl.querySelectorAll('.lyric-line').forEach((line) => {
-      line.disabled = !synchronized;
-    });
+    if (lastSyncedState !== synchronized) {
+      lastSyncedState = synchronized;
+      dialogEl.querySelectorAll('.lyric-line').forEach((line) => {
+        line.disabled = !synchronized;
+      });
+    }
     const index = synchronized ? activeLine(lyricLines, engine.seekPosition, lyricOffsetMs) : -1;
     if (index === activeLyric) return;
     const previous = activeLyric;
@@ -1298,6 +1330,96 @@ export function createYaMusicPlayerUI({
       .forEach((el) => el.classList.remove('is-selected'));
   }
 
+  function renderSanitizedAnnotationBody(ann) {
+    const rawHtml = typeof ann?.body_html === 'string' ? ann.body_html.trim() : '';
+    const extraImages = Array.isArray(ann?.images) ? ann.images.filter((u) => safeImage(u)) : [];
+    if (rawHtml) {
+      // Strictly re-sanitize via DOMParser so cached or third-party HTML can never execute scripts
+      const doc = new DOMParser().parseFromString(`<div>${rawHtml}</div>`, 'text/html');
+      const allowedTags = new Set([
+        'P',
+        'BR',
+        'STRONG',
+        'B',
+        'EM',
+        'I',
+        'BLOCKQUOTE',
+        'UL',
+        'OL',
+        'LI',
+        'A',
+        'FIGURE',
+        'IMG',
+      ]);
+      const seenImg = new Set();
+      const sanitizeNode = (node) => {
+        if (node.nodeType === 3) return escapeHtml(node.nodeValue || '');
+        if (node.nodeType !== 1) return '';
+        const tag = node.tagName.toUpperCase();
+        const kids = [...node.childNodes].map(sanitizeNode).join('');
+        if (!allowedTags.has(tag)) return kids;
+        if (tag === 'BR') return '<br />';
+        if (tag === 'IMG') {
+          const src = safeImage(node.getAttribute('src') || '');
+          if (!src) return '';
+          seenImg.add(src);
+          const alt = escapeHtml(node.getAttribute('alt') || '');
+          return `<img src="${escapeHtml(src)}" alt="${alt}" loading="lazy" decoding="async" referrerpolicy="no-referrer" data-action="genius-image-zoom" data-src="${escapeHtml(src)}" />`;
+        }
+        if (tag === 'FIGURE') {
+          return kids.trim() ? `<figure class="genius-ann-media">${kids}</figure>` : '';
+        }
+        if (tag === 'A') {
+          const href = safeImage(node.getAttribute('href') || node.getAttribute('data-url') || '');
+          if (!href) return kids;
+          const isEmbed = node.classList.contains('genius-ann-embed-link');
+          return `<a class="${isEmbed ? 'genius-ann-embed-link' : 'genius-ann-link'}" href="${escapeHtml(href)}" data-action="open-genius-url" data-url="${escapeHtml(href)}" rel="noopener noreferrer">${kids || escapeHtml(href)}</a>`;
+        }
+        const lower = tag.toLowerCase();
+        return kids.trim() ? `<${lower}>${kids}</${lower}>` : '';
+      };
+      let out = [...(doc.body.firstElementChild?.childNodes || [])].map(sanitizeNode).join('');
+      const missingImgs = extraImages.filter((u) => !seenImg.has(u));
+      if (missingImgs.length) {
+        out += missingImgs
+          .map(
+            (u) =>
+              `<figure class="genius-ann-media"><img src="${escapeHtml(u)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" data-action="genius-image-zoom" data-src="${escapeHtml(u)}" /></figure>`,
+          )
+          .join('');
+      }
+      if (out.trim()) return out;
+    }
+    const paragraphs = String(ann?.body || '')
+      .split(/\n{2,}/)
+      .map((p) => p.trim())
+      .filter(Boolean)
+      .map((p) => `<p>${escapeHtml(p).replace(/\n/g, '<br />')}</p>`)
+      .join('');
+    const imgsHtml = extraImages
+      .map(
+        (u) =>
+          `<figure class="genius-ann-media"><img src="${escapeHtml(u)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" data-action="genius-image-zoom" data-src="${escapeHtml(u)}" /></figure>`,
+      )
+      .join('');
+    return (paragraphs || (ann?.body ? `<p>${escapeHtml(ann.body)}</p>` : '')) + imgsHtml;
+  }
+
+  function openGeniusImageLightbox(src) {
+    const clean = safeImage(src);
+    if (!clean) return;
+    dialogEl.querySelector('.genius-lightbox')?.remove();
+    const box = document.createElement('div');
+    box.className = 'genius-lightbox';
+    box.innerHTML = `<button type="button" class="icon-button genius-lightbox-close" data-action="close-genius-lightbox" aria-label="Закрыть фото">${iconMarkup('x')}</button><img src="${escapeHtml(clean)}" alt="" referrerpolicy="no-referrer" />`;
+    box.addEventListener('click', (e) => {
+      if (e.target === box || e.target.closest('[data-action="close-genius-lightbox"]')) {
+        box.remove();
+      }
+    });
+    dialogEl.append(box);
+  }
+
   function openGeniusAnnotation(referentId) {
     const rid = String(referentId || '');
     if (!rid || rid === activeReferentId) {
@@ -1305,7 +1427,7 @@ export function createYaMusicPlayerUI({
       return;
     }
     const ann = geniusData?.annotations?.[rid];
-    if (!ann || !ann.body) {
+    if (!ann || (!ann.body && !ann.body_html && !(ann.images && ann.images.length))) {
       closeGeniusAnnotation();
       return;
     }
@@ -1316,19 +1438,22 @@ export function createYaMusicPlayerUI({
     dialogEl.querySelectorAll('.genius-line.has-annotation').forEach((el) => {
       el.classList.toggle('is-selected', el.dataset.referentId === rid);
     });
-    const paragraphs = String(ann.body)
-      .split(/\n{2,}/)
-      .map((p) => p.trim())
-      .filter(Boolean)
-      .map((p) => `<p>${escapeHtml(p).replace(/\n/g, '<br />')}</p>`)
-      .join('');
+    const contentHtml = renderSanitizedAnnotationBody(ann);
+    const votesNum = Number(ann.votes || 0);
+    const votesPill =
+      votesNum > 0 ? `<span class="genius-annotation-votes">+${votesNum}</span>` : '';
     card.innerHTML = `
       <header class="genius-annotation-header">
-        <span class="genius-annotation-badge">${ann.verified ? 'Проверено артистом · Genius' : 'Аннотация · Genius'}</span>
+        <div class="genius-annotation-meta">
+          <span class="genius-annotation-badge${ann.verified ? ' is-verified' : ''}">${iconMarkup(ann.verified ? 'check' : 'sparkles')}${ann.verified ? 'Проверено артистом' : 'Разбор Genius'}</span>
+          ${votesPill}
+        </div>
         <button type="button" class="icon-button genius-annotation-close" data-action="close-genius-annotation" aria-label="Закрыть аннотацию">${iconMarkup('x')}</button>
       </header>
-      ${ann.fragment ? `<blockquote class="genius-annotation-quote">${escapeHtml(ann.fragment)}</blockquote>` : ''}
-      <div class="genius-annotation-text">${paragraphs || `<p>${escapeHtml(ann.body)}</p>`}</div>`;
+      <div class="genius-annotation-scroll">
+        ${ann.fragment ? `<blockquote class="genius-annotation-quote">${escapeHtml(ann.fragment)}</blockquote>` : ''}
+        <div class="genius-annotation-text">${contentHtml}</div>
+      </div>`;
     card.hidden = false;
     body.classList.add('has-annotation-open');
   }
@@ -1371,7 +1496,10 @@ export function createYaMusicPlayerUI({
           return `<div class="genius-section-header">${escapeHtml(text)}</div>`;
         }
         const rid = line.referent_id ? String(line.referent_id) : '';
-        const hasAnn = Boolean(rid && annotations[rid]?.body);
+        const annObj = rid ? annotations[rid] : null;
+        const hasAnn = Boolean(
+          annObj && (annObj.body || annObj.body_html || (annObj.images && annObj.images.length)),
+        );
         if (hasAnn) {
           return `<button type="button" class="genius-line has-annotation" data-action="genius-annotation" data-referent-id="${escapeHtml(rid)}"><span>${escapeHtml(text)}</span></button>`;
         }
@@ -2071,15 +2199,21 @@ export function createYaMusicPlayerUI({
         selectLyricsTab(target.dataset.tab || 'synced');
       } else if (action === 'genius-annotation') {
         openGeniusAnnotation(target.dataset.referentId || '');
+      } else if (action === 'genius-image-zoom') {
+        openGeniusImageLightbox(target.dataset.src || target.getAttribute('src') || '');
       } else if (action === 'close-genius-annotation') {
         closeGeniusAnnotation();
       } else if (action === 'retry-genius') {
         void loadGenius(true);
       } else if (action === 'open-genius-url') {
-        const gUrl = target.dataset.url || '';
+        event.preventDefault();
+        const gUrl = target.dataset.url || target.getAttribute('href') || '';
         if (gUrl) {
-          if (window.desktop?.openSource) void window.desktop.openSource(gUrl);
-          else window.open(gUrl, '_blank', 'noopener');
+          if (window.desktop?.openSource) {
+            void window.desktop.openSource(gUrl).catch(() => window.open(gUrl, '_blank', 'noopener'));
+          } else {
+            window.open(gUrl, '_blank', 'noopener');
+          }
         }
       } else if (action === 'lyrics-offset') {
         const delta = Number(target.dataset.delta) || 0;

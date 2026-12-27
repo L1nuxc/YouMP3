@@ -288,6 +288,10 @@ export function createMusicDb(downloadsDir, mode = 'listener') {
 
     CREATE INDEX IF NOT EXISTS idx_tracks_fav ON tracks(is_favorite, added_at DESC);
     CREATE INDEX IF NOT EXISTS idx_play_history_at ON play_history(played_at DESC, id DESC);
+    INSERT OR IGNORE INTO taste_artists (artist_id, name, picture_url, position, added_at)
+      SELECT artist_id, name, picture_url, 0, followed_at FROM followed_artists;
+    INSERT OR IGNORE INTO followed_artists (artist_id, name, picture_url, followed_at)
+      SELECT artist_id, name, picture_url, added_at FROM taste_artists;
     CREATE INDEX IF NOT EXISTS idx_playlist_tracks_pos ON playlist_tracks(playlist_id, position ASC);
     CREATE INDEX IF NOT EXISTS idx_audio_cache_lru ON audio_cache(pinned, last_accessed_at ASC);
     CREATE INDEX IF NOT EXISTS idx_album_tracks_order ON album_tracks(album_id, disc_number ASC, track_position ASC);
@@ -883,6 +887,15 @@ export function createMusicDb(downloadsDir, mode = 'listener') {
     );
     const now = Number(artist?.followed_at || Date.now());
     stmtUpsertFollowedArtist.run(artistId, name, pictureUrl, now);
+    sqlite
+      .prepare(
+        `INSERT INTO taste_artists (artist_id, name, picture_url, position, added_at)
+         VALUES (?, ?, ?, (SELECT COALESCE(MAX(position) + 1, 0) FROM taste_artists), ?)
+         ON CONFLICT(artist_id) DO UPDATE SET
+           name = excluded.name,
+           picture_url = CASE WHEN excluded.picture_url != '' THEN excluded.picture_url ELSE taste_artists.picture_url END`,
+      )
+      .run(artistId, name, pictureUrl, now);
     stmtClearTombstone.run(`followedArtists:${artistId}`);
     return { artist_id: artistId, name, picture_url: pictureUrl, followed_at: now };
   }
@@ -890,6 +903,7 @@ export function createMusicDb(downloadsDir, mode = 'listener') {
   function unfollowArtist(artistId) {
     const aid = Number(artistId);
     const info = stmtDeleteFollowedArtist.run(aid);
+    sqlite.prepare('DELETE FROM taste_artists WHERE artist_id = ?').run(aid);
     if (info.changes > 0) {
       stmtRecordTombstone.run(`followedArtists:${aid}`, 'followedArtists', String(aid), Date.now());
     }
@@ -1460,6 +1474,10 @@ export function createMusicDb(downloadsDir, mode = 'listener') {
     const saved = [];
     const seen = new Set();
     runTransaction(() => {
+      const prevFollowed = sqlite
+        .prepare('SELECT artist_id FROM followed_artists')
+        .all()
+        .map((r) => Number(r.artist_id));
       sqlite.prepare('DELETE FROM taste_artists').run();
       const ins = sqlite.prepare(
         'INSERT INTO taste_artists (artist_id, name, picture_url, position, added_at) VALUES (?, ?, ?, ?, ?)',
@@ -1471,8 +1489,16 @@ export function createMusicDb(downloadsDir, mode = 'listener') {
         const name = String(a?.name || '').trim() || `Artist #${id}`;
         const pic = String(a?.picture_url || '').trim();
         ins.run(id, name, pic, pos, now);
+        stmtUpsertFollowedArtist.run(id, name, pic, now);
+        stmtClearTombstone.run(`followedArtists:${id}`);
         saved.push({ id, name, picture_url: pic, position: pos });
       });
+      for (const oldId of prevFollowed) {
+        if (!seen.has(oldId)) {
+          stmtDeleteFollowedArtist.run(oldId);
+          stmtRecordTombstone.run(`followedArtists:${oldId}`, 'followedArtists', String(oldId), now);
+        }
+      }
     });
     return saved;
   }

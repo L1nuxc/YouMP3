@@ -1,12 +1,84 @@
 const LRCLIB_BASE = 'https://lrclib.net/api';
 const GENIUS_API_BASE = 'https://api.genius.com';
 const GENIUS_WEB_API_BASE = 'https://genius.com/api';
-const USER_AGENT = 'YouMP3/1.0.4 (local desktop music player)';
+const USER_AGENT = 'YouMP3/1.0.5 (local desktop music player)';
 const BROWSER_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const NOT_FOUND_TTL_MS = 24 * 60 * 60 * 1000;
 const GENIUS_FOUND_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const TIMEOUT_MS = 8000;
+
+const JUNK_LINE_RE =
+  /^(?:\d+\s+Contributors?.*|Translations?.*|See\s+.*\s+Live.*|Get tickets.*|You might also like.*|\d*Embed)$/i;
+const CLEAN_TITLE_RE =
+  /\s*(?:\(|\[)(?:feat\.?|ft\.?|prod\.?|with|official|video|audio|lyrics|visualizer|slowed|sped up|remix|explicit|clean|deluxe|remaster(?:ed)?|version)[^)\]]*(?:\)|\])/gi;
+
+function escapeHtmlText(s) {
+  return String(s || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function safeHttpUrl(raw) {
+  const t = String(raw || '').trim();
+  if (!t) return '';
+  const full = t.startsWith('//') ? `https:${t}` : t.startsWith('/') ? `https://genius.com${t}` : t;
+  try {
+    const u = new URL(full);
+    return u.protocol === 'https:' || u.protocol === 'http:' ? u.href : '';
+  } catch {
+    return '';
+  }
+}
+
+export function geniusDomToSafeHtml(node) {
+  const images = [];
+  const walk = (n, depth = 0) => {
+    if (!n || depth > 24) return '';
+    if (typeof n === 'string') return escapeHtmlText(n);
+    if (typeof n !== 'object') return '';
+    const tag = String(n.tag || '').toLowerCase();
+    const attrs = n.attributes && typeof n.attributes === 'object' ? n.attributes : {};
+    const children = Array.isArray(n.children) ? n.children : [];
+    const renderChildren = () => children.map((c) => walk(c, depth + 1)).join('');
+    if (!tag || tag === 'root' || tag === 'div' || tag === 'span') return renderChildren();
+    if (tag === 'br') return '<br />';
+    if (tag === 'img') {
+      const url = safeHttpUrl(attrs.src || attrs['data-src']);
+      if (!url) return '';
+      if (!images.includes(url) && images.length < 12) images.push(url);
+      return `<figure class="genius-ann-media"><img src="${escapeHtmlText(url)}" alt="${escapeHtmlText(attrs.alt || '')}" loading="lazy" decoding="async" referrerpolicy="no-referrer" /></figure>`;
+    }
+    if (tag === 'a') {
+      const url = safeHttpUrl(attrs.href);
+      const inner = renderChildren();
+      if (!url) return inner;
+      const safe = escapeHtmlText(url);
+      return `<a class="genius-ann-link" href="${safe}" data-action="open-genius-url" data-url="${safe}" rel="noopener noreferrer">${inner.trim() ? inner : safe}</a>`;
+    }
+    if (tag === 'iframe') {
+      const url = safeHttpUrl(attrs.src);
+      if (!url) return '';
+      const label =
+        url.includes('youtube') || url.includes('youtu.be')
+          ? 'Смотреть видео на YouTube'
+          : url.includes('soundcloud')
+            ? 'Слушать на SoundCloud'
+            : 'Открыть встроенный материал';
+      const safe = escapeHtmlText(url);
+      return `<p><a class="genius-ann-embed-link" href="${safe}" data-action="open-genius-url" data-url="${safe}" rel="noopener noreferrer">${label} ↗</a></p>`;
+    }
+    if (['p', 'blockquote', 'strong', 'b', 'em', 'i', 'ul', 'ol', 'li'].includes(tag)) {
+      const inner = renderChildren();
+      return inner.trim() ? `<${tag}>${inner}</${tag}>` : '';
+    }
+    return renderChildren();
+  };
+  return { body_html: walk(node).trim(), images };
+}
 
 function decodeEntities(s) {
   return String(s || '')
@@ -15,21 +87,69 @@ function decodeEntities(s) {
     .replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"')
     .replace(/&#x27;|&#39;|&apos;/g, "'")
-    .replace(/&nbsp;/g, ' ');
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&#x200b;|\u200b/gi, '');
+}
+
+function findBalancedDivEnd(html, contentStart) {
+  const tokenRe = /<\s*(\/?)\s*div\b[^>]*>/gi;
+  tokenRe.lastIndex = contentStart;
+  let depth = 1;
+  let m;
+  while ((m = tokenRe.exec(html)) !== null) {
+    const isClose = m[1] === '/';
+    const isSelf = m[0].endsWith('/>');
+    if (isClose) {
+      depth--;
+      if (depth === 0) return m.index;
+    } else if (!isSelf) {
+      depth++;
+    }
+  }
+  return html.length;
+}
+
+function stripExcludedDivs(input) {
+  let cur = String(input || '').replace(
+    /<(?:script|style|svg|noscript)\b[^>]*>[\s\S]*?<\/(?:script|style|svg|noscript)>/gi,
+    '',
+  );
+  const exclRe =
+    /<div\b[^>]*(?:data-exclude-from-selection\s*=\s*["']true["']|class\s*=\s*["'][^"']*LyricsHeader[^"']*["'])[^>]*>/i;
+  for (let i = 0; i < 32; i++) {
+    const m = exclRe.exec(cur);
+    if (!m) break;
+    const innerEnd = findBalancedDivEnd(cur, m.index + m[0].length);
+    const closeGt = cur.indexOf('>', innerEnd);
+    const endPos = closeGt >= 0 ? closeGt + 1 : cur.length;
+    cur = cur.slice(0, m.index) + cur.slice(endPos);
+  }
+  return cur;
+}
+
+function extractLyricsContainers(html) {
+  const containers = [];
+  const openRe = /<div\b[^>]*data-lyrics-container\s*=\s*["']true["'][^>]*>/gi;
+  let m;
+  while ((m = openRe.exec(html)) !== null) {
+    const start = m.index + m[0].length;
+    const end = findBalancedDivEnd(html, start);
+    containers.push(html.slice(start, end));
+    openRe.lastIndex = Math.min(html.length, end + 6);
+  }
+  return containers;
 }
 
 export function parseGeniusLyricsHtml(html) {
   const raw = String(html || '');
-  const containers = [];
-  const cRe = /<div[^>]*data-lyrics-container=["']true["'][^>]*>([\s\S]*?)<\/div>/gi;
-  let m;
-  while ((m = cRe.exec(raw)) !== null) containers.push(m[1]);
+  const containers = extractLyricsContainers(raw);
   if (!containers.length && !raw.includes('<html') && raw.trim()) containers.push(raw);
 
   const lines = [];
   const linkRe =
     /<a[^>]*href=["'](?:\/|https:\/\/genius\.com\/)(\d+)\/[^"']*["'][^>]*>([\s\S]*?)<\/a>/gi;
-  for (const block of containers) {
+  for (const rawBlock of containers) {
+    const block = stripExcludedDivs(rawBlock);
     let cursor = 0;
     const segments = [];
     let lm;
@@ -44,14 +164,21 @@ export function parseGeniusLyricsHtml(html) {
     let curText = '';
     let curRef = null;
     const flush = () => {
-      const trimmed = curText.trim();
-      const isHeader = /^\[[^\]]+\]$/.test(trimmed);
-      lines.push({ text: trimmed, is_header: isHeader, referent_id: isHeader ? null : curRef });
+      const trimmed = curText.replace(/\s+/g, ' ').trim();
+      if (trimmed && !JUNK_LINE_RE.test(trimmed)) {
+        const isHeader = /^\[[^\]]+\]$/.test(trimmed);
+        lines.push({ text: trimmed, is_header: isHeader, referent_id: isHeader ? null : curRef });
+      }
       curText = '';
       curRef = null;
     };
     for (const [rid, chunk] of segments) {
-      const clean = decodeEntities(chunk.replace(/<br\s*\/?>/gi, '\n').replace(/<[^>]+>/g, ''));
+      const clean = decodeEntities(
+        chunk
+          .replace(/<br\s*\/?>/gi, '\n')
+          .replace(/<\/(?:div|p)>/gi, '\n')
+          .replace(/<[^>]+>/g, ''),
+      );
       const parts = clean.split('\n');
       parts.forEach((p, idx) => {
         if (idx > 0) flush();
@@ -109,10 +236,15 @@ function parseReferents(val) {
     const id = item?.id;
     const ann = item?.annotations?.[0];
     const body = String(ann?.body?.plain || '').trim();
-    if (!id || !body) continue;
+    const { body_html, images } = ann?.body?.dom
+      ? geniusDomToSafeHtml(ann.body.dom)
+      : { body_html: '', images: [] };
+    if (!id || (!body && !body_html && !images.length)) continue;
     out[String(id)] = {
       fragment: String(item.fragment || '').trim(),
       body,
+      ...(body_html ? { body_html } : {}),
+      ...(images.length ? { images } : {}),
       verified: Boolean(ann.verified),
       votes: Number(ann.votes_total || 0),
     };
@@ -205,7 +337,7 @@ export async function getGenius(db, track, { apiToken = '', force = false } = {}
           headers,
           signal: AbortSignal.timeout(7000),
         }).catch(() => null),
-        fetch(`${base}/referents?song_id=${songId}&text_format=plain&per_page=50`, {
+        fetch(`${base}/referents?song_id=${songId}&text_format=dom,plain&per_page=50`, {
           headers,
           signal: AbortSignal.timeout(7000),
         }).catch(() => null),

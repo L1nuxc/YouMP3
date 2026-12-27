@@ -3,8 +3,9 @@ pub mod stream_source;
 
 use crate::audio::stream_source::SharedAudioStream;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use once_cell::sync::Lazy;
 use parking_lot::Mutex;
-use rustfft::{num_complex::Complex, FftPlanner};
+use rustfft::{num_complex::Complex, Fft, FftPlanner};
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::fs::File;
@@ -23,8 +24,22 @@ use symphonia::core::units::Time;
 
 const FFT_SIZE: usize = 1024;
 const FFT_RING_LEN: usize = 2048;
-/// Lookahead decoded PCM buffer per deck (~2.5 s of stereo @ 48 kHz ≈ 1 MB).
-const DECK_PCM_CAP_SAMPLES: usize = 48000 * 2 * 5 / 2;
+/// Lookahead decoded PCM buffer per deck (~4 s of stereo @ 48 kHz ≈ 1.5 MB) to absorb UI/CPU spikes cleanly.
+const DECK_PCM_CAP_SAMPLES: usize = 48000 * 2 * 4;
+
+static CACHED_FFT: Lazy<Arc<dyn Fft<f32>>> = Lazy::new(|| {
+    let mut planner = FftPlanner::<f32>::new();
+    planner.plan_fft_forward(FFT_SIZE)
+});
+
+static HANN_WINDOW: Lazy<[f32; FFT_SIZE]> = Lazy::new(|| {
+    let mut win = [0.0f32; FFT_SIZE];
+    for (i, slot) in win.iter_mut().enumerate() {
+        *slot = 0.5
+            * (1.0 - (2.0 * std::f32::consts::PI * i as f32 / (FFT_SIZE - 1) as f32).cos());
+    }
+    win
+});
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct SpectrumSnapshot {
@@ -521,13 +536,11 @@ impl NativeAudioEngine {
     }
 
     fn compute_spectrum(&self, samples: &[f32; FFT_SIZE], sample_rate: u32) -> SpectrumSnapshot {
-        let mut planner = FftPlanner::<f32>::new();
-        let fft = planner.plan_fft_forward(FFT_SIZE);
+        let fft = &*CACHED_FFT;
+        let window = &*HANN_WINDOW;
         let mut buf = [Complex::new(0.0f32, 0.0f32); FFT_SIZE];
-        for (i, &s) in samples.iter().enumerate() {
-            let w = 0.5
-                * (1.0 - (2.0 * std::f32::consts::PI * i as f32 / (FFT_SIZE - 1) as f32).cos());
-            buf[i] = Complex::new(s * w, 0.0);
+        for i in 0..FFT_SIZE {
+            buf[i] = Complex::new(samples[i] * window[i], 0.0);
         }
         fft.process(&mut buf);
 
@@ -741,6 +754,9 @@ fn spawn_decode_thread(deck: Arc<DeckBuffer>, source: DeckSource) {
 
             let dst_rate = deck.output_rate as f64;
             let mut sample_buf: Option<SampleBuffer<f32>> = None;
+            let mut stereo_l: Vec<f32> = Vec::with_capacity(2048);
+            let mut stereo_r: Vec<f32> = Vec::with_capacity(2048);
+            let mut out_chunk: Vec<f32> = Vec::with_capacity(4096);
             let mut src_pos: f64 = 0.0;
             let mut prev_l = 0.0f32;
             let mut prev_r = 0.0f32;
@@ -858,9 +874,9 @@ fn spawn_decode_thread(deck: Arc<DeckBuffer>, source: DeckSource) {
                 buf.copy_interleaved_ref(decoded);
                 let interleaved = buf.samples();
 
-                // Extract stereo source frames
-                let mut stereo_l = Vec::with_capacity(frames);
-                let mut stereo_r = Vec::with_capacity(frames);
+                // Extract stereo source frames (reusing buffers to avoid per-packet allocations)
+                stereo_l.clear();
+                stereo_r.clear();
                 for frame in interleaved.chunks_exact(ch) {
                     let l = if frame[0].is_finite() { frame[0] } else { 0.0 };
                     let r = if ch >= 2 {
@@ -873,7 +889,7 @@ fn spawn_decode_thread(deck: Arc<DeckBuffer>, source: DeckSource) {
                 }
 
                 // Resample to WASAPI output sample rate and push into deck PCM queue
-                let mut out_chunk = Vec::with_capacity(((frames as f64 * dst_rate / src_rate) as usize + 8) * 2);
+                out_chunk.clear();
                 if (src_rate - dst_rate).abs() < 1.0 {
                     for i in 0..frames {
                         out_chunk.push(stereo_l[i]);
@@ -910,7 +926,7 @@ fn spawn_decode_thread(deck: Arc<DeckBuffer>, source: DeckSource) {
                     let pending = deck.seek_req.lock();
                     if pending.is_some() { continue; }
                     let mut q = deck.pcm.lock();
-                    q.extend(out_chunk);
+                    q.extend(out_chunk.iter().copied());
                     if !deck.ready.load(Ordering::Relaxed) {
                         deck.ready.store(true, Ordering::SeqCst);
                     }

@@ -315,6 +315,7 @@ pub struct WaveParams {
     pub session_liked_artists: Vec<i64>,
     pub session_skipped_artists: Vec<i64>,
     pub seed_artist_id: Option<i64>,
+    pub seed_playlist_id: Option<String>,
     pub sources: WaveSources,
 }
 
@@ -376,6 +377,10 @@ impl WaveParams {
             .get("seed_artist")
             .and_then(|s| s.trim().parse::<i64>().ok())
             .filter(|&n| n > 0);
+        let seed_playlist_id = params
+            .get("seed_playlist")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
 
         let session_id = params
             .get("session")
@@ -397,6 +402,7 @@ impl WaveParams {
             session_liked_artists: parse_id_list("session_liked"),
             session_skipped_artists: parse_id_list("session_skipped"),
             seed_artist_id,
+            seed_playlist_id,
             sources,
         }
     }
@@ -1571,6 +1577,43 @@ pub async fn generate_personal_wave(
         .filter(|a| a.id > 0 && !disliked_artists.contains(&a.id))
         .cloned()
         .collect();
+
+    if let Some(ref pl_id) = params.seed_playlist_id {
+        if let Some(pl) = db.get_playlists().into_iter().find(|p| p.id == *pl_id) {
+            let mut pl_counts: HashMap<i64, (String, i64)> = HashMap::new();
+            for t in &pl.tracks {
+                if t.artist_id > 0 && !disliked_artists.contains(&t.artist_id) {
+                    pl_counts
+                        .entry(t.artist_id)
+                        .and_modify(|e| {
+                            e.1 += 12;
+                            if e.0.is_empty() && !t.artist.is_empty() {
+                                e.0 = t.artist.clone();
+                            }
+                        })
+                        .or_insert_with(|| (t.artist.clone(), 16));
+                }
+                for c in &t.contributors {
+                    if c.id > 0 && c.id != t.artist_id && !disliked_artists.contains(&c.id) {
+                        pl_counts
+                            .entry(c.id)
+                            .and_modify(|e| {
+                                e.1 += 6;
+                            })
+                            .or_insert_with(|| (c.name.clone(), 8));
+                    }
+                }
+            }
+            if !pl_counts.is_empty() {
+                let mut pl_seeds: Vec<SeedArtist> = pl_counts
+                    .into_iter()
+                    .map(|(id, (name, weight))| SeedArtist { id, name, weight })
+                    .collect();
+                pl_seeds.sort_by(|a, b| b.weight.cmp(&a.weight));
+                base_seeds = pl_seeds;
+            }
+        }
+    }
 
     if let Some(anchor_id) = params.seed_artist_id {
         if !disliked_artists.contains(&anchor_id) {

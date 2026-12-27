@@ -1,6 +1,7 @@
 pub mod analyzer;
 pub mod catalog;
 pub mod firebase_sync;
+pub mod import_external;
 pub mod jobs;
 pub mod lyrics;
 pub mod prewarm;

@@ -316,8 +316,8 @@ async fn resolve_deck_source(
     // Never let a configured media proxy intercept loopback playback. Bound the
     // header wait separately from the transfer of a long track.
     let client = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
-        .read_timeout(Duration::from_secs(30)).build().map_err(|e| e.to_string())?;
-    let resp = tokio::time::timeout(Duration::from_secs(12), client.get(local_url).send())
+        .read_timeout(Duration::from_secs(60)).build().map_err(|e| e.to_string())?;
+    let resp = tokio::time::timeout(Duration::from_secs(20), client.get(local_url).send())
         .await.map_err(|_| "Audio stream timeout".to_string())?.map_err(|e| e.to_string())?;
     if !resp.status().is_success() {
         return Err(format!("Audio stream HTTP {}", resp.status().as_u16()));
@@ -916,27 +916,80 @@ pub async fn fetch_genius_page(
   const sendChunks = async (payload) => {{
     const text = JSON.stringify(payload);
     const enc = encodeURIComponent(text);
-    const size = 16000;
+    const size = 9000;
     const total = Math.max(1, Math.ceil(enc.length / size));
     for (let i = 0; i < total; i++) {{
       const slice = enc.slice(i * size, (i + 1) * size);
       location.href = 'https://genius-result.yoump3.invalid/chunk?i=' + i + '&n=' + total + '&d=' + slice;
-      await new Promise((r) => setTimeout(r, 15));
+      await new Promise((r) => setTimeout(r, 24));
     }}
     location.href = 'https://genius-result.yoump3.invalid/done';
   }};
+  const escHtml = (s) => String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+  const safeUrl = (raw) => {{
+    const t = String(raw || '').trim();
+    if (!t) return '';
+    const full = t.startsWith('//') ? 'https:' + t : t.startsWith('/') ? 'https://genius.com' + t : t;
+    try {{
+      const u = new URL(full);
+      return (u.protocol === 'https:' || u.protocol === 'http:') ? u.href : '';
+    }} catch {{ return ''; }}
+  }};
+  const domToSafeHtml = (root) => {{
+    const images = [];
+    const walk = (n, d = 0) => {{
+      if (!n || d > 24) return '';
+      if (typeof n === 'string') return escHtml(n);
+      if (typeof n !== 'object') return '';
+      const tag = String(n.tag || '').toLowerCase();
+      const attrs = n.attributes && typeof n.attributes === 'object' ? n.attributes : {{}};
+      const ch = Array.isArray(n.children) ? n.children : [];
+      const kids = () => ch.map((c) => walk(c, d + 1)).join('');
+      if (!tag || tag === 'root' || tag === 'div' || tag === 'span') return kids();
+      if (tag === 'br') return '<br />';
+      if (tag === 'img') {{
+        const url = safeUrl(attrs.src || attrs['data-src']);
+        if (!url) return '';
+        if (!images.includes(url) && images.length < 12) images.push(url);
+        return '<figure class="genius-ann-media"><img src="' + escHtml(url) + '" alt="' + escHtml(attrs.alt || '') + '" loading="lazy" decoding="async" referrerpolicy="no-referrer" /></figure>';
+      }}
+      if (tag === 'a') {{
+        const url = safeUrl(attrs.href);
+        const inner = kids();
+        if (!url) return inner;
+        const s = escHtml(url);
+        return '<a class="genius-ann-link" href="' + s + '" data-action="open-genius-url" data-url="' + s + '" rel="noopener noreferrer">' + (inner.trim() ? inner : s) + '</a>';
+      }}
+      if (tag === 'iframe') {{
+        const url = safeUrl(attrs.src);
+        if (!url) return '';
+        const label = (url.includes('youtube') || url.includes('youtu.be')) ? 'Смотреть видео на YouTube' : 'Открыть встроенный материал';
+        const s = escHtml(url);
+        return '<p><a class="genius-ann-embed-link" href="' + s + '" data-action="open-genius-url" data-url="' + s + '" rel="noopener noreferrer">' + label + ' ↗</a></p>';
+      }}
+      if (['p','blockquote','strong','b','em','i','ul','ol','li'].includes(tag)) {{
+        const inner = kids();
+        return inner.trim() ? '<' + tag + '>' + inner + '</' + tag + '>' : '';
+      }}
+      return kids();
+    }};
+    return {{ body_html: walk(root).trim(), images }};
+  }};
+  const junkRe = /^(?:\d+\s+Contributors?.*|Translations?.*|See\s+.*\s+Live.*|Get tickets.*|You might also like.*|\d*Embed)$/i;
   const extractLinesFromDoc = (doc) => {{
-    const containers = Array.from(doc.querySelectorAll('[data-lyrics-container="true"]'));
+    let containers = Array.from(doc.querySelectorAll('[data-lyrics-container="true"]'));
+    if (!containers.length) containers = Array.from(doc.querySelectorAll('[class*="Lyrics__Container"], .lyrics'));
     const lines = [];
     for (const orig of containers) {{
       const clone = orig.cloneNode(true);
-      clone.querySelectorAll('[data-exclude-from-selection="true"], script, style, svg').forEach((n) => n.remove());
+      clone.querySelectorAll('[data-exclude-from-selection="true"], [class*="LyricsHeader"], script, style, svg, noscript').forEach((n) => n.remove());
       let curText = '';
       let curRef = null;
       const flush = () => {{
-        const t = curText.replace(/\u00a0/g, ' ').replace(/[ \t]+/g, ' ').trim();
-        if (t) {{
-          lines.push({{ text: t, is_header: /^\[[^\]]+\]$/.test(t), referent_id: curRef }});
+        const t = curText.replace(/\u00a0/g, ' ').replace(/\u200b/g, '').replace(/[ \t]+/g, ' ').trim();
+        if (t && !junkRe.test(t)) {{
+          const isHeader = /^\[[^\]]+\]$/.test(t);
+          lines.push({{ text: t, is_header: isHeader, referent_id: isHeader ? null : curRef }});
         }}
         curText = '';
         curRef = null;
@@ -974,6 +1027,15 @@ pub async fn fetch_genius_page(
     }}
     return lines;
   }};
+  const waitForLyrics = async (maxMs = 4500) => {{
+    const started = Date.now();
+    while (Date.now() - started < maxMs) {{
+      const found = extractLinesFromDoc(document);
+      if (found.length) return found;
+      await new Promise((r) => setTimeout(r, 220));
+    }}
+    return extractLinesFromDoc(document);
+  }};
   const run = async () => {{
     try {{
       const titleLow = (document.title || '').toLowerCase();
@@ -983,32 +1045,38 @@ pub async fn fetch_genius_page(
       let songTitle = String(CFG.title || '');
       let songArtist = String(CFG.artist || '');
       if (!songId && CFG.query) {{
-        const sr = await fetch('/api/search/multi?per_page=5&q=' + encodeURIComponent(CFG.query), {{ credentials: 'include' }});
-        if (sr.ok) {{
-          const sj = await sr.json();
+        const queries = [CFG.query, CFG.title].filter((q, idx, arr) => q && arr.indexOf(q) === idx);
+        for (const q of queries) {{
+          const sr = await fetch('/api/search/multi?per_page=5&q=' + encodeURIComponent(q), {{ credentials: 'include' }}).catch(() => null);
+          if (!sr || !sr.ok) continue;
+          const sj = await sr.json().catch(() => null);
           const sections = sj?.response?.sections || [];
-          const songSec = sections.find((s) => s.type === 'song') || sections.find((s) => s.type === 'top_hit');
-          const hits = (songSec?.hits || []).filter((h) => h.type === 'song' && h.result);
+          const hits = sections
+            .filter((s) => s.type === 'song' || s.type === 'top_hit')
+            .flatMap((s) => s.hits || [])
+            .filter((h) => h.type === 'song' && h.result);
           const norm = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9а-яё]+/gi, ' ').trim();
           const wantT = norm(CFG.title);
           const wantA = norm(CFG.artist);
-          let best = hits[0]?.result || null;
+          let best = null;
           let bestScore = -1;
           for (const h of hits) {{
             const r = h.result;
             let sc = 0;
             const rt = norm(r.title);
             const ra = norm(r.primary_artist?.name);
-            if (wantT && rt === wantT) sc += 10;
-            else if (wantT && (rt.includes(wantT) || wantT.includes(rt))) sc += 5;
+            if (wantT && rt === wantT) sc += 12;
+            else if (wantT && (rt.includes(wantT) || wantT.includes(rt))) sc += 6;
             if (wantA && ra && (ra.includes(wantA) || wantA.includes(ra))) sc += 8;
+            if (/translation|перевод|romanized/i.test(r.title || '')) sc -= 10;
             if (sc > bestScore) {{ bestScore = sc; best = r; }}
           }}
-          if (best) {{
+          if (best && bestScore >= 4) {{
             songId = Number(best.id || 0);
             songUrl = String(best.url || '');
             songTitle = String(best.title || songTitle);
             songArtist = String(best.primary_artist?.name || songArtist);
+            break;
           }}
         }}
       }}
@@ -1018,7 +1086,7 @@ pub async fn fetch_genius_page(
       }}
       const [songRes, refRes] = await Promise.all([
         fetch('/api/songs/' + songId + '?text_format=plain', {{ credentials: 'include' }}).catch(() => null),
-        fetch('/api/referents?song_id=' + songId + '&text_format=plain&per_page=50', {{ credentials: 'include' }}).catch(() => null),
+        fetch('/api/referents?song_id=' + songId + '&text_format=dom,plain&per_page=50', {{ credentials: 'include' }}).catch(() => null),
       ]);
       let about = '';
       if (songRes && songRes.ok) {{
@@ -1035,25 +1103,30 @@ pub async fn fetch_genius_page(
       const annotations = {{}};
       if (refRes && refRes.ok) {{
         const rj = await refRes.json().catch(() => null);
-        for (const r of (rj?.response?.referents || []).slice(0, 45)) {{
+        for (const r of (rj?.response?.referents || []).slice(0, 50)) {{
           const id = String(r.id || '');
           const ann = (r.annotations || [])[0];
           const body = String(ann?.body?.plain || '').trim();
-          if (!id || !body) continue;
+          const rich = ann?.body?.dom ? domToSafeHtml(ann.body.dom) : {{ body_html: '', images: [] }};
+          if (!id || (!body && !rich.body_html && !rich.images.length)) continue;
           annotations[id] = {{
             fragment: String(r.fragment || '').trim(),
-            body: body.slice(0, 1200),
+            body: body.slice(0, 2200),
+            body_html: rich.body_html.slice(0, 5500),
+            images: rich.images,
             verified: Boolean(ann?.verified),
             votes: Number(ann?.votes_total || 0),
           }};
         }}
       }}
       let lines = [];
-      if (songUrl && location.href.replace(/\/$/, '') === songUrl.replace(/\/$/, '')) {{
-        lines = extractLinesFromDoc(document);
+      const curNorm = location.href.split('?')[0].replace(/\/$/, '');
+      const targetNorm = songUrl.split('?')[0].replace(/\/$/, '');
+      if (songUrl && curNorm === targetNorm) {{
+        lines = await waitForLyrics(4500);
       }}
       if (!lines.length && songUrl) {{
-        const pathUrl = songUrl.replace(/^https:\/\/genius\.com/, '');
+        const pathUrl = songUrl.replace(/^https:\/\/(?:www\.)?genius\.com/, '');
         const hr = await fetch(pathUrl, {{ credentials: 'include' }}).catch(() => null);
         if (hr && hr.ok) {{
           const html = await hr.text();
@@ -1090,7 +1163,7 @@ pub async fn fetch_genius_page(
     let tx_cb = tx_slot.clone();
 
     let win = WebviewWindowBuilder::new(&app, "genius-fetch", WebviewUrl::External(start_url))
-        .title("Genius")
+        .title("YouMP3")
         .inner_size(900.0, 700.0)
         .decorations(false)
         .visible(false)
@@ -1133,15 +1206,17 @@ pub async fn fetch_genius_page(
                 }
                 return false;
             }
-            matches!(
-                nav_url.host_str(),
-                Some("genius.com" | "www.genius.com" | "challenges.cloudflare.com")
-            ) || nav_url.as_str() == "about:blank"
+            nav_url.host_str().is_some_and(|h| {
+                h == "genius.com"
+                    || h.ends_with(".genius.com")
+                    || h == "challenges.cloudflare.com"
+                    || h.ends_with(".cloudflare.com")
+            }) || nav_url.as_str() == "about:blank"
         })
         .build()
         .map_err(|e| e.to_string())?;
 
-    let result = tokio::time::timeout(Duration::from_secs(15), rx).await;
+    let result = tokio::time::timeout(Duration::from_secs(24), rx).await;
     let _ = win.destroy();
 
     match result {
@@ -1328,7 +1403,7 @@ pub fn setup_tray(app: &AppHandle, desktop_state: Arc<DesktopState>) -> tauri::R
 }
 
 /// Streams native audio state & realtime FFT spectrum (`bass`, `mids`, `highs`, `pulse`, `pace`)
-/// to the WebView2 UI at ~30 Hz when active and visible, and pauses UI pushes when hidden in tray.
+/// to the WebView2 UI at ~20 Hz when active and visible, and pauses FFT/UI pushes when hidden or minimized.
 pub fn spawn_audio_telemetry(app: AppHandle, state: Arc<DesktopState>) {
     tauri::async_runtime::spawn(async move {
         let mut last_active = false;
@@ -1340,7 +1415,12 @@ pub fn spawn_audio_telemetry(app: AppHandle, state: Arc<DesktopState>) {
             if state.closing.load(Ordering::Relaxed) {
                 break;
             }
-            let hidden = state.in_tray.load(Ordering::Relaxed)
+            let minimized = app
+                .get_webview_window("main")
+                .and_then(|w| w.is_minimized().ok())
+                .unwrap_or(false);
+            let hidden = minimized
+                || state.in_tray.load(Ordering::Relaxed)
                 || state.webview_unloaded.load(Ordering::Relaxed);
             let snap = state.audio.snapshot(!hidden);
 
@@ -1370,9 +1450,9 @@ pub fn spawn_audio_telemetry(app: AppHandle, state: Arc<DesktopState>) {
             }
 
             let sleep_ms = if !hidden && (snap.playing || snap.loading) {
-                33 // ~30 fps for smooth FFT visualizer, jelly slider, and synced lyrics
+                50 // ~20 fps: smooth visualizer/slider/lyrics with ~40% lower CPU/IPC overhead
             } else {
-                220
+                350
             };
             tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
         }

@@ -2986,7 +2986,10 @@ scheduleRefresh();
       await refresh();
       ymPlayerUI?.updateLikes();
     },
-    onLikesChanged: () => ymPlayerUI?.updateLikes(),
+    onLikesChanged: () => {
+      ymPlayerUI?.updateLikes();
+      if (typeof renderTasteArtistsSettings === 'function') renderTasteArtistsSettings();
+    },
     onLyricsOffsetsSynced: (offsets) => ymPlayerUI?.syncLyricsOffsets(offsets),
     onToast: toast,
     onSidebarPlaylistsChanged: (playlists, activeId) => {
@@ -3118,10 +3121,11 @@ scheduleRefresh();
         });
         if (force) qs.set('force', '1');
         const token = (localStorage.getItem('genius-api-token') || '').trim();
-        if (token) qs.set('token', token);
+        const headers = { 'X-YouMP3-Mode': document.body.dataset.mode };
+        if (token) headers['X-Genius-Token'] = token;
         const res = await fetch(
           `/api/music/genius/${encodeURIComponent(track.id)}?${qs.toString()}`,
-          { signal, headers: { 'X-YouMP3-Mode': document.body.dataset.mode } },
+          { signal, headers },
         );
         if (!res.ok) throw new Error('Не удалось загрузить Genius');
         let data = await res.json();
@@ -3140,6 +3144,18 @@ scheduleRefresh();
             });
             if (signal?.aborted) return data;
             if (wv && wv.ok) {
+              const mergedLines =
+                Array.isArray(wv.lines) && wv.lines.length
+                  ? wv.lines
+                  : Array.isArray(data.lines)
+                    ? data.lines
+                    : [];
+              const mergedAnnotations = {
+                ...(data.annotations && typeof data.annotations === 'object'
+                  ? data.annotations
+                  : {}),
+                ...(wv.annotations && typeof wv.annotations === 'object' ? wv.annotations : {}),
+              };
               const saveRes = await fetch(`/api/music/genius/${encodeURIComponent(track.id)}`, {
                 method: 'POST',
                 signal,
@@ -3153,17 +3169,14 @@ scheduleRefresh();
                   artist: wv.artist || data.artist || track.artist || '',
                   url: wv.url || data.url || '',
                   about: wv.about || data.about || '',
-                  lines: Array.isArray(wv.lines) ? wv.lines : [],
-                  annotations:
-                    wv.annotations && Object.keys(wv.annotations).length
-                      ? wv.annotations
-                      : data.annotations || {},
+                  lines: mergedLines,
+                  annotations: mergedAnnotations,
                 }),
               });
               if (saveRes.ok) data = await saveRes.json();
             }
           } catch {
-            // Keep backend fallback data
+            // Keep backend fallback data (which may already have API annotations + LRCLIB lines)
           }
         }
         return data;
@@ -3409,6 +3422,9 @@ scheduleRefresh();
   $('#open-taste-artists-btn')?.addEventListener('click', () => {
     void musicPlatform.openTasteArtistsPicker((saved) => renderTasteArtistsSettings(saved));
   });
+  $('#settings-import-external')?.addEventListener('click', () => {
+    musicPlatform.openExternalImport();
+  });
 
   // Settings: Recommendations — 4 Keyless Wave Sources + Genius API Token + Custom Hotkeys
   const ALL_WAVE_SOURCES = ['deezer', 'ytmusic', 'playlists', 'musicmap'];
@@ -3422,6 +3438,11 @@ scheduleRefresh();
     return new Set(list.length ? list : ALL_WAVE_SOURCES);
   }
   const activeWaveSources = loadWaveSourcesSet();
+  const updateWaveSourcesBadge = () => {
+    const badge = $('#wave-sources-count');
+    if (badge) badge.textContent = `${activeWaveSources.size} из ${ALL_WAVE_SOURCES.length}`;
+  };
+  updateWaveSourcesBadge();
   for (const input of document.querySelectorAll('input[data-wave-source]')) {
     const src = input.dataset.waveSource;
     input.checked = activeWaveSources.has(src);
@@ -3436,6 +3457,7 @@ scheduleRefresh();
         }
         activeWaveSources.delete(src);
       }
+      updateWaveSourcesBadge();
       localStorage.setItem('wave-sources', [...activeWaveSources].join(','));
       try {
         await window.yoump3FlushPreferences?.();
@@ -3445,13 +3467,22 @@ scheduleRefresh();
 
   const geniusTokenInput = $('#genius-api-token-input');
   const geniusTokenSave = $('#genius-api-token-save');
+  const updateGeniusBadge = () => {
+    const badge = $('#genius-token-badge');
+    if (badge) {
+      const hasTok = Boolean((localStorage.getItem('genius-api-token') || '').trim());
+      badge.textContent = hasTok ? 'Токен задан' : 'Без ключа';
+    }
+  };
   if (geniusTokenInput) {
     geniusTokenInput.value = localStorage.getItem('genius-api-token') || '';
   }
+  updateGeniusBadge();
   geniusTokenSave?.addEventListener('click', async () => {
     if (!geniusTokenInput) return;
     const tok = geniusTokenInput.value.trim();
     localStorage.setItem('genius-api-token', tok);
+    updateGeniusBadge();
     try {
       await window.yoump3FlushPreferences?.();
       toast(tok ? 'Genius API Token сохранён' : 'Genius API Token очищен');

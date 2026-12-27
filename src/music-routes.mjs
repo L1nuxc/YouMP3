@@ -357,7 +357,36 @@ export function createMusicRouter({
             .map((s) => s.trim().toLowerCase())
             .filter(Boolean)
         : null;
-      const result = await catalog.getPersonalWave(buildUserProfile(), {
+      const seedArtistId = Number(u.searchParams.get('seed_artist') || 0);
+      const seedPlaylistId = (u.searchParams.get('seed_playlist') || '').trim();
+      const userProfile = buildUserProfile();
+      if (seedArtistId > 0) {
+        userProfile.seedArtists = [{ id: seedArtistId, name: '', weight: 20 }, ...(userProfile.seedArtists || [])];
+      } else if (seedPlaylistId) {
+        const pl = (db.getPlaylists() || []).find((p) => p.id === seedPlaylistId);
+        if (pl?.tracks?.length) {
+          const map = new Map();
+          for (const t of pl.tracks) {
+            if (Number(t.artist_id) > 0) {
+              const id = Number(t.artist_id);
+              const prev = map.get(id) || { id, name: t.artist || '', weight: 0 };
+              prev.weight += 8;
+              map.set(id, prev);
+            }
+            for (const c of t.contributors || []) {
+              if (Number(c.id) > 0) {
+                const id = Number(c.id);
+                const prev = map.get(id) || { id, name: c.name || '', weight: 0 };
+                prev.weight += 5;
+                map.set(id, prev);
+              }
+            }
+          }
+          const plSeeds = [...map.values()].sort((a, b) => b.weight - a.weight).slice(0, 12);
+          if (plSeeds.length) userProfile.seedArtists = plSeeds;
+        }
+      }
+      const result = await catalog.getPersonalWave(userProfile, {
         excludeIds,
         mood,
         character,
@@ -1103,6 +1132,133 @@ export function createMusicRouter({
         return (json(res, 405, { error: 'Метод не поддерживается' }), true);
       const result = await resolver.clearCache();
       json(res, 200, result);
+      return true;
+    }
+
+    if (pathname === '/api/music/import-external/parse') {
+      if (req.method !== 'POST') {
+        json(res, 405, { error: 'Метод не поддерживается' });
+        return true;
+      }
+      const body = await bodyJSON(req);
+      const urlStr = String(body.url || '').trim();
+      const textStr = String(body.text || '').trim();
+      const ua =
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+      try {
+        let source = 'text';
+        let title = 'Импортированный плейлист';
+        let tracks = [];
+        if (urlStr) {
+          const spUri = urlStr.match(/^spotify:(playlist|album|track):([a-zA-Z0-9]{10,32})$/i);
+          if (spUri || /spotify\.com/i.test(urlStr)) {
+            source = 'spotify';
+            const m = spUri || urlStr.match(/\/(playlist|album|track)\/([a-zA-Z0-9]{10,32})/i);
+            if (!m) throw new Error('Неподдерживаемая ссылка Spotify');
+            const r = await fetch(`https://open.spotify.com/embed/${m[1].toLowerCase()}/${m[2]}`, {
+              headers: { 'User-Agent': ua },
+              signal: AbortSignal.timeout(12000),
+            });
+            if (!r.ok) throw new Error(`Spotify HTTP ${r.status}`);
+            const html = await r.text();
+            const nm = html.match(/<script[^>]*id=["']__NEXT_DATA__["'][^>]*>([\s\S]*?)<\/script>/i);
+            const data = nm ? JSON.parse(nm[1]) : null;
+            const entity = data?.props?.pageProps?.state?.data?.entity;
+            title = String(entity?.name || entity?.title || 'Импорт из Spotify').trim();
+            for (const item of entity?.trackList || []) {
+              const t = String(item?.title || '').trim();
+              const a = String(item?.subtitle || '').replace(/\u00a0/g, ' ').trim();
+              if (t) tracks.push({ artist: a, title: t });
+            }
+          } else if (/music\.yandex\./i.test(urlStr)) {
+            source = 'yandex';
+            const parsedUrl = new URL(urlStr);
+            const um = parsedUrl.pathname.match(/^\/users\/([^/]+)\/playlists\/(\d+)/i);
+            const pm = parsedUrl.pathname.match(/^\/playlists\/([a-z0-9._-]+)/i);
+            const am = parsedUrl.pathname.match(/^\/album\/(\d+)/i);
+            let rawTracks = [];
+            if (um) {
+              const r = await fetch(
+                `https://api.music.yandex.net/users/${encodeURIComponent(um[1])}/playlists/${encodeURIComponent(um[2])}`,
+                { headers: { 'User-Agent': 'Yandex-Music-API' }, signal: AbortSignal.timeout(12000) },
+              );
+              if (r.ok) {
+                const j = await r.json();
+                title = String(j?.result?.title || 'Импорт из Яндекс Музыки').trim();
+                rawTracks = j?.result?.tracks || [];
+              }
+            } else if (pm) {
+              const r = await fetch(
+                `https://api.music.yandex.net/playlist/${encodeURIComponent(pm[1])}`,
+                { headers: { 'User-Agent': 'Yandex-Music-API' }, signal: AbortSignal.timeout(12000) },
+              );
+              if (r.ok) {
+                const j = await r.json();
+                const root = j?.result || j;
+                title = String(root?.title || 'Импорт из Яндекс Музыки').trim();
+                rawTracks = root?.tracks || [];
+              }
+            } else if (am) {
+              const r = await fetch(
+                `https://api.music.yandex.net/albums/${encodeURIComponent(am[1])}/with-tracks`,
+                { headers: { 'User-Agent': 'Yandex-Music-API' }, signal: AbortSignal.timeout(12000) },
+              );
+              if (r.ok) {
+                const j = await r.json();
+                title = String(j?.result?.title || 'Импорт из Яндекс Музыки').trim();
+                rawTracks = (j?.result?.volumes || []).flat();
+              }
+            } else {
+              throw new Error('Неподдерживаемая ссылка Яндекс Музыки');
+            }
+            for (const item of rawTracks) {
+              const tr = item?.track || item;
+              const t = String(tr?.title || '').trim();
+              if (!t) continue;
+              const a = (tr?.artists || [])
+                .map((x) => String(x?.name || '').trim())
+                .filter(Boolean)
+                .join(', ');
+              tracks.push({ artist: a, title: t });
+            }
+          } else {
+            throw new Error('Поддерживаются ссылки Яндекс Музыки и Spotify');
+          }
+        } else if (textStr) {
+          const seen = new Set();
+          for (const rawLine of textStr.split(/\r?\n/)) {
+            let s = rawLine.trim();
+            if (!s) continue;
+            if (/^#EXTINF:/i.test(s)) {
+              const comma = s.indexOf(',');
+              if (comma < 0) continue;
+              s = s.slice(comma + 1).trim();
+            } else if (s.startsWith('#')) {
+              continue;
+            }
+            s = s.replace(/^\d{1,4}[.)]\s+/, '').trim();
+            if (!s) continue;
+            const sep = [' — ', ' – ', ' - ', '\t'].find((x) => s.includes(x));
+            let artist = '';
+            let trackTitle = s;
+            if (sep) {
+              const idx = s.indexOf(sep);
+              artist = s.slice(0, idx).trim();
+              trackTitle = s.slice(idx + sep.length).trim();
+            }
+            if (!trackTitle) continue;
+            const key = `${artist.toLowerCase()}::${trackTitle.toLowerCase()}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            tracks.push({ artist, title: trackTitle });
+          }
+        }
+        if (!tracks.length) throw new Error('Не удалось найти треки для импорта');
+        const txt = tracks.map((t) => (t.artist ? `${t.artist} - ${t.title}` : t.title)).join('\n');
+        json(res, 200, { source, title, tracks, txt });
+      } catch (err) {
+        json(res, 400, { error: err?.message || 'Ошибка распознавания импорта' });
+      }
       return true;
     }
 

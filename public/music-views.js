@@ -6,6 +6,7 @@ import { iconMarkup } from './icons.js';
 import { createQuickSearchPalette } from './quick-search.js';
 import { WaveVisualizer } from './ym-wave.js';
 import { openArtistPicker } from './artist-picker.js';
+import { openExternalImportModal } from './external-import.js';
 
 function esc(value) {
   return String(value ?? '')
@@ -110,6 +111,8 @@ export function createMusicPlatformController({
     waveSessionId: '',
     waveBasisArtists: [],
     wavePersonalized: false,
+    waveSeedPlaylistId: '',
+    waveSeedPlaylistTitle: '',
     waveSessionLikedArtists: new Set(),
     waveSessionSkippedArtists: new Set(),
     waveLoading: false,
@@ -204,8 +207,11 @@ export function createMusicPlatformController({
       return 'Подбираем свежие треки для вашей волны…';
     }
     if (playingWave) {
+      const plPrefix = state.waveSeedPlaylistTitle
+        ? `По плейлисту «${esc(state.waveSeedPlaylistTitle)}» · `
+        : '';
       const reason = cur.wave_reason ? ` · ${esc(cur.wave_reason)}` : '';
-      return `<strong>${esc(cur.title)}</strong> — ${esc(cur.artist)}${reason}`;
+      return `${plPrefix}<strong>${esc(cur.title)}</strong> — ${esc(cur.artist)}${reason}`;
     }
     const labels = [];
     if (state.waveCharacter === 'discovery') labels.push('Новое');
@@ -311,6 +317,20 @@ export function createMusicPlatformController({
       }
     }
   }
+  document.addEventListener('pointerdown', (e) => {
+    if (!state.waveTunerOpen) return;
+    const target = e.target instanceof Element ? e.target : null;
+    if (target?.closest('#wave-tuner-panel, #wave-tune-toggle')) return;
+    state.waveTunerOpen = false;
+    syncWaveHeroUI();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && state.waveTunerOpen) {
+      state.waveTunerOpen = false;
+      syncWaveHeroUI();
+    }
+  });
+
   document.addEventListener(
     'error',
     (event) => {
@@ -641,12 +661,95 @@ export function createMusicPlatformController({
 
   let lastActiveId = '';
   let lastPlaying = false;
+  let lastWaveCtx = false;
+
+  function isCollectionLoaded(tracks) {
+    if (!engine.current?.id || isWaveActive() || !Array.isArray(tracks) || !tracks.length)
+      return false;
+    const curId = String(engine.current.id);
+    const curJobId = String(engine.current.job_id || '');
+    return tracks.some((t) => {
+      if (!t?.id) return false;
+      const tid = String(t.id);
+      if (tid === curId || (curJobId && tid === curJobId)) return true;
+      if (t.job_id && (String(t.job_id) === curId || (curJobId && String(t.job_id) === curJobId)))
+        return true;
+      return false;
+    });
+  }
+
+  function isCollectionPlaying(tracks) {
+    return (
+      isCollectionLoaded(tracks) && (engine.playing || (engine.loading && !engine.paused))
+    );
+  }
+
+  function setPlayPauseButtonState(btn, isPlayingNow) {
+    if (!btn) return;
+    const glyph = isPlayingNow ? 'pause' : 'play';
+    if (btn.dataset.playGlyph === glyph) return;
+    btn.dataset.playGlyph = glyph;
+    btn.classList.toggle('is-playing-active', isPlayingNow);
+    btn.setAttribute('aria-pressed', String(isPlayingNow));
+    btn.innerHTML = `${iconMarkup(glyph)}${isPlayingNow ? 'Пауза' : 'Слушать'}`;
+  }
+
+  function getActiveDetailTracks() {
+    if (!state.detail?.data) return [];
+    const { kind, data } = state.detail;
+    if (kind === 'playlist') {
+      const allTracks = data.tracks || [];
+      const pf = state.playlistFilter.trim().toLowerCase();
+      const pMatch = libraryMatcher(pf);
+      const filteredTracks = pf
+        ? allTracks.filter((t) =>
+            pMatch(t.title, t.artist, t.album, ...getTrackArtists(t).map((a) => a.name)),
+          )
+        : allTracks;
+      return state.playlistSort === 'custom'
+        ? filteredTracks
+        : sortPlaylistTracks(filteredTracks, state.playlistSort);
+    }
+    if (kind === 'artist') return data.topTracks || [];
+    if (kind === 'artist-tracks') {
+      const tracks = data.topTracks || [];
+      const q = String(state.detail.query || '').trim();
+      if (!q) return tracks;
+      const matcher = libraryMatcher(q);
+      return tracks.filter((t) =>
+        matcher(t.title, t.artist, t.album, ...getTrackArtists(t).map((a) => a.name)),
+      );
+    }
+    if (kind === 'album' || kind === 'catalog-playlist') return data.tracks || [];
+    return [];
+  }
+
+  function syncDetailPlayButton() {
+    const detailBtn = detailRoot?.querySelector('#detail-play-all');
+    if (detailBtn) {
+      setPlayPauseButtonState(detailBtn, isCollectionPlaying(getActiveDetailTracks()));
+    }
+    const favBtn = favoritesRoot?.querySelector('#favorites-play-all');
+    if (favBtn) {
+      setPlayPauseButtonState(favBtn, isCollectionPlaying(getFilteredFavorites()));
+    }
+  }
+
   function syncPlayingRows(event) {
     const activeId = String(engine.current?.id || '');
     const playing = engine.playing || (engine.loading && !engine.paused);
-    if (event?.type === 'change' && activeId === lastActiveId && playing === lastPlaying) return;
+    const waveCtx = isWaveActive();
+    if (
+      event?.type === 'change' &&
+      activeId === lastActiveId &&
+      playing === lastPlaying &&
+      waveCtx === lastWaveCtx
+    ) {
+      return;
+    }
     lastActiveId = activeId;
     lastPlaying = playing;
+    lastWaveCtx = waveCtx;
     const selector =
       '.music-track-row.is-playing' +
       (activeId ? `, .music-track-row[data-track-id="${CSS.escape(activeId)}"]` : '');
@@ -660,6 +763,7 @@ export function createMusicPlatformController({
         overlay.innerHTML = iconMarkup(glyph);
       }
     }
+    syncDetailPlayButton();
   }
 
   const prewarmSentAt = new Map();
@@ -1503,7 +1607,9 @@ export function createMusicPlatformController({
             ? `<section class="home-section">
                 <div class="music-section-head">
                   <h2>Давно не слушали</h2>
-                  <button type="button" class="pill-chip" id="home-play-forgotten">${iconMarkup('play')}Включить</button>
+                  <div class="home-section-actions">
+                    <button type="button" class="pill-chip" id="home-play-forgotten">${iconMarkup('play')}Включить</button>
+                  </div>
                 </div>
                 <div class="music-rail" id="home-forgotten-rail">${forgottenFavorites.map(renderRecentTrackCard).join('')}</div>
               </section>`
@@ -1574,13 +1680,6 @@ export function createMusicPlatformController({
         { id: 'discovery', label: 'Новое', character: 'discovery', mood: 'any' },
         { id: 'familiar', label: 'Знакомое', character: 'familiar', mood: 'any' },
       ];
-      const tunerPresets = [
-        { id: 'calm', label: 'Спокойно', character: 'balance', mood: 'calm' },
-        { id: 'energetic', label: 'Бодро', character: 'balance', mood: 'energetic' },
-        { id: 'focus', label: 'Фокус', character: 'balance', mood: 'focus' },
-        { id: 'sad', label: 'Грустно', character: 'balance', mood: 'sad' },
-        { id: 'work', label: 'Для работы', character: 'balance', mood: 'work' },
-      ];
       const activePreset = getActiveWavePresetId();
 
       homeRoot.innerHTML = `<div class="home-shell">
@@ -1597,7 +1696,9 @@ export function createMusicPlatformController({
         </div>
 
         <section class="ym-wave-hero" aria-label="Моя волна">
-          <canvas class="ym-wave-canvas" aria-hidden="true"></canvas>
+          <div class="ym-wave-bg" aria-hidden="true">
+            <canvas class="ym-wave-canvas"></canvas>
+          </div>
           <div class="ym-wave-main">
             <div class="ym-wave-title-row">
               <h2>Моя волна</h2>
@@ -1627,15 +1728,11 @@ export function createMusicPlatformController({
             </div>
 
             <div class="ym-wave-tuner" id="wave-tuner-panel"${state.waveTunerOpen ? '' : ' hidden'}>
-              <div class="ym-wave-axis">
-                <span class="ym-wave-axis-label">Пресеты</span>
-                <div class="ym-wave-axis-pills">
-                  ${tunerPresets
-                    .map(
-                      (p) =>
-                        `<button type="button" class="ym-wave-axis-btn${activePreset === p.id ? ' active' : ''}" data-wave-tuner-preset="${p.id}" data-char="${p.character}" data-mood="${p.mood}" aria-pressed="${activePreset === p.id}">${esc(p.label)}</button>`,
-                    )
-                    .join('')}
+              <div class="ym-wave-tuner-head">
+                <strong>Настройка волны</strong>
+                <div class="ym-wave-tuner-head-actions">
+                  <button type="button" class="ym-wave-tuner-reset" id="wave-tuner-reset">Сбросить</button>
+                  <button type="button" class="ym-wave-tuner-close" id="wave-tuner-close" aria-label="Закрыть настройки">${iconMarkup('close')}</button>
                 </div>
               </div>
               <div class="ym-wave-axis">
@@ -1665,9 +1762,6 @@ export function createMusicPlatformController({
                   <button type="button" class="ym-wave-axis-btn" data-wave-lang="foreign">Иностранный</button>
                   <button type="button" class="ym-wave-axis-btn" data-wave-lang="instrumental">Без слов</button>
                 </div>
-              </div>
-              <div class="ym-wave-tuner-footer">
-                <button type="button" class="ym-wave-tuner-reset" id="wave-tuner-reset">Сбросить настройки</button>
               </div>
             </div>
           </div>
@@ -1719,8 +1813,13 @@ export function createMusicPlatformController({
           void startPersonalWave();
         });
       }
-      homeRoot.querySelector('#wave-tune-toggle')?.addEventListener('click', () => {
+      homeRoot.querySelector('#wave-tune-toggle')?.addEventListener('click', (e) => {
+        e.stopPropagation();
         state.waveTunerOpen = !state.waveTunerOpen;
+        syncWaveHeroUI();
+      });
+      homeRoot.querySelector('#wave-tuner-close')?.addEventListener('click', () => {
+        state.waveTunerOpen = false;
         syncWaveHeroUI();
       });
       for (const b of homeRoot.querySelectorAll('[data-wave-char]')) {
@@ -1908,7 +2007,12 @@ export function createMusicPlatformController({
       });
       favoritesRoot.querySelector('#favorites-play-all').addEventListener('click', () => {
         const list = getFilteredFavorites();
-        if (list[0]) onPlayTrack?.(list[0], list);
+        if (isCollectionLoaded(list)) {
+          engine.toggle();
+          syncDetailPlayButton();
+        } else if (list[0]) {
+          onPlayTrack?.(list[0], list);
+        }
       });
       favoritesRoot.querySelector('#favorites-shuffle-all').addEventListener('click', () => {
         const list = [...getFilteredFavorites()];
@@ -1950,6 +2054,7 @@ export function createMusicPlatformController({
       searchEl.focus({ preventScroll: true });
       if (selStart !== null && selEnd !== null) searchEl.setSelectionRange(selStart, selEnd);
     }
+    syncDetailPlayButton();
   }
 
   async function renderCatalogSearch() {
@@ -2580,7 +2685,12 @@ export function createMusicPlatformController({
       });
       detailRoot.querySelector('#detail-back')?.addEventListener('click', backFromDetail);
       detailRoot.querySelector('#detail-play-all')?.addEventListener('click', () => {
-        if (tracks[0]) onPlayTrack?.(tracks[0], tracks);
+        if (isCollectionLoaded(tracks)) {
+          engine.toggle();
+          syncDetailPlayButton();
+        } else if (tracks[0]) {
+          onPlayTrack?.(tracks[0], tracks);
+        }
       });
       detailRoot.querySelector('#detail-artist-wave')?.addEventListener('click', () => {
         void startPersonalWave({ seedArtistId: Number(data.id || 0) });
@@ -2654,7 +2764,12 @@ export function createMusicPlatformController({
 
       detailRoot.querySelector('#detail-back')?.addEventListener('click', backFromDetail);
       detailRoot.querySelector('#detail-play-all')?.addEventListener('click', () => {
-        if (filtered[0]) onPlayTrack?.(filtered[0], filtered);
+        if (isCollectionLoaded(filtered)) {
+          engine.toggle();
+          syncDetailPlayButton();
+        } else if (filtered[0]) {
+          onPlayTrack?.(filtered[0], filtered);
+        }
       });
       detailRoot.querySelector('#detail-shuffle-all')?.addEventListener('click', () => {
         const copy = [...filtered];
@@ -2704,7 +2819,12 @@ export function createMusicPlatformController({
 
       detailRoot.querySelector('#detail-back')?.addEventListener('click', backFromDetail);
       detailRoot.querySelector('#detail-play-all')?.addEventListener('click', () => {
-        if (tracks[0]) onPlayTrack?.(tracks[0], tracks);
+        if (isCollectionLoaded(tracks)) {
+          engine.toggle();
+          syncDetailPlayButton();
+        } else if (tracks[0]) {
+          onPlayTrack?.(tracks[0], tracks);
+        }
       });
       detailRoot.querySelector('#detail-save-album')?.addEventListener('click', async (ev) => {
         const btn = ev.currentTarget;
@@ -2780,7 +2900,12 @@ export function createMusicPlatformController({
 
       detailRoot.querySelector('#detail-back')?.addEventListener('click', backFromDetail);
       detailRoot.querySelector('#detail-play-all')?.addEventListener('click', () => {
-        if (tracks[0]) onPlayTrack?.(tracks[0], tracks);
+        if (isCollectionLoaded(tracks)) {
+          engine.toggle();
+          syncDetailPlayButton();
+        } else if (tracks[0]) {
+          onPlayTrack?.(tracks[0], tracks);
+        }
       });
       detailRoot.querySelector('#detail-shuffle-pl')?.addEventListener('click', () => {
         const copy = [...tracks];
@@ -2833,6 +2958,7 @@ export function createMusicPlatformController({
       const isSorted = state.playlistSort !== 'custom' && tracks.length > 1;
       const selectedIds = state.playlistSelectedIds;
 
+      const isPlayingNow = isCollectionPlaying(tracks);
       detailRoot.innerHTML = `<div class="detail-back-bar"><button type="button" class="detail-back-btn" id="detail-back">${iconMarkup('chevron-left')}К библиотеке</button></div>
         <div class="detail-hero">
           <div class="detail-cover">${renderPlaylistCoverArt(data, 250)}</div>
@@ -2841,11 +2967,11 @@ export function createMusicPlatformController({
             <h1>${esc(data.title)}</h1>
             <div class="detail-sub">${pf ? `${pluralTracks(tracks.length)} из ${allTracks.length}` : pluralTracks(allTracks.length)}${collectionDuration(tracks)}${data.description ? ' · ' + esc(data.description) : ''}</div>
             <div class="detail-actions">
-              <button type="button" class="music-btn-primary" id="detail-play-all"${tracks.length ? '' : ' disabled'}>${iconMarkup('play')}Слушать</button>
+              <button type="button" class="music-btn-primary${isPlayingNow ? ' is-playing-active' : ''}" id="detail-play-all" data-play-glyph="${isPlayingNow ? 'pause' : 'play'}" aria-pressed="${isPlayingNow}"${tracks.length ? '' : ' disabled'}>${iconMarkup(isPlayingNow ? 'pause' : 'play')}${isPlayingNow ? 'Пауза' : 'Слушать'}</button>
+              <button type="button" class="music-btn-secondary" id="detail-playlist-wave"${allTracks.length ? '' : ' disabled'} title="Моя волна по плейлисту">${iconMarkup('sparkles')}<span>Волна</span></button>
               <button type="button" class="music-btn-secondary" id="detail-add-pl" aria-controls="playlist-finder" aria-expanded="${!allTracks.length}">${iconMarkup('plus')}Добавить треки</button>
               <button type="button" class="music-btn-secondary" id="detail-edit-pl" aria-label="Редактировать плейлист" title="Редактировать название, описание и обложку">${iconMarkup('edit')}<span>Изменить</span></button>
-              <button type="button" class="music-btn-secondary" id="detail-dup-pl" title="Дублировать плейлист" aria-label="Дублировать плейлист">${iconMarkup('copy')}</button>
-              <button type="button" class="music-btn-secondary" id="detail-delete-pl" title="Удалить плейлист" aria-label="Удалить плейлист">${iconMarkup('trash')}</button>
+              <button type="button" class="music-btn-secondary" id="detail-more-pl" aria-label="Ещё действия с плейлистом" title="Ещё действия">${iconMarkup('more')}</button>
             </div>
           </div>
         </div>
@@ -2881,6 +3007,8 @@ export function createMusicPlatformController({
           state.playlistSelectMode && selectedIds.size
             ? `<div class="playlist-batch-bar">
                 <span>Выбрано: <strong>${selectedIds.size}</strong></span>
+                <button type="button" class="pill-chip" id="pl-batch-like">${iconMarkup('heart')}В «Любимое»</button>
+                <button type="button" class="pill-chip" id="pl-batch-copy">${iconMarkup('list-plus')}В плейлист…</button>
                 <button type="button" class="pill-chip" id="pl-batch-remove">${iconMarkup('trash')}Убрать</button>
                 <button type="button" class="pill-chip" id="pl-batch-clear">Снять выбор</button>
               </div>`
@@ -2932,7 +3060,12 @@ export function createMusicPlatformController({
         onShowPage?.('library');
       });
       detailRoot.querySelector('#detail-play-all')?.addEventListener('click', () => {
-        if (tracks[0]) onPlayTrack?.(tracks[0], tracks);
+        if (isCollectionLoaded(tracks)) {
+          engine.toggle();
+          syncDetailPlayButton();
+        } else if (tracks[0]) {
+          onPlayTrack?.(tracks[0], tracks);
+        }
       });
       detailRoot.querySelector('#detail-edit-pl')?.addEventListener('click', async () => {
         const edited = await openPlaylistEditorDialog(
@@ -2959,7 +3092,33 @@ export function createMusicPlatformController({
         await refreshMusicLibrary();
         onToast?.('Плейлист обновлён');
       });
-      detailRoot.querySelector('#detail-dup-pl')?.addEventListener('click', async () => {
+      const confirmDeletePlaylist = async (anchor) => {
+        const accepted = await new Promise((resolve) => {
+          const panel = showPanel(
+            anchor,
+            'playlist-name-panel',
+            '<header><h2>Удалить плейлист?</h2><button class="music-row-btn" data-dismiss aria-label="Закрыть">' +
+              iconMarkup('close') +
+              '</button></header>' +
+              '<p>Плейлист «' +
+              esc(data.title) +
+              '» будет удалён. Аудиофайлы останутся на месте.</p><button class="music-btn-primary" data-confirm>Удалить</button>',
+            () => resolve(false),
+          );
+          panel.querySelector('[data-confirm]').onclick = () => {
+            resolve(true);
+            panel.hidePopover();
+          };
+        });
+        if (!accepted || state.detail?.data !== data) return;
+        await api(`/api/music/playlists/${encodeURIComponent(data.id)}`, { method: 'DELETE' });
+        state.activePlaylistId = '';
+        await refreshMusicLibrary();
+        onShowPage?.('library');
+        onToast?.('Плейлист удалён');
+      };
+
+      const duplicateCurrentPlaylist = async () => {
         try {
           const dup = await api(`/api/music/playlists/${encodeURIComponent(data.id)}/duplicate`, {
             method: 'POST',
@@ -2970,6 +3129,58 @@ export function createMusicPlatformController({
         } catch (err) {
           onToast?.(err.message || 'Не удалось дублировать плейлист');
         }
+      };
+
+      detailRoot.querySelector('#detail-playlist-wave')?.addEventListener('click', () => {
+        void startPersonalWave({ seedPlaylistId: data.id, seedPlaylistTitle: data.title });
+      });
+
+      detailRoot.querySelector('#detail-more-pl')?.addEventListener('click', (event) => {
+        const anchor = event.currentTarget;
+        const hasTracks = tracks.length > 0;
+        const panel = showPanel(
+          anchor,
+          'playlist-more-menu',
+          `<button type="button" data-pl-act="wave"${allTracks.length ? '' : ' disabled'}>${iconMarkup('sparkles')}<span>Моя волна по плейлисту</span></button>
+          <button type="button" data-pl-act="play-next"${hasTracks ? '' : ' disabled'}>${iconMarkup('next')}<span>Играть следующим</span></button>
+          <button type="button" data-pl-act="queue-end"${hasTracks ? '' : ' disabled'}>${iconMarkup('list-plus')}<span>Добавить в конец очереди</span></button>
+          <button type="button" data-pl-act="copy-to"${hasTracks ? '' : ' disabled'}>${iconMarkup('folder-plus')}<span>Добавить в плейлист / Любимое…</span></button>
+          <div class="playlist-more-sep"></div>
+          <button type="button" data-pl-act="export-txt"${allTracks.length ? '' : ' disabled'}>${iconMarkup('download')}<span>Экспортировать в TXT</span></button>
+          <button type="button" data-pl-act="duplicate">${iconMarkup('copy')}<span>Дублировать плейлист</span></button>
+          <button type="button" class="danger-text" data-pl-act="delete">${iconMarkup('trash')}<span>Удалить плейлист</span></button>`,
+        );
+        panel.onclick = (e) => {
+          const btn = e.target.closest('[data-pl-act]');
+          if (!btn || btn.disabled) return;
+          const act = btn.dataset.plAct;
+          panel.hidePopover();
+          if (act === 'wave') {
+            void startPersonalWave({ seedPlaylistId: data.id, seedPlaylistTitle: data.title });
+          } else if (act === 'play-next') {
+            const added = engine.enqueueTracks?.(tracks, true) || 0;
+            onToast?.(
+              added
+                ? `Добавлено в очередь далее: ${pluralTracks(added)}`
+                : 'Треки уже стоят следующими в очереди',
+            );
+          } else if (act === 'queue-end') {
+            const added = engine.enqueueTracks?.(tracks, false) || 0;
+            onToast?.(
+              added
+                ? `Добавлено в конец очереди: ${pluralTracks(added)}`
+                : 'Треки уже находятся в очереди',
+            );
+          } else if (act === 'copy-to') {
+            openCopyTracksToPlaylistPanel(anchor, tracks, data.id);
+          } else if (act === 'export-txt') {
+            exportTracksToTxt(data.title, allTracks);
+          } else if (act === 'duplicate') {
+            void duplicateCurrentPlaylist();
+          } else if (act === 'delete') {
+            void confirmDeletePlaylist(anchor);
+          }
+        };
       });
       const filterInput = detailRoot.querySelector('#playlist-filter-input');
       filterInput?.addEventListener('input', () => {
@@ -3008,6 +3219,24 @@ export function createMusicPlatformController({
       detailRoot.querySelector('#pl-batch-clear')?.addEventListener('click', () => {
         state.playlistSelectedIds.clear();
         renderDetail();
+      });
+      detailRoot.querySelector('#pl-batch-like')?.addEventListener('click', async () => {
+        const selectedTracks = allTracks.filter((t) => state.playlistSelectedIds.has(t.id));
+        if (!selectedTracks.length) return;
+        const added = await addTracksToFavorites(selectedTracks);
+        state.playlistSelectedIds.clear();
+        state.playlistSelectMode = false;
+        await refreshMusicLibrary();
+        onToast?.(added ? `Добавлено в «Любимое»: ${pluralTracks(added)}` : 'Все выбранные треки уже в «Любимом»');
+      });
+      detailRoot.querySelector('#pl-batch-copy')?.addEventListener('click', (e) => {
+        const selectedTracks = allTracks.filter((t) => state.playlistSelectedIds.has(t.id));
+        if (!selectedTracks.length) return;
+        openCopyTracksToPlaylistPanel(e.currentTarget, selectedTracks, data.id, () => {
+          state.playlistSelectedIds.clear();
+          state.playlistSelectMode = false;
+          renderDetail();
+        });
       });
       detailRoot.querySelector('#pl-batch-remove')?.addEventListener('click', async () => {
         const toRemove = [...state.playlistSelectedIds];
@@ -3057,31 +3286,6 @@ export function createMusicPlatformController({
           await refreshMusicLibrary();
         });
       }
-      detailRoot.querySelector('#detail-delete-pl')?.addEventListener('click', async (event) => {
-        const accepted = await new Promise((resolve) => {
-          const panel = showPanel(
-            event.currentTarget,
-            'playlist-name-panel',
-            '<header><h2>Удалить плейлист?</h2><button class="music-row-btn" data-dismiss aria-label="Закрыть">' +
-              iconMarkup('close') +
-              '</button></header>' +
-              '<p>Плейлист «' +
-              esc(data.title) +
-              '» будет удалён. Аудиофайлы останутся на месте.</p><button class="music-btn-primary" data-confirm>Удалить</button>',
-            () => resolve(false),
-          );
-          panel.querySelector('[data-confirm]').onclick = () => {
-            resolve(true);
-            panel.hidePopover();
-          };
-        });
-        if (!accepted || state.detail?.data !== data) return;
-        await api(`/api/music/playlists/${encodeURIComponent(data.id)}`, { method: 'DELETE' });
-        state.activePlaylistId = '';
-        await refreshMusicLibrary();
-        onShowPage?.('library');
-        onToast?.('Плейлист удалён');
-      });
       const playlistRows = detailRoot.querySelector('#playlist-tracks-box');
       wireTrackContainer(playlistRows, tracks);
       if (canReorder) wirePlaylistOrder(playlistRows, data);
@@ -3821,6 +4025,158 @@ export function createMusicPlatformController({
     return panel;
   }
 
+  function exportTracksToTxt(title, tracks) {
+    const lines = (tracks || [])
+      .map((t) => [t.artist, t.title].filter(Boolean).join(' - '))
+      .filter(Boolean);
+    if (!lines.length) {
+      onToast?.('Нет треков для экспорта');
+      return;
+    }
+    const blob = new Blob([lines.join('\n') + '\n'], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    const safeName = String(title || 'playlist')
+      .replace(/[\\/:*?"<>|]+/g, '_')
+      .slice(0, 64);
+    a.href = url;
+    a.download = `${safeName}.txt`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    onToast?.(`Экспортировано в TXT: ${pluralTracks(lines.length)}`);
+  }
+
+  async function addTracksToFavorites(tracksToAdd) {
+    let added = 0;
+    for (const tr of tracksToAdd || []) {
+      if (!tr?.id || isTrackLiked(tr)) continue;
+      try {
+        if (tr.source === 'local' || tr._localJob) {
+          const jobId = tr.job_id || tr.id;
+          await api('/api/edit/' + encodeURIComponent(jobId), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ favorite: true }),
+          });
+        } else {
+          await api('/api/music/favorites/' + encodeURIComponent(tr.id), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ track: tr }),
+          });
+        }
+        added++;
+      } catch {}
+    }
+    return added;
+  }
+
+  function openCopyTracksToPlaylistPanel(anchor, tracksToAdd, excludePlaylistId = '', onDone = null) {
+    const list = (tracksToAdd || []).filter((t) => t?.id);
+    if (!list.length) return;
+    const otherPlaylists = state.library.playlists.filter((p) => p.id !== excludePlaylistId);
+    const panel = showPanel(
+      anchor,
+      'playlist-copy-panel',
+      `<header>
+        <h2>Добавить ${esc(pluralTracks(list.length))}</h2>
+        <button type="button" class="music-row-btn" data-dismiss aria-label="Закрыть">${iconMarkup('close')}</button>
+      </header>
+      <div class="playlist-copy-list">
+        <button type="button" class="playlist-copy-item is-favorites" data-copy-target="__favorites__">
+          ${iconMarkup('heart')}
+          <span>В «Любимое»</span>
+        </button>
+        ${otherPlaylists
+          .map(
+            (p) => `<button type="button" class="playlist-copy-item" data-copy-target="${esc(p.id)}">
+              ${iconMarkup('list-music')}
+              <span>${esc(p.title)}</span>
+              <small>${(p.tracks || []).length}</small>
+            </button>`,
+          )
+          .join('')}
+      </div>
+      <form class="playlist-copy-create">
+        <input type="text" maxlength="100" placeholder="Новый плейлист…" aria-label="Название нового плейлиста" />
+        <button type="submit" class="music-btn-primary">Создать</button>
+      </form>`,
+    );
+
+    const setBusy = (busy) => {
+      for (const el of panel.querySelectorAll('button, input')) el.disabled = busy;
+    };
+
+    panel.querySelector('.playlist-copy-list').onclick = async (ev) => {
+      const btn = ev.target.closest('[data-copy-target]');
+      if (!btn || btn.disabled) return;
+      const target = btn.dataset.copyTarget;
+      setBusy(true);
+      try {
+        if (target === '__favorites__') {
+          const added = await addTracksToFavorites(list);
+          if (panel.matches(':popover-open')) panel.hidePopover();
+          await refreshMusicLibrary();
+          onToast?.(
+            added
+              ? `Добавлено в «Любимое»: ${pluralTracks(added)}`
+              : 'Все треки уже находятся в «Любимом»',
+          );
+          onDone?.();
+          return;
+        }
+        const pl = state.library.playlists.find((p) => p.id === target);
+        const existingIds = new Set((pl?.tracks || []).map((t) => t.id));
+        const toPush = list.filter((t) => !existingIds.has(t.id));
+        let added = 0;
+        for (const tr of toPush) {
+          await api(`/api/music/playlists/${encodeURIComponent(target)}/tracks`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ track: tr }),
+          }).catch(() => {});
+          added++;
+        }
+        if (panel.matches(':popover-open')) panel.hidePopover();
+        await refreshMusicLibrary();
+        onToast?.(
+          added
+            ? `Добавлено в «${pl?.title || 'плейлист'}»: ${pluralTracks(added)}`
+            : `Все треки уже есть в «${pl?.title || 'плейлисте'}»`,
+        );
+        onDone?.();
+      } catch (err) {
+        setBusy(false);
+        onToast?.(err?.message || 'Не удалось добавить треки');
+      }
+    };
+
+    const form = panel.querySelector('.playlist-copy-create');
+    form.onsubmit = async (ev) => {
+      ev.preventDefault();
+      const input = form.querySelector('input');
+      const title = input.value.trim();
+      if (!title) return;
+      setBusy(true);
+      try {
+        await api('/api/music/playlists', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ title, tracks: list }),
+        });
+        if (panel.matches(':popover-open')) panel.hidePopover();
+        await refreshMusicLibrary();
+        onToast?.(`Создан плейлист «${title}» (${pluralTracks(list.length)})`);
+        onDone?.();
+      } catch (err) {
+        setBusy(false);
+        onToast?.(err?.message || 'Не удалось создать плейлист');
+      }
+    };
+  }
+
   function openPlaylistNameDialog(anchor, initial = '') {
     return new Promise((resolve) => {
       let value = null;
@@ -4183,6 +4539,9 @@ export function createMusicPlatformController({
     root
       .querySelector('#lib-header-new-playlist')
       ?.addEventListener('click', (e) => void promptNewPlaylist(e.currentTarget));
+    root
+      .querySelector('#lib-header-import-external')
+      ?.addEventListener('click', () => openExternalImport());
     renderListenerLibrary();
   }
 
@@ -4236,7 +4595,10 @@ export function createMusicPlatformController({
     syncWaveHeroUI();
     if (!engine.loading && creditQueue.size) void fillCredits();
   });
-  engine.addEventListener('pause', () => syncWaveHeroUI());
+  engine.addEventListener('pause', () => {
+    syncWaveHeroUI();
+    syncDetailPlayButton();
+  });
   async function dislikeTrack(track) {
     if (!track?.id) return;
     try {
@@ -4280,27 +4642,38 @@ export function createMusicPlatformController({
       api,
       onSaved: async (artists) => {
         state.library.tasteArtists = artists || [];
+        await refreshMusicLibrary();
         state.homeFeeds.clear();
         state.homeMixKey = '';
         syncWaveHeroUI();
         if (homeRoot && !homeRoot.hidden) void renderHomePage({ forceRefresh: true });
+        if (state.detail?.kind === 'artist') renderDetail();
         onUpdated?.(state.library.tasteArtists);
       },
       onToast,
     });
   }
 
-  function buildWaveUrl({ exclude = [], seedArtistId = 0 } = {}) {
+  function buildWaveUrl({ exclude = [], seedArtistId = 0, seedPlaylistId = '' } = {}) {
     const qs = new URLSearchParams();
     qs.set('character', state.waveCharacter || 'balance');
     qs.set('mood', state.waveMood || 'any');
     qs.set('language', state.waveLanguage || 'any');
     try {
-      const savedSrc = JSON.parse(localStorage.getItem('wave-sources') || 'null');
-      if (savedSrc && typeof savedSrc === 'object') {
-        const enabled = ['deezer', 'ytmusic', 'playlists', 'musicmap'].filter(
-          (k) => savedSrc[k] !== false,
-        );
+      const rawSrc = (localStorage.getItem('wave-sources') || '').trim();
+      if (rawSrc) {
+        let enabled = [];
+        if (rawSrc.startsWith('{')) {
+          const parsed = JSON.parse(rawSrc);
+          enabled = ['deezer', 'ytmusic', 'playlists', 'musicmap'].filter(
+            (k) => parsed[k] !== false,
+          );
+        } else {
+          enabled = rawSrc
+            .split(',')
+            .map((s) => s.trim().toLowerCase())
+            .filter((k) => ['deezer', 'ytmusic', 'playlists', 'musicmap'].includes(k));
+        }
         if (enabled.length) qs.set('sources', enabled.join(','));
       }
     } catch {}
@@ -4313,6 +4686,7 @@ export function createMusicPlatformController({
       qs.set('session_skipped', [...state.waveSessionSkippedArtists].slice(-12).join(','));
     }
     if (seedArtistId > 0) qs.set('seed_artist', String(seedArtistId));
+    if (seedPlaylistId) qs.set('seed_playlist', String(seedPlaylistId));
     return `/api/catalog/wave?${qs.toString()}`;
   }
 
@@ -4355,6 +4729,8 @@ export function createMusicPlatformController({
     if (state.waveLoading) return;
     state.waveLoading = true;
     state.waveSessionId = `w${Date.now().toString(36)}`;
+    state.waveSeedPlaylistId = String(opts?.seedPlaylistId || '');
+    state.waveSeedPlaylistTitle = String(opts?.seedPlaylistTitle || '');
     state.waveSessionLikedArtists.clear();
     state.waveSessionSkippedArtists.clear();
     syncWaveHeroUI();
@@ -4367,6 +4743,7 @@ export function createMusicPlatformController({
         buildWaveUrl({
           exclude: [...new Set(exclude)].slice(0, 35),
           seedArtistId: Number(opts?.seedArtistId || 0),
+          seedPlaylistId: state.waveSeedPlaylistId,
         }),
       );
       const tracks = data?.tracks || [];
@@ -4394,7 +4771,12 @@ export function createMusicPlatformController({
     waveRefilling = true;
     try {
       const exclude = engine.queue.slice(Math.max(0, engine.index - 40)).map((t) => t.id);
-      const data = await api(buildWaveUrl({ exclude }));
+      const data = await api(
+        buildWaveUrl({
+          exclude,
+          seedPlaylistId: state.waveSeedPlaylistId,
+        }),
+      );
       if (engine.context === 'wave' && data?.tracks?.length) {
         registerTracks(data.tracks);
         engine.appendWaveTracks(data.tracks);
@@ -4409,6 +4791,7 @@ export function createMusicPlatformController({
   let recordedSequence = -1;
   engine.addEventListener('playing', () => {
     syncWaveHeroUI();
+    syncDetailPlayButton();
     void maybeRefillWave();
     if (recordedSequence === engine.sequence) return;
     recordedSequence = engine.sequence;
@@ -4463,9 +4846,22 @@ export function createMusicPlatformController({
     }).catch(() => {});
   });
 
+  function openExternalImport() {
+    openExternalImportModal({
+      api,
+      onImported: async () => {
+        await refreshMusicLibrary();
+      },
+      onOpenPlaylist: (id) => openPlaylist(id),
+      onShowFavorites: () => onShowPage?.('favorites'),
+      onToast,
+    });
+  }
+
   return {
     state,
     refreshMusicLibrary,
+    openExternalImport,
     mountHomePage,
     mountFavoritesPage,
     renderHomePage,

@@ -219,6 +219,14 @@
                   >
                     <span data-icon="list-plus"></span><span>Плейлист</span>
                   </button>
+                  <button
+                    type="button"
+                    id="lib-header-import-external"
+                    class="lib-tool-btn"
+                    title="Импортировать плейлист из Яндекс Музыки, Spotify или TXT"
+                  >
+                    <span data-icon="download"></span><span>Импорт</span>
+                  </button>
                   <label
                     class="lib-tool-btn"
                     for="import"
@@ -293,7 +301,7 @@
           <div class="page-heading">
             <h1>Настройки</h1>
             <span id="settings-message" role="status"></span>
-            <span class="version-badge">v1.0.4</span>
+            <span class="version-badge">v1.0.5</span>
           </div>
           <div class="settings-card">
             <section id="account-settings">
@@ -327,9 +335,10 @@
               <h2>Рекомендации и Моя волна</h2>
               <div class="pref-row">
                 <div>
-                  <strong>Любимые исполнители</strong>
+                  <strong>Любимые исполнители и подписки</strong>
                   <p id="taste-artists-hint" class="hint">
-                    Выберите артистов, чтобы «Моя волна» и главная точнее попадали в ваш вкус.
+                    Единый список подписок и вкусов: артисты отсюда сразу появляются в библиотеке и
+                    задают основу для «Моей волны».
                   </p>
                 </div>
                 <button type="button" id="open-taste-artists-btn" aria-haspopup="dialog">
@@ -337,125 +346,113 @@
                 </button>
               </div>
               <div id="taste-artists-preview" class="taste-artists-chips"></div>
-              <div class="wave-sources-box">
-                <div class="wave-sources-head">
-                  <strong>Источники рекомендаций (работают вместе без ключей)</strong>
-                  <p class="hint">
-                    Все включённые источники дополняют друг друга; совпадения сразу в нескольких
-                    получают повышенный приоритет.
-                  </p>
+
+              <details class="settings-collapsible" id="wave-sources-collapsible">
+                <summary class="settings-collapsible-summary">
+                  <span class="settings-collapsible-title">
+                    <strong>Источники рекомендаций</strong>
+                    <small>Deezer, YouTube Music Radio, плейлисты и Music-Map</small>
+                  </span>
+                  <span class="settings-collapsible-badge" id="wave-sources-count">4 из 4</span>
+                </summary>
+                <div class="settings-collapsible-body">
+                  <div class="wave-sources-list">
+                    <label class="toggle-row wave-source-row">
+                      <span>
+                        <strong>Deezer</strong>
+                        <small>Базовый граф артистов, BPM и громкость треков</small>
+                      </span>
+                      <input
+                        type="checkbox"
+                        id="wave-src-deezer"
+                        data-wave-source="deezer"
+                        role="switch"
+                        checked
+                      />
+                    </label>
+                    <label class="toggle-row wave-source-row">
+                      <span>
+                        <strong>YouTube Music Radio</strong>
+                        <small>Живые радио-миксы и «Поклонникам также нравится»</small>
+                      </span>
+                      <input
+                        type="checkbox"
+                        id="wave-src-ytmusic"
+                        data-wave-source="ytmusic"
+                        role="switch"
+                        checked
+                      />
+                    </label>
+                    <label class="toggle-row wave-source-row">
+                      <span>
+                        <strong>Плейлисты слушателей</strong>
+                        <small>Соседние треки и артисты из пользовательских подборок</small>
+                      </span>
+                      <input
+                        type="checkbox"
+                        id="wave-src-playlists"
+                        data-wave-source="playlists"
+                        role="switch"
+                        checked
+                      />
+                    </label>
+                    <label class="toggle-row wave-source-row">
+                      <span>
+                        <strong>Music-Map</strong>
+                        <small>Карты схожих исполнителей для инди, рока и электроники</small>
+                      </span>
+                      <input
+                        type="checkbox"
+                        id="wave-src-musicmap"
+                        data-wave-source="musicmap"
+                        role="switch"
+                        checked
+                      />
+                    </label>
+                  </div>
                 </div>
-                <div class="wave-sources-list">
-                  <label class="toggle-row wave-source-row">
-                    <span>
-                      <strong>Deezer</strong>
-                      <small>
-                        + Быстрый базовый граф артистов, BPM и громкость треков · − Меньше нишевых и
-                        локальных связей
-                      </small>
-                    </span>
+              </details>
+
+              <details class="settings-collapsible" id="genius-settings-collapsible">
+                <summary class="settings-collapsible-summary">
+                  <span class="settings-collapsible-title">
+                    <strong>Genius API Token</strong>
+                    <small>Опционально · ускоряет загрузку аннотаций и фото</small>
+                  </span>
+                  <span class="settings-collapsible-badge" id="genius-token-badge">По умолчанию</span>
+                </summary>
+                <div class="settings-collapsible-body">
+                  <div class="genius-token-input-wrap">
                     <input
-                      type="checkbox"
-                      id="wave-src-deezer"
-                      data-wave-source="deezer"
-                      role="switch"
-                      checked
+                      id="genius-api-token-input"
+                      type="password"
+                      autocomplete="off"
+                      placeholder="Client Access Token (необязательно)"
+                      aria-label="Genius API Token"
                     />
-                  </label>
-                  <label class="toggle-row wave-source-row">
-                    <span>
-                      <strong>YouTube Music Radio</strong>
-                      <small>
-                        + Мощные живые радио-миксы и «Поклонникам также нравится» без входа · − Чуть
-                        медленнее при первом поиске (далее из кэша)
-                      </small>
-                    </span>
-                    <input
-                      type="checkbox"
-                      id="wave-src-ytmusic"
-                      data-wave-source="ytmusic"
-                      role="switch"
-                      checked
-                    />
-                  </label>
-                  <label class="toggle-row wave-source-row">
-                    <span>
-                      <strong>Плейлисты слушателей</strong>
-                      <small>
-                        + Реальные соседние треки и артисты из пользовательских подборок · − Зависит
-                        от популярности трека в публичных плейлистах
-                      </small>
-                    </span>
-                    <input
-                      type="checkbox"
-                      id="wave-src-playlists"
-                      data-wave-source="playlists"
-                      role="switch"
-                      checked
-                    />
-                  </label>
-                  <label class="toggle-row wave-source-row">
-                    <span>
-                      <strong>Music-Map</strong>
-                      <small>
-                        + Отличные «карты вкуса» для зарубежного инди, рока и электроники · − Слабо
-                        знает свежий русский андеграунд и новые локальные релизы
-                      </small>
-                    </span>
-                    <input
-                      type="checkbox"
-                      id="wave-src-musicmap"
-                      data-wave-source="musicmap"
-                      role="switch"
-                      checked
-                    />
-                  </label>
+                    <button type="button" id="genius-api-token-save">Сохранить</button>
+                  </div>
+                  <ol class="genius-steps-list">
+                    <li>
+                      Откройте
+                      <a
+                        href="https://genius.com/api-clients"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        >genius.com/api-clients</a
+                      >
+                      и войдите в аккаунт Genius.
+                    </li>
+                    <li>
+                      Нажмите <strong>New API Client</strong>, введите <code>YouMP3</code> и
+                      <code>https://localhost</code>, затем нажмите <strong>Save</strong>.
+                    </li>
+                    <li>
+                      Нажмите <strong>Generate Access Token</strong>, скопируйте
+                      <strong>Client Access Token</strong> и вставьте выше.
+                    </li>
+                  </ol>
                 </div>
-              </div>
-              <div class="genius-token-row">
-                <div>
-                  <strong>Genius API Token (опционально)</strong>
-                  <p class="hint">
-                    По умолчанию Genius загружается без ключа через встроенный движок. Бесплатный
-                    токен делает загрузку аннотаций и блока «О треке» мгновенной.
-                  </p>
-                </div>
-                <div class="genius-token-input-wrap">
-                  <input
-                    id="genius-api-token-input"
-                    type="password"
-                    autocomplete="off"
-                    placeholder="Client Access Token (необязательно)"
-                    aria-label="Genius API Token"
-                  />
-                  <button type="button" id="genius-api-token-save">Сохранить</button>
-                </div>
-              </div>
-              <details class="genius-guide">
-                <summary>Как получить бесплатный Genius API Token за 30 секунд?</summary>
-                <ol>
-                  <li>
-                    Откройте
-                    <a
-                      href="https://genius.com/api-clients"
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      >genius.com/api-clients</a
-                    >
-                    и войдите в бесплатный аккаунт Genius (или создайте его).
-                  </li>
-                  <li>
-                    Нажмите <strong>New API Client</strong>, введите
-                    <strong>App Name</strong> (например, <code>YouMP3</code>) и
-                    <strong>App Website URL</strong> (например, <code>https://localhost</code>),
-                    затем нажмите <strong>Save</strong>.
-                  </li>
-                  <li>
-                    Нажмите <strong>Generate Access Token</strong>, скопируйте
-                    <strong>Client Access Token</strong>, вставьте в поле выше и нажмите
-                    <strong>Сохранить</strong>.
-                  </li>
-                </ol>
               </details>
             </section>
             <section id="hotkeys-settings">
@@ -573,7 +570,16 @@
               /></label>
             </section>
             <section id="storage-settings">
-              <h2>Хранилище</h2>
+              <h2>Хранилище и импорт</h2>
+              <div class="pref-row">
+                <div>
+                  <strong>Импорт из Яндекс Музыки и Spotify</strong>
+                  <p class="hint">
+                    Переведите плейлист в формат TXT и добавьте треки в новый плейлист или «Любимое».
+                  </p>
+                </div>
+                <button type="button" id="settings-import-external">Импортировать</button>
+              </div>
               <div class="pref-row">
                 <p id="audio-cache-info" class="hint">Кэш аудио · подсчёт…</p>
                 <button type="button" id="clear-audio-cache">Очистить</button>

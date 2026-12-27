@@ -12,6 +12,15 @@ use yoump3_lib::services::jobs::pump_jobs;
 use yoump3_lib::{resolve_default_config, AppState};
 
 fn main() {
+    #[cfg(windows)]
+    {
+        if std::env::var_os("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").is_none() {
+            std::env::set_var(
+                "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+                "--renderer-process-limit=2 --disk-cache-size=67108864 --js-flags=--max-old-space-size=256 --disable-features=msWebOOUI,msEdgeOnRamp",
+            );
+        }
+    }
     let version = env!("CARGO_PKG_VERSION").to_string();
     let is_packaged = !cfg!(debug_assertions);
 

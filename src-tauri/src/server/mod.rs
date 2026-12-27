@@ -21,7 +21,7 @@ use tokio::net::TcpListener;
 static LOCAL_HOST_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^(127\.0\.0\.1|localhost):\d+$").unwrap());
 
-const CSP_MAIN: &str = "default-src 'self'; script-src 'self' https://w.soundcloud.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://*.ytimg.com https://*.sndcdn.com https://*.dzcdn.net https://*.googleusercontent.com https://api.deezer.com; media-src 'self' blob:; frame-src https://www.youtube-nocookie.com https://w.soundcloud.com; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+const CSP_MAIN: &str = "default-src 'self'; script-src 'self' https://w.soundcloud.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' blob:; frame-src https://www.youtube-nocookie.com https://w.soundcloud.com; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 const CSP_AUTH: &str = "default-src 'self'; script-src 'self' 'unsafe-inline' https://www.gstatic.com https://apis.google.com https://*.firebaseapp.com https://accounts.google.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://*.googleusercontent.com; frame-src 'self' https://*.firebaseapp.com https://accounts.google.com; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost https://*.googleapis.com https://*.firebaseapp.com https://www.gstatic.com; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 
 async fn security_middleware(
@@ -103,6 +103,7 @@ fn asset_relative_path(url_path: &str) -> Option<&'static str> {
         "/ym-wave.css" => Some("public/ym-wave.css"),
         "/ym-wave.js" => Some("public/ym-wave.js"),
         "/artist-picker.js" => Some("public/artist-picker.js"),
+        "/external-import.js" => Some("public/external-import.js"),
         "/hotkeys.js" => Some("public/hotkeys.js"),
         "/notifications.js" => Some("public/notifications.js"),
         "/ym-springs.js" => Some("public/ym-springs.js"),
@@ -362,6 +363,10 @@ fn router_with_routes(state: Arc<AppState>, routes: Router<Arc<AppState>>) -> Ro
         .route(
             "/api/music/cover-proxy",
             get(music_routes::music_cover_proxy).head(music_routes::music_cover_proxy),
+        )
+        .route(
+            "/api/music/import-external/parse",
+            post(music_routes::music_import_external_parse),
         )
         // Studio & system routes
         .route("/api/health", get(studio_routes::get_health))

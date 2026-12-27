@@ -75,9 +75,13 @@ export class WaveVisualizer {
   }
 
   resize() {
-    const scale = Math.min(window.devicePixelRatio || 1, 1.5);
-    this.canvas.width = Math.max(1, Math.round(this.canvas.clientWidth * scale));
-    this.canvas.height = Math.max(1, Math.round(this.canvas.clientHeight * scale));
+    // 1x logical resolution keeps atmospheric ribbons silky smooth with >2x lower GPU/VRAM load
+    const w = Math.max(1, Math.round(this.canvas.clientWidth));
+    const h = Math.max(1, Math.round(this.canvas.clientHeight));
+    if (this.canvas.width !== w || this.canvas.height !== h) {
+      this.canvas.width = w;
+      this.canvas.height = h;
+    }
   }
 
   schedule() {
@@ -91,14 +95,15 @@ export class WaveVisualizer {
   }
 
   animate = (at) => {
-    if (at - this.last >= 1000 / 45) {
+    const playing = Boolean(this.isPlaying());
+    const minInterval = playing ? 1000 / 30 : 1000 / 16;
+    if (at - this.last >= minInterval) {
       const input = this.getAudio() || {};
-      const playing = Boolean(this.isPlaying());
       const rawBands = [Number(input.bass || 0), Number(input.mids || 0), Number(input.highs || 0)];
       for (let layer = 0; layer < 3; layer++) {
         const target = playing ? rawBands[layer] : 0;
         const current = this.bands[layer];
-        this.bands[layer] += (target - current) * (target > current ? 0.57 : 0.2);
+        this.bands[layer] += (target - current) * (target > current ? 0.52 : 0.2);
       }
       this.pulse = playing ? Number(input.pulse || 0) : 0;
 
@@ -120,7 +125,7 @@ export class WaveVisualizer {
       });
 
       const [bass, mids, highs] = this.bands;
-      const dt = Math.min((at - (this.last || at)) / 1000, 0.06);
+      const dt = Math.min((at - (this.last || at)) / 1000, 0.08);
       const pace = playing ? Number(input.pace || 0) : 0;
       const moodSpeed =
         moodKey === 'energetic'
@@ -146,7 +151,7 @@ export class WaveVisualizer {
     ctx.clearRect(0, 0, w, h);
 
     const light = document.documentElement.dataset.theme === 'light';
-    const steps = Math.min(220, Math.ceil(w / 5));
+    const steps = Math.min(96, Math.max(48, Math.ceil(w / 14)));
     const age =
       this.enabled && !this.motion.matches
         ? (performance.now() - this.celebrationAt) / 1000
@@ -161,11 +166,25 @@ export class WaveVisualizer {
             : 0)
         : 0;
 
+    // Precompute envelope values for this width/step count (avoids repeated Math.sin in inner loops)
+    if (!this._env || this._env.length !== steps + 1) {
+      this._env = new Float32Array(steps + 1);
+      for (let i = 0; i <= steps; i++) {
+        this._env[i] = Math.sin((Math.PI * i) / steps);
+      }
+    }
+    const envArr = this._env;
+
     for (let layer = 0; layer < 3; layer++) {
       const level = this.bands[layer];
       const beat = this.pulse * [1, 0.6, 0.25][layer] + cheer * [0.95, 0.7, 0.52][layer];
       const phase = this.time * (1 + layer * 0.26) + layer * 1.65;
-      const rgb = this.colors[layer % 2].map((v) => Math.round(v * 0.8 + (light ? 25 : 230) * 0.2));
+      const c = this.colors[layer % 2];
+      const mixTarget = light ? 25 : 230;
+      const r = Math.round(c[0] * 0.8 + mixTarget * 0.2);
+      const g = Math.round(c[1] * 0.8 + mixTarget * 0.2);
+      const b = Math.round(c[2] * 0.8 + mixTarget * 0.2);
+      const color = `${r},${g},${b}`;
 
       const glow = ctx.createRadialGradient(
         w * (0.38 + layer * 0.12),
@@ -173,51 +192,54 @@ export class WaveVisualizer {
         0,
         w * 0.5,
         h * 0.5,
-        w * 0.46,
+        w * 0.48,
       );
-      glow.addColorStop(
-        0,
-        `rgba(${rgb.join(',')},${(light ? 0.045 : 0.075) + level * 0.13 + beat * 0.05})`,
-      );
-      glow.addColorStop(1, `rgba(${rgb.join(',')},0)`);
+      glow.addColorStop(0, `rgba(${color},${(light ? 0.05 : 0.085) + level * 0.14 + beat * 0.055})`);
+      glow.addColorStop(1, `rgba(${color},0)`);
+      ctx.globalAlpha = 1;
       ctx.fillStyle = glow;
       ctx.fillRect(0, 0, w, h);
 
-      const lines = w < 850 ? 24 : 32;
+      // Single horizontal fade gradient per layer (3 gradients/frame instead of 96)
+      const strokeGrad = ctx.createLinearGradient(0, 0, w, 0);
+      strokeGrad.addColorStop(0, `rgba(${color},0)`);
+      strokeGrad.addColorStop(0.08, `rgba(${color},0)`);
+      strokeGrad.addColorStop(0.24, `rgba(${color},0.65)`);
+      strokeGrad.addColorStop(0.5, `rgba(${color},1)`);
+      strokeGrad.addColorStop(0.76, `rgba(${color},0.65)`);
+      strokeGrad.addColorStop(0.92, `rgba(${color},0)`);
+      strokeGrad.addColorStop(1, `rgba(${color},0)`);
+      ctx.strokeStyle = strokeGrad;
+
+      const lines = w < 850 ? 12 : 16;
       const half = (lines - 1) / 2;
-      const color = rgb.join(',');
+      const baseAlpha = (layer ? 0.15 : 0.28) * (1 + level * 1.15 + beat * 0.7);
+      const bodyAmp = 0.115 + level * 0.12 + beat * 0.065;
+      const ripAmp = 0.024 + level * 0.05;
+      const spreadAmp = 0.13 + level * 0.075 + beat * 0.045;
+      const kBody = Math.PI * (2.2 + layer * 0.52);
+      const kRip = Math.PI * (4.5 + layer * 2.5);
+      const phaseRip = phase * 0.78;
+      const phaseSpread = phase * 0.55 + 0.7;
 
       for (let line = 0; line < lines; line++) {
         const spread = (line - half) / half;
-        const gradient = ctx.createLinearGradient(0, 0, w, 0);
-        const alpha =
-          (1 - Math.abs(spread) * 0.68) * (layer ? 0.115 : 0.22) * (1 + level * 1.15 + beat * 0.7);
-        gradient.addColorStop(0, `rgba(${color},0)`);
-        gradient.addColorStop(0.08, `rgba(${color},0)`);
-        gradient.addColorStop(0.25, `rgba(${color},${alpha * 0.6})`);
-        gradient.addColorStop(0.5, `rgba(${color},${alpha})`);
-        gradient.addColorStop(0.75, `rgba(${color},${alpha * 0.6})`);
-        gradient.addColorStop(0.92, `rgba(${color},0)`);
-        gradient.addColorStop(1, `rgba(${color},0)`);
-        ctx.strokeStyle = gradient;
-        ctx.lineWidth = line % 6 === 0 ? 1.25 : 0.7;
+        ctx.globalAlpha = Math.min(1, (1 - Math.abs(spread) * 0.65) * baseAlpha);
+        ctx.lineWidth = line % 4 === 0 ? 1.35 : 0.85;
         ctx.beginPath();
 
         for (let i = 0; i <= steps; i++) {
           const u = i / steps;
           const x = u * w;
-          const envelope = Math.sin(Math.PI * u);
-          const body = Math.sin(u * Math.PI * (2.2 + layer * 0.52) + phase + spread * 0.28);
-          const ripples = Math.cos(u * Math.PI * (4.5 + layer * 2.5) - phase * 0.78 + spread * 1.1);
+          const body = Math.sin(u * kBody + phase + spread * 0.28);
+          const ripples = Math.cos(u * kRip - phaseRip + spread * 1.1);
           const y =
             h * 0.51 +
-            envelope *
+            envArr[i] *
               h *
-              (body * (0.105 + level * 0.12 + beat * 0.065) +
-                ripples * (0.022 + level * 0.05) +
-                spread *
-                  (0.12 + level * 0.075 + beat * 0.045) *
-                  Math.sin(u * Math.PI * 2 + phase * 0.55 + 0.7));
+              (body * bodyAmp +
+                ripples * ripAmp +
+                spread * spreadAmp * Math.sin(u * Math.PI * 2 + phaseSpread));
           if (i === 0) ctx.moveTo(x, y);
           else ctx.lineTo(x, y);
         }
@@ -225,10 +247,12 @@ export class WaveVisualizer {
       }
     }
 
+    ctx.globalAlpha = 1;
+
     if (cheer > 0) {
-      const color = this.colors[0]
-        .map((v) => Math.round(v * 0.74 + (light ? 35 : 250) * 0.26))
-        .join(',');
+      const c = this.colors[0];
+      const mixTarget = light ? 35 : 250;
+      const color = `${Math.round(c[0] * 0.74 + mixTarget * 0.26)},${Math.round(c[1] * 0.74 + mixTarget * 0.26)},${Math.round(c[2] * 0.74 + mixTarget * 0.26)}`;
       const radius = Math.min(w * 0.32, h * 0.49) * Math.pow(age / 0.9, 0.68);
       for (let i = 0; i < 12; i++) {
         const angle = (i * Math.PI) / 6;
@@ -245,18 +269,6 @@ export class WaveVisualizer {
         ctx.fill();
       }
     }
-
-    // Soft vertical fade so the ribbons merge seamlessly into the page background
-    ctx.save();
-    ctx.globalCompositeOperation = 'destination-in';
-    const fade = ctx.createLinearGradient(0, 0, 0, h);
-    fade.addColorStop(0, 'rgba(0,0,0,0)');
-    fade.addColorStop(0.2, 'rgba(0,0,0,1)');
-    fade.addColorStop(0.78, 'rgba(0,0,0,1)');
-    fade.addColorStop(1, 'rgba(0,0,0,0)');
-    ctx.fillStyle = fade;
-    ctx.fillRect(0, 0, w, h);
-    ctx.restore();
   }
 
   destroy() {

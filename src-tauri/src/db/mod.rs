@@ -409,6 +409,12 @@ impl MusicDb {
             CREATE INDEX IF NOT EXISTS idx_wave_history_artist ON wave_history(artist_id, played_at DESC);
             CREATE INDEX IF NOT EXISTS idx_wave_history_at ON wave_history(played_at DESC);
             CREATE INDEX IF NOT EXISTS idx_artist_graph_src ON artist_graph_cache(artist_id, updated_at DESC);
+
+            -- Keep artist subscriptions and favorite taste artists unified
+            INSERT OR IGNORE INTO taste_artists (artist_id, name, picture_url, position, added_at)
+              SELECT artist_id, name, picture_url, 0, followed_at FROM followed_artists;
+            INSERT OR IGNORE INTO followed_artists (artist_id, name, picture_url, followed_at)
+              SELECT artist_id, name, picture_url, added_at FROM taste_artists;
             "#,
         )?;
 
@@ -1002,6 +1008,16 @@ impl MusicDb {
             params![artist_id, clean_name, picture_url, now],
         )?;
         let _ = conn.execute(
+            r#"
+            INSERT INTO taste_artists (artist_id, name, picture_url, position, added_at)
+            VALUES (?1, ?2, ?3, (SELECT COALESCE(MAX(position) + 1, 0) FROM taste_artists), ?4)
+            ON CONFLICT(artist_id) DO UPDATE SET
+              name = excluded.name,
+              picture_url = CASE WHEN excluded.picture_url != '' THEN excluded.picture_url ELSE taste_artists.picture_url END
+            "#,
+            params![artist_id, clean_name, picture_url, now],
+        );
+        let _ = conn.execute(
             "DELETE FROM sync_tombstones WHERE entity_key = ?1",
             params![format!("followedArtists:{artist_id}")],
         );
@@ -1021,6 +1037,10 @@ impl MusicDb {
                 params![artist_id],
             )
             .unwrap_or(0);
+        let _ = conn.execute(
+            "DELETE FROM taste_artists WHERE artist_id = ?1",
+            params![artist_id],
+        );
         if changes > 0 {
             let _ = conn.execute(
                 "INSERT INTO sync_tombstones (entity_key, collection, doc_id, deleted_at) VALUES (?1, 'followedArtists', ?2, ?3) ON CONFLICT(entity_key) DO UPDATE SET deleted_at = excluded.deleted_at",
@@ -2154,6 +2174,11 @@ impl MusicDb {
         let now = now_ms();
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
+        let prev_followed: Vec<i64> = {
+            let mut stmt = tx.prepare("SELECT artist_id FROM followed_artists")?;
+            let ids: Vec<i64> = stmt.query_map([], |r| r.get(0))?.flatten().collect();
+            ids
+        };
         tx.execute("DELETE FROM taste_artists", [])?;
         let mut seen = HashSet::new();
         let mut saved = Vec::new();
@@ -2170,12 +2195,39 @@ impl MusicDb {
                 "INSERT INTO taste_artists (artist_id, name, picture_url, position, added_at) VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![a.id, name, a.picture_url, pos as i64, now],
             )?;
+            tx.execute(
+                r#"
+                INSERT INTO followed_artists (artist_id, name, picture_url, followed_at)
+                VALUES (?1, ?2, ?3, ?4)
+                ON CONFLICT(artist_id) DO UPDATE SET
+                  name = excluded.name,
+                  picture_url = CASE WHEN excluded.picture_url != '' THEN excluded.picture_url ELSE followed_artists.picture_url END
+                "#,
+                params![a.id, name, a.picture_url, now],
+            )?;
+            let _ = tx.execute(
+                "DELETE FROM sync_tombstones WHERE entity_key = ?1",
+                params![format!("followedArtists:{}", a.id)],
+            );
             saved.push(TasteArtist {
                 id: a.id,
                 name,
                 picture_url: a.picture_url.clone(),
                 position: pos as i64,
             });
+        }
+        // Unfollow artists removed from taste_artists so subscriptions always match
+        for old_id in prev_followed {
+            if !seen.contains(&old_id) {
+                tx.execute(
+                    "DELETE FROM followed_artists WHERE artist_id = ?1",
+                    params![old_id],
+                )?;
+                let _ = tx.execute(
+                    "INSERT INTO sync_tombstones (entity_key, collection, doc_id, deleted_at) VALUES (?1, 'followedArtists', ?2, ?3) ON CONFLICT(entity_key) DO UPDATE SET deleted_at = excluded.deleted_at",
+                    params![format!("followedArtists:{old_id}"), old_id.to_string(), now],
+                );
+            }
         }
         tx.commit()?;
         Ok(saved)

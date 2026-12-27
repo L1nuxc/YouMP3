@@ -1333,15 +1333,17 @@ dialog.full-player-dialog[open] {
   display: flex;
   align-items: stretch;
   gap: 0;
-  overflow: hidden;
+  padding: 4px 2px 10px;
+  overflow: visible;
   transition: gap 0.28s cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 .lyrics-panel-body.has-annotation-open .lyrics-body-split {
-  gap: 18px;
+  gap: 20px;
 }
 .lyrics-body-split .lyrics-scroll {
   flex: 1 1 auto;
   min-width: 0;
+  min-height: 0;
 }
 .lyrics-return-pill {
   position: absolute;
@@ -1431,92 +1433,253 @@ button.genius-line.has-annotation {
   justify-content: flex-start;
   text-align: left;
   color: var(--ym-text) !important;
-  background: rgba(255, 240, 140, 0.1) !important;
-  border-left: 2px solid rgba(255, 224, 102, 0.55) !important;
-  padding: 3px 9px !important;
-  margin: 1px -6px !important;
+  background: rgba(255, 224, 102, 0.085) !important;
+  border-left: 2.5px solid rgba(255, 224, 102, 0.45) !important;
+  padding: 4px 11px !important;
+  margin: 2px -8px !important;
+  border-radius: 4px 10px 10px 4px !important;
   cursor: pointer;
   transition:
-    background-color 0.18s ease,
-    border-color 0.18s ease !important;
+    background-color 0.16s ease,
+    border-color 0.16s ease,
+    transform 0.16s ease !important;
 }
 button.genius-line.has-annotation:hover {
-  background: rgba(255, 240, 140, 0.19) !important;
-  border-left-color: rgba(255, 224, 102, 0.9) !important;
+  background: rgba(255, 224, 102, 0.16) !important;
+  border-left-color: rgba(255, 224, 102, 0.88) !important;
 }
 button.genius-line.has-annotation.is-selected {
-  background: rgba(255, 232, 118, 0.26) !important;
+  background: rgba(255, 224, 102, 0.24) !important;
   border-left-color: #ffe066 !important;
 }
 .genius-annotation-card {
-  flex: 0 0 clamp(240px, 34%, 330px);
-  align-self: flex-end;
-  max-height: 74%;
-  margin-bottom: 12px;
+  flex: 0 0 clamp(300px, 42%, 430px);
+  align-self: stretch;
+  min-height: 0;
+  max-height: 100%;
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 14px 16px;
-  border-radius: 18px;
-  background: rgba(30, 32, 36, 0.92);
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.42);
-  backdrop-filter: blur(16px);
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  scrollbar-width: thin;
-  animation: ym-ann-in 0.24s cubic-bezier(0.2, 0.8, 0.2, 1);
+  border-radius: 20px;
+  background: linear-gradient(180deg, rgba(32, 34, 40, 0.96), rgba(22, 23, 28, 0.96));
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  box-shadow:
+    0 18px 44px rgba(0, 0, 0, 0.48),
+    inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+  animation: ym-ann-in 0.22s cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 @keyframes ym-ann-in {
   from {
     opacity: 0;
-    transform: translateY(10px) scale(0.98);
+    transform: translateX(12px) scale(0.985);
   }
   to {
     opacity: 1;
-    transform: translateY(0) scale(1);
+    transform: translateX(0) scale(1);
   }
 }
 .genius-annotation-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 10px;
+  padding: 14px 16px 12px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.025);
+  flex-shrink: 0;
+}
+.genius-annotation-meta {
+  display: inline-flex;
+  align-items: center;
   gap: 8px;
+  min-width: 0;
 }
 .genius-annotation-badge {
-  font-size: 11px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
   font-weight: 700;
   color: #ffe066;
   letter-spacing: 0.01em;
 }
+.genius-annotation-badge.is-verified {
+  color: #6ee7b7;
+}
+.genius-annotation-badge .icon {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+}
+.genius-annotation-votes {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--ym-soft);
+}
 .genius-annotation-close {
-  width: 26px !important;
-  height: 26px !important;
-  background: rgba(255, 255, 255, 0.08) !important;
+  width: 28px !important;
+  height: 28px !important;
+  border-radius: 50% !important;
+  background: rgba(255, 255, 255, 0.07) !important;
+  flex-shrink: 0;
+}
+.genius-annotation-close:hover {
+  background: rgba(255, 255, 255, 0.16) !important;
 }
 .genius-annotation-close .icon {
   width: 14px;
   height: 14px;
 }
+.genius-annotation-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  padding: 16px 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.18) transparent;
+}
+.genius-annotation-scroll::-webkit-scrollbar {
+  width: 5px;
+}
+.genius-annotation-scroll::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
+}
+.genius-annotation-scroll::-webkit-scrollbar-track {
+  background: transparent;
+  margin: 8px 0;
+}
+.genius-annotation-scroll::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.18);
+  border-radius: 999px;
+}
+.genius-annotation-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.34);
+}
 .genius-annotation-quote {
   margin: 0;
-  padding: 7px 10px;
-  border-left: 2px solid rgba(255, 224, 102, 0.65);
+  padding: 10px 13px;
+  border-left: 3px solid rgba(255, 224, 102, 0.72);
   background: rgba(255, 255, 255, 0.045);
-  border-radius: 0 8px 8px 0;
-  font-size: 12px;
-  line-height: 1.45;
+  border-radius: 4px 12px 12px 4px;
+  font-size: 12.5px;
+  line-height: 1.5;
   color: var(--ym-soft);
+  white-space: pre-line;
 }
 .genius-annotation-text {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 11px;
+  font-size: 13.5px;
+  line-height: 1.65;
+  color: var(--ym-text);
+  overflow-wrap: anywhere;
 }
 .genius-annotation-text p {
-  font-size: 13px;
-  line-height: 1.6;
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.65;
   color: var(--ym-text);
+}
+.genius-annotation-text blockquote {
+  margin: 2px 0;
+  padding: 8px 12px;
+  border-left: 2px solid rgba(255, 255, 255, 0.25);
+  background: rgba(255, 255, 255, 0.04);
+  border-radius: 0 8px 8px 0;
+  color: var(--ym-soft);
+  font-style: italic;
+}
+.genius-annotation-text ul,
+.genius-annotation-text ol {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.genius-ann-link {
+  color: #fde68a;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-decoration-color: rgba(253, 230, 138, 0.45);
+}
+.genius-ann-link:hover {
+  color: #fff3b0;
+  text-decoration-color: #fff3b0;
+}
+.genius-ann-embed-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: var(--ym-text);
+  font-size: 12px;
+  font-weight: 600;
+  text-decoration: none;
+}
+.genius-ann-embed-link:hover {
+  background: rgba(255, 255, 255, 0.15);
+}
+.genius-ann-media {
+  margin: 4px 0;
+  border-radius: 14px;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(0, 0, 0, 0.28);
+}
+.genius-ann-media img {
+  display: block;
+  width: 100%;
+  max-height: 260px;
+  object-fit: contain;
+  background: rgba(0, 0, 0, 0.25);
+  cursor: zoom-in;
+  transition: transform 0.2s ease;
+}
+.genius-ann-media img:hover {
+  transform: scale(1.015);
+}
+.genius-lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  background: rgba(8, 9, 12, 0.88);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 36px;
+  animation: ym-ann-in 0.18s ease;
+}
+.genius-lightbox img {
+  max-width: min(92vw, 1100px);
+  max-height: 86vh;
+  border-radius: 16px;
+  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.65);
+  object-fit: contain;
+}
+.genius-lightbox-close {
+  position: absolute;
+  top: 20px;
+  right: 22px;
+  width: 38px !important;
+  height: 38px !important;
+  border-radius: 50% !important;
+  background: rgba(255, 255, 255, 0.12) !important;
+  color: #fff !important;
 }
 .genius-about-card {
   margin-top: 22px;

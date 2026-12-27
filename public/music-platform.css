@@ -817,6 +817,7 @@ body.music-platform[data-mode='studio'] .listener-only {
 
 .music-section-head h2 {
   margin: 0;
+  margin-right: auto;
   font-size: 17px;
   font-weight: 700;
   letter-spacing: -0.025em;
@@ -3668,14 +3669,17 @@ label.lib-tool-btn:hover {
 
 /* --- Phase 2: Advanced Playlist Manager --- */
 .music-sort-select {
-  height: 34px;
-  padding: 0 10px;
+  height: 36px;
+  min-height: 36px;
+  padding: 0 14px;
   border-radius: 999px;
-  border: 1px solid rgba(255, 255, 255, 0.14);
+  border: 1px solid rgba(255, 255, 255, 0.12);
   background: rgba(255, 255, 255, 0.06);
   color: #f4f4f3;
   font-size: 13px;
+  font-weight: 500;
   cursor: pointer;
+  box-sizing: border-box;
 }
 .music-sort-select option {
   background: #1a1b1e;
@@ -3687,6 +3691,128 @@ label.lib-tool-btn:hover {
   flex-wrap: wrap;
   gap: 8px;
   margin: 14px 0 10px;
+}
+.playlist-manage-bar .music-inline-search,
+.favorites-toolbar .music-inline-search {
+  height: 36px;
+  min-height: 36px;
+  border-radius: 999px;
+  box-sizing: border-box;
+}
+.playlist-manage-bar .pill-chip,
+.favorites-toolbar .pill-chip {
+  height: 36px;
+  min-height: 36px;
+  padding: 0 15px;
+  font-size: 13px;
+  box-sizing: border-box;
+}
+.playlist-more-menu {
+  width: min(280px, calc(100vw - 24px));
+  padding: 8px;
+}
+.playlist-more-menu .action-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.playlist-more-menu .action-list button {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 36px;
+  padding: 8px 11px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: #f4f4f3;
+  font-size: 13px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+}
+.playlist-more-menu .action-list button:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.09);
+}
+.playlist-more-menu .action-list button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.playlist-more-menu .action-list button .icon {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  opacity: 0.82;
+}
+.playlist-more-menu .action-list .menu-sep {
+  height: 1px;
+  margin: 5px 6px;
+  background: rgba(255, 255, 255, 0.08);
+}
+.playlist-more-menu .action-list button.danger-text {
+  color: #ff8a98;
+}
+.playlist-copy-panel {
+  width: min(320px, calc(100vw - 24px));
+}
+.playlist-copy-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 240px;
+  overflow-y: auto;
+  margin-top: 8px;
+}
+.playlist-copy-btn {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  background: rgba(255, 255, 255, 0.04);
+  color: #f4f4f3;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+.playlist-copy-btn:hover {
+  background: rgba(255, 255, 255, 0.11);
+}
+.playlist-copy-btn.is-liked-target {
+  background: rgba(236, 72, 153, 0.14);
+  border-color: rgba(236, 72, 153, 0.28);
+}
+.playlist-copy-btn.is-liked-target:hover {
+  background: rgba(236, 72, 153, 0.24);
+}
+.playlist-copy-btn .icon {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+}
+.playlist-copy-btn small {
+  margin-left: auto;
+  color: rgba(255, 255, 255, 0.55);
+  font-size: 11.5px;
+}
+.playlist-copy-create {
+  display: flex;
+  gap: 6px;
+  margin-top: 10px;
+}
+.playlist-copy-create input {
+  flex: 1;
+  min-width: 0;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.06);
+  color: #f4f4f3;
+  font-size: 12.5px;
 }
 .playlist-batch-bar {
   display: flex;
