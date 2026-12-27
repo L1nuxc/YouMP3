@@ -780,6 +780,10 @@ impl FirebaseSync {
                 self.list_collection("followedArtists"),
                 self.list_collection("dislikes"),
             )?;
+        let remote_lyrics_offsets = self
+            .list_collection("lyricsOffsets")
+            .await
+            .unwrap_or_default();
 
         // --- Merge Favorites ---
         let local_favs: HashMap<String, Track> = self
@@ -1233,6 +1237,64 @@ impl FirebaseSync {
                             "createdAt": ts,
                             "updatedAt": ts,
                             "deletedAt": null,
+                        }),
+                    )
+                    .await;
+            }
+        }
+
+        // --- Merge Lyrics Sync Offsets (LWW per track) ---
+        let mut local_offsets: HashMap<String, (i64, i64)> = self
+            .db
+            .get_all_lyrics_offsets()
+            .into_iter()
+            .map(|(tid, ms, ts)| (tid, (ms, ts)))
+            .collect();
+        let mut remote_offset_map: HashMap<String, Map<String, Value>> = HashMap::new();
+        for d in remote_lyrics_offsets {
+            let tid = d
+                .get("trackId")
+                .or_else(|| d.get("_docId"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if !tid.is_empty() {
+                remote_offset_map.insert(tid, d);
+            }
+        }
+        for (tid, r) in &remote_offset_map {
+            let r_updated = r.get("updatedAt").and_then(|v| v.as_i64()).unwrap_or(0);
+            let r_offset = r
+                .get("offsetMs")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0)
+                .clamp(-60000, 60000);
+            let local_ts = local_offsets.get(tid).map(|&(_, ts)| ts).unwrap_or(-1);
+            if r_updated > local_ts {
+                let (saved_ms, saved_ts) = self.db.set_lyrics_offset(
+                    tid,
+                    r_offset,
+                    if r_updated > 0 { Some(r_updated) } else { Some(now) },
+                );
+                local_offsets.insert(tid.clone(), (saved_ms, saved_ts));
+            }
+        }
+        for (tid, &(offset_ms, updated_at)) in &local_offsets {
+            let l_updated = if updated_at > 0 { updated_at } else { now };
+            let r_updated = remote_offset_map
+                .get(tid)
+                .and_then(|r| r.get("updatedAt"))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(-1);
+            if !remote_offset_map.contains_key(tid) || l_updated > r_updated {
+                let _ = self
+                    .put_doc(
+                        "lyricsOffsets",
+                        &safe_doc_id(tid),
+                        json!({
+                            "trackId": tid.chars().take(160).collect::<String>(),
+                            "offsetMs": offset_ms.clamp(-60000, 60000),
+                            "updatedAt": l_updated,
                         }),
                     )
                     .await;

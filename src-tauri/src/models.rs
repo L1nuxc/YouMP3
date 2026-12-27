@@ -74,6 +74,8 @@ pub struct HistoryEntry {
     pub track_duration_sec: f64,
     pub completion_ratio: f64,
     pub outcome: String,
+    #[serde(default)]
+    pub context: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -343,6 +345,37 @@ pub struct SeedArtist {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct TasteArtist {
+    pub id: i64,
+    pub name: String,
+    #[serde(default)]
+    pub picture_url: String,
+    #[serde(default)]
+    pub position: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct GraphNeighbor {
+    pub artist_id: i64,
+    pub name: String,
+    #[serde(default)]
+    pub picture_url: String,
+    #[serde(default)]
+    pub weight: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct TrackFeatures {
+    pub track_id: String,
+    pub bpm: f64,
+    pub gain: f64,
+    pub release_year: i64,
+    pub rank: i64,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct UserProfile {
     pub seed_artists: Vec<SeedArtist>,
     pub seed_album_ids: Vec<i64>,
@@ -350,4 +383,18 @@ pub struct UserProfile {
     pub recent_track_ids: Vec<String>,
     pub disliked_track_ids: Vec<String>,
     pub disliked_artist_ids: Vec<i64>,
+    #[serde(default)]
+    pub taste_artist_ids: Vec<i64>,
+    #[serde(default)]
+    pub wave_recent_track_ids: Vec<String>,
+    #[serde(default)]
+    pub wave_skipped_track_ids: Vec<String>,
+    #[serde(default)]
+    pub wave_recent_artist_counts: HashMap<i64, i64>,
+    #[serde(default)]
+    pub all_heard_track_ids: Vec<String>,
+    #[serde(default)]
+    pub forgotten_favorites: Vec<Track>,
+    #[serde(default)]
+    pub recent_searches: Vec<String>,
 }

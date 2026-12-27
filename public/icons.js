@@ -33,6 +33,8 @@ const names = {
   table: 'table-2',
   help: 'circle-help',
   chevron: 'chevron-down',
+  history: 'clock',
+  copy: 'clipboard',
 };
 export function resolveIconId(name) {
   return names[name] || name || 'play';

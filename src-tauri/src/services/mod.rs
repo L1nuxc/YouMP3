@@ -7,6 +7,7 @@ pub mod prewarm;
 pub mod resolver;
 pub mod search;
 pub mod soundcloud;
+pub mod wave;
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use std::net::SocketAddr;

@@ -117,6 +117,13 @@ rules_version = '2';
 //     - playedAt: int (required, immutable, epoch ms)
 //     - outcome: string (required, enum: 'started'|'early_skip'|'mid_skip'|'played'|'completed')
 //
+// Collection: users/{uid}/lyricsOffsets/{docId}
+//   Document ID: 1..180 chars (e.g., safeDocId(trackId))
+//   Fields:
+//     - trackId: string (required, immutable, 1..160 chars)
+//     - offsetMs: int (required, >= -60000 and <= 60000)
+//     - updatedAt: int (required, epoch ms)
+//
 // ===============================================================
 
 service cloud.firestore {
@@ -427,6 +434,18 @@ service cloud.firestore {
              data.outcome in ['started', 'early_skip', 'mid_skip', 'played', 'completed'];
     }
 
+    function isValidLyricsOffset(data) {
+      return hasOnlyAllowedFields([
+               'trackId',
+               'offsetMs',
+               'updatedAt'
+             ]) &&
+             hasRequiredFields(['trackId', 'offsetMs', 'updatedAt']) &&
+             isValidString(data.trackId, 1, 160) &&
+             data.offsetMs is int && data.offsetMs >= -60000 && data.offsetMs <= 60000 &&
+             isValidTimestampMs(data.updatedAt);
+    }
+
     // ===============================================================
     // User-Scoped Sync Collections
     // ===============================================================
@@ -532,6 +551,21 @@ service cloud.firestore {
                          uidNotModified() &&
                          areImmutableFieldsUnchanged(['trackId', 'playedAt']) &&
                          isValidHistoryEntry(request.resource.data);
+        allow delete: if isOwner(uid);
+      }
+
+      // Per-track lyrics synchronization offsets (cross-device LWW sync)
+      match /lyricsOffsets/{docId} {
+        allow read: if isOwner(uid);
+        allow create: if isOwner(uid) &&
+                         isValidDocId(docId) &&
+                         uidUnchanged() &&
+                         isValidLyricsOffset(request.resource.data);
+        allow update: if isOwner(uid) &&
+                         isValidDocId(docId) &&
+                         uidNotModified() &&
+                         areImmutableFieldsUnchanged(['trackId']) &&
+                         isValidLyricsOffset(request.resource.data);
         allow delete: if isOwner(uid);
       }
     }

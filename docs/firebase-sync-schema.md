@@ -60,3 +60,10 @@
 
 Скользящее окно последних прослушиваний (до 50 последних записей):
 - `trackId`, `title`, `artist`, `artistId`, `album`, `albumId`, `coverUrl`, `durationSec`, `playedAt`, `outcome`
+
+### `users/{uid}/lyricsOffsets/{docId}`
+
+Персональный сдвиг синхронизации текста по каждому треку (LWW по `updatedAt`):
+- `trackId: string`
+- `offsetMs: int` (`-60000..60000`)
+- `updatedAt: int` (epoch ms)

@@ -94,13 +94,14 @@ export async function getLyrics(db, track, { force = false } = {}) {
         ? 'plain'
         : 'not_found';
 
+  const savedOffset = db.getLyricsOffset?.(trackId);
   const saved = db.saveLyrics({
     track_id: trackId,
     synced_lrc: match?.syncedLyrics || null,
     plain_lyrics: match?.plainLyrics || null,
     instrumental: Boolean(match?.instrumental),
     status,
-    offset_ms: existing?.offset_ms || 0,
+    offset_ms: savedOffset ? savedOffset.offset_ms : existing?.offset_ms || 0,
     source: 'lrclib',
     updated_at: Date.now(),
   });

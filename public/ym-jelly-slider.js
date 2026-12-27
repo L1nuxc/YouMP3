@@ -5,16 +5,24 @@ export function crossfadeLabel(seconds) {
   return val > 0 ? `${val.toLocaleString('ru-RU')} с` : 'Выкл.';
 }
 
-export function mountJellySlider(input) {
+export function mountJellySlider(input, options = {}) {
   const slider = input?.closest('.jelly-slider');
   if (!slider || slider.dataset.jellyMounted === 'true') return;
   slider.dataset.jellyMounted = 'true';
 
+  const formatLabel =
+    typeof options.formatLabel === 'function' ? options.formatLabel : crossfadeLabel;
+  const formatAria =
+    typeof options.ariaValueText === 'function'
+      ? options.ariaValueText
+      : (value, text) => (Number(value) ? text : 'Выключен');
+
   const label = slider.querySelector('.jelly-label');
   const output =
     slider.parentElement?.querySelector('output') || document.getElementById('crossfade-label');
-  const maxVal = () => Math.max(1, Number(input.max) || 8);
-  const ratio = () => unit((Number(input.value) || 0) / maxVal());
+  const minVal = () => (Number.isFinite(Number(input.min)) ? Number(input.min) : 0);
+  const maxVal = () => Math.max(minVal() + 1, Number(input.max) || 8);
+  const ratio = () => unit(((Number(input.value) || minVal()) - minVal()) / (maxVal() - minVal()));
 
   const position = springState(ratio());
   const bubble = springState(0);
@@ -35,10 +43,10 @@ export function mountJellySlider(input) {
     position.velocity = lag.velocity = 0;
     slider.style.setProperty('--jelly-position', String(r));
     slider.style.setProperty('--jelly-lag', String(r));
-    const text = crossfadeLabel(input.value);
+    const text = formatLabel(input.value);
     if (label) label.textContent = text;
     if (output) output.textContent = text;
-    input.setAttribute('aria-valuetext', Number(input.value) ? text : 'Выключен');
+    input.setAttribute('aria-valuetext', formatAria(input.value, text));
   }
 
   function updatePointer(event) {
@@ -107,10 +115,10 @@ export function mountJellySlider(input) {
   applyStatic();
 
   input.addEventListener('input', () => {
-    const text = crossfadeLabel(input.value);
+    const text = formatLabel(input.value);
     if (label) label.textContent = text;
     if (output) output.textContent = text;
-    input.setAttribute('aria-valuetext', Number(input.value) ? text : 'Выключен');
+    input.setAttribute('aria-valuetext', formatAria(input.value, text));
     update();
   });
   input.addEventListener('pointerdown', (event) => {

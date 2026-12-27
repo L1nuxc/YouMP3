@@ -22,8 +22,12 @@
   gap: 5px;
   overflow: visible;
 }
+body.music-platform #workspace {
+  scrollbar-gutter: stable;
+}
 .music-platform .catalog-card:hover {
   background: transparent;
+  transform: none;
 }
 .music-platform .catalog-card-art {
   margin-bottom: 5px;
@@ -112,9 +116,7 @@
     transform: none;
   }
 }
-.music-platform
-  .music-track-row
-  :is(.music-track-title button, .music-track-sub button, button.music-track-album),
+.music-platform .music-track-row :is(.music-track-title button, button.music-track-album),
 .music-platform .catalog-card strong,
 .music-platform .aw-user-meta :is(strong, small) {
   box-sizing: border-box;
@@ -126,9 +128,7 @@
   white-space: nowrap;
   overflow: hidden;
 }
-.music-platform
-  .music-track-row
-  :is(.music-track-title button, .music-track-sub button, button.music-track-album) {
+.music-platform .music-track-row :is(.music-track-title button, button.music-track-album) {
   display: block;
   line-height: 1.45;
   height: auto;
@@ -139,7 +139,24 @@
   text-align: center;
 }
 .music-platform .music-track-sub {
-  padding-inline: 1px;
+  display: block;
+  padding-inline: 2px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  line-height: 1.42;
+}
+.music-platform .music-track-sub > :is(button, span) {
+  display: inline;
+  padding: 0;
+  margin: 0;
+  min-height: 0;
+  height: auto;
+  border-radius: 0;
+  line-height: inherit;
+  white-space: nowrap;
+  vertical-align: baseline;
 }
 .music-platform .music-track-title {
   overflow: visible;
@@ -332,7 +349,7 @@ body.music-platform #settings-page .settings-card h2 {
   border: 0;
   flex-wrap: wrap;
 }
-#settings-page .pref-row > :first-child:not(.seek-stepper) {
+#settings-page .pref-row > :first-child {
   min-width: 0;
   flex: 1 1 190px;
 }

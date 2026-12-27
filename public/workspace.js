@@ -2,6 +2,7 @@ import { artistKey } from './artist-search.js';
 import { createIcon as icon } from './icons.js';
 import { renderLibrary } from './library-view.js';
 import { closeActiveSpringSelect, mountNativeSpringSelect } from './ym-spring-controls.js';
+import { mountJellySlider } from './ym-jelly-slider.js';
 const $ = (s) => document.querySelector(s),
   all = (s) => [...document.querySelectorAll(s)];
 const el = (tag, text, cls) => {
@@ -913,10 +914,6 @@ export function installWorkspace(ctx) {
       const id = read('last-track', null),
         j = job(id);
       if (j) ctx.restore(j, positionByTrack[id] || 0);
-      if (!document.body.classList.contains('music-platform') && !read('intro-complete', false))
-        setTimeout(() => {
-          if (!read('intro-complete', false)) showIntro();
-        }, 400);
     }
     renderPlaybackQueue();
   }
@@ -1538,77 +1535,6 @@ export function installWorkspace(ctx) {
   });
   window.addEventListener('resize', syncPanelInert);
   syncPanelInert();
-  const helpButton = button('Как пользоваться', showIntro, 'text-button', 'help');
-  $('.sidebar-bottom').prepend(helpButton);
-  function showIntro() {
-    if (document.querySelector('dialog[open]')) return;
-    const d = el('dialog', undefined, 'intro-dialog'),
-      pages = [
-        [
-          'Музыка остаётся у вас',
-          'Найдите трек в поиске или вставьте ссылку. YouMP3 определит сервис; несколько ссылок можно добавить сразу.',
-        ],
-        [
-          'Ваша библиотека',
-          'Добавляйте файлы перетаскиванием. Выбирайте вид, фильтруйте по BPM и тональности, собирайте подборки и выделяйте несколько треков.',
-        ],
-        [
-          'Плеер и работа со звуком',
-          'Пробел — пауза, стрелки — перемотка и громкость. Кнопка очереди показывает следующие треки. A и B повторяют выбранный участок; обрезка открывается в панели трека.',
-        ],
-        [
-          'Резервные копии и обновления',
-          'В настройках можно сделать резервную копию с музыкой и настройками. Обновления скачиваются только по вашей кнопке.',
-        ],
-      ];
-    let index = 0;
-    const step = el('small'),
-      title = el('h2'),
-      text = el('p'),
-      nav = el('div', undefined, 'dialog-actions'),
-      back = button('Назад', () => {
-        index--;
-        draw();
-      }),
-      next = button(
-        'Далее',
-        () => {
-          if (index === pages.length - 1) {
-            write('intro-complete', true);
-            d.close();
-          } else {
-            index++;
-            draw();
-          }
-        },
-        'primary',
-      );
-    nav.append(
-      button(
-        'Пропустить',
-        () => {
-          write('intro-complete', true);
-          d.close();
-        },
-        'text-button',
-      ),
-      back,
-      next,
-    );
-    d.append(icon('help'), step, title, text, nav);
-    function draw() {
-      step.textContent = 'Знакомство · ' + (index + 1) + ' / ' + pages.length;
-      title.textContent = pages[index][0];
-      text.textContent = pages[index][1];
-      back.disabled = index === 0;
-      next.querySelector('span').textContent = index === pages.length - 1 ? 'Начать' : 'Далее';
-    }
-    d.addEventListener('close', () => d.remove(), { once: true });
-    document.body.append(d);
-    draw();
-    d.setAttribute('closedby', 'any');
-    d.showModal();
-  }
   const settings = $('.settings-card'),
     storage = el('details', undefined, 'storage-details');
   storage.append(
@@ -1751,42 +1677,26 @@ export function installWorkspace(ctx) {
   $('#storage-settings').append(storage);
   settings.append($('#mode-section'));
   const stepSection = $('#playback-settings');
-  const stepLabel = el('div', 'Шаг перемотки', 'pref-row');
-  const steps = [5, 10, 15, 30];
-  const stepGroup = el('div', undefined, 'seek-stepper');
-  const stepValue = el('output');
-  stepValue.setAttribute('aria-label', 'Шаг перемотки');
-  let stepIndex = Math.max(0, steps.indexOf(Number(read('seek-step', 5))));
-  const minus = button('−', () => changeStep(-1));
-  const plus = button('+', () => changeStep(1));
-  minus.setAttribute('aria-label', 'Уменьшить шаг перемотки');
-  plus.setAttribute('aria-label', 'Увеличить шаг перемотки');
-  function changeStep(direction) {
-    stepIndex = Math.max(0, Math.min(steps.length - 1, stepIndex + direction));
-    stepValue.textContent = steps[stepIndex] + ' с';
-    minus.disabled = stepIndex === 0;
-    plus.disabled = stepIndex === steps.length - 1;
-    if (!direction) return;
-    if (!matchMedia('(prefers-reduced-motion: reduce)').matches)
-      stepValue.animate(
-        [
-          { transform: 'translateY(' + direction * 13 + 'px)', opacity: 0 },
-          { transform: 'none', opacity: 1 },
-        ],
-        { duration: 220 },
-      );
-    write('seek-step', steps[stepIndex]);
-    syncSeekStepLabels();
+  const seekStepInput = $('#seek-step-setting');
+  if (seekStepInput) {
+    const savedStep = Math.max(
+      5,
+      Math.min(30, Math.round((Number(read('seek-step', 5)) || 5) / 5) * 5),
+    );
+    seekStepInput.value = String(savedStep);
+    mountJellySlider(seekStepInput, {
+      formatLabel: (v) => `${Number(v) || 5} с`,
+      ariaValueText: (v) => `${Number(v) || 5} секунд`,
+    });
+    seekStepInput.addEventListener('input', () => {
+      const val = Math.max(5, Math.min(30, Number(seekStepInput.value) || 5));
+      write('seek-step', val);
+      syncSeekStepLabels();
+    });
   }
-  changeStep(0);
-  stepGroup.append(minus, stepValue, plus);
-  stepLabel.append(stepGroup);
   const playerSettingsActions = el('div', undefined, 'settings-actions');
-  playerSettingsActions.append(
-    button('Горячие клавиши', showShortcuts),
-    button('Повторить знакомство', showIntro),
-  );
-  stepSection.append(stepLabel, playerSettingsActions);
+  playerSettingsActions.append(button('Горячие клавиши', showShortcuts));
+  stepSection.append(playerSettingsActions);
   function showShortcuts() {
     const d = el('dialog', undefined, 'shortcuts-dialog');
     d.append(el('h2', 'Горячие клавиши'));
@@ -2070,7 +1980,6 @@ export function installWorkspace(ctx) {
     attachOnline,
     clearOnline,
     updateUpdates,
-    showIntro,
     importFiles,
     savePreferences,
     saveTrackPosition,

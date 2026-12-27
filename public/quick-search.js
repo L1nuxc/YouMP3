@@ -109,16 +109,19 @@ export function createQuickSearchPalette({
     const { searchHistory = [], playlists = [], recentTracks = [] } = getLocalData?.() || {};
     const parts = [];
 
-    if (searchHistory.length) {
+    const cleanHistory = searchHistory
+      .map((h) => (typeof h === 'string' ? h : String(h?.query || '')).trim())
+      .filter((q) => q && q !== '[object Object]');
+    if (cleanHistory.length) {
       parts.push(`<div class="qs-group">
         <div class="qs-group-head">Недавний поиск</div>
         <div class="qs-chips">
-          ${searchHistory
+          ${cleanHistory
             .slice(0, 8)
             .map(
-              (h) => `<span class="qs-chip-wrap">
-                <button type="button" class="pill-chip" data-qs-query="${esc(h.query)}">${iconMarkup('history')}${esc(h.query)}</button>
-                <button type="button" class="qs-chip-del" data-qs-del-hist="${esc(h.query)}" aria-label="Удалить">${iconMarkup('x')}</button>
+              (q) => `<span class="qs-chip-wrap">
+                <button type="button" class="pill-chip" data-qs-query="${esc(q)}">${iconMarkup('clock')}${esc(q)}</button>
+                <button type="button" class="qs-chip-del" data-qs-del-hist="${esc(q)}" aria-label="Удалить">${iconMarkup('x')}</button>
               </span>`,
             )
             .join('')}

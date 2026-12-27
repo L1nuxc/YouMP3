@@ -192,6 +192,18 @@ test('Phase 4.3: Google auth state nonce validation & bidirectional LWW/tombston
       fields: remotePlDoc.fields,
     });
 
+    // Seed local lyrics offset and remote lyrics offset (from "Android")
+    db.setLyricsOffset('dz:local1', 1500, Date.now());
+    const remoteOffsetDoc = toFirestoreDoc({
+      trackId: 'dz:android1',
+      offsetMs: -1000,
+      updatedAt: Date.now(),
+    });
+    remoteStore.set(`${base}/lyricsOffsets/dz_android1`, {
+      name: `${base}/lyricsOffsets/dz_android1`,
+      fields: remoteOffsetDoc.fields,
+    });
+
     // Reject invalid nonce
     await assert.rejects(
       () =>
@@ -240,6 +252,15 @@ test('Phase 4.3: Google auth state nonce validation & bidirectional LWW/tombston
 
     // Remote playlist kept its exact ID across devices
     assert.ok(db.getPlaylist('android-pl-1'), 'remote playlist ID preserved locally');
+
+    // Lyrics sync offsets merged bidirectionally (PC <-> Android)
+    assert.equal(
+      db.getLyricsOffset('dz:android1')?.offset_ms,
+      -1000,
+      'pulled remote lyrics offset',
+    );
+    const pushedOffset = fromFirestoreDoc(remoteStore.get(`${base}/lyricsOffsets/dz_local1`));
+    assert.equal(pushedOffset?.offsetMs, 1500, 'pushed local lyrics offset to Firestore');
 
     // Delete local favorite -> tombstone propagates to remote on next sync
     db.setFavorite('dz:local1', false);

@@ -395,14 +395,21 @@ export function createFirebaseSync({
         });
 
         // 2. Pull remote collections in parallel
-        const [remoteFavs, remotePlaylists, remoteAlbums, remoteArtists, remoteDislikes] =
-          await Promise.all([
-            listCollection('favorites'),
-            listCollection('playlists'),
-            listCollection('savedAlbums'),
-            listCollection('followedArtists'),
-            listCollection('dislikes'),
-          ]);
+        const [
+          remoteFavs,
+          remotePlaylists,
+          remoteAlbums,
+          remoteArtists,
+          remoteDislikes,
+          remoteLyricsOffsets,
+        ] = await Promise.all([
+          listCollection('favorites'),
+          listCollection('playlists'),
+          listCollection('savedAlbums'),
+          listCollection('followedArtists'),
+          listCollection('dislikes'),
+          listCollection('lyricsOffsets').catch(() => []),
+        ]);
 
         // --- Merge Favorites (union + LWW + tombstones) ---
         const localFavs = new Map(db.getFavorites().map((t) => [t.id, t]));
@@ -747,6 +754,35 @@ export function createFirebaseSync({
                 deletedAt: tb.deleted_at,
               });
             }
+          }
+        }
+
+        // --- Merge Lyrics Sync Offsets (LWW per track) ---
+        const localOffsets = new Map(
+          (db.getAllLyricsOffsets?.() || []).map((o) => [o.track_id, o]),
+        );
+        const remoteOffsetMap = new Map(
+          remoteLyricsOffsets.map((d) => [String(d.trackId || d._docId || ''), d]),
+        );
+        for (const [tid, r] of remoteOffsetMap) {
+          if (!tid) continue;
+          const rUpdated = Number(r.updatedAt || 0);
+          const rOffset = Math.max(-60000, Math.min(60000, Math.round(Number(r.offsetMs || 0))));
+          const local = localOffsets.get(tid);
+          if (!local || rUpdated > Number(local.updated_at || 0)) {
+            const updated = db.setLyricsOffset?.(tid, rOffset, rUpdated || now);
+            if (updated) localOffsets.set(tid, updated);
+          }
+        }
+        for (const [tid, o] of localOffsets) {
+          const r = remoteOffsetMap.get(tid);
+          const lUpdated = Number(o.updated_at || now);
+          if (!r || lUpdated > Number(r.updatedAt || 0)) {
+            await putDoc('lyricsOffsets', safeDocId(tid), {
+              trackId: String(tid).slice(0, 160),
+              offsetMs: Math.max(-60000, Math.min(60000, Math.round(Number(o.offset_ms || 0)))),
+              updatedAt: lUpdated,
+            }).catch(() => {});
           }
         }
 

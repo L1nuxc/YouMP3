@@ -4,6 +4,8 @@ import { selectPillButton, syncTabPill } from './ym-tab-pill.js';
 // Redesigned Catalog Search, Artist/Album/Playlist Detail Views, Listener Library, Mode Picker & Source Switcher.
 import { iconMarkup } from './icons.js';
 import { createQuickSearchPalette } from './quick-search.js';
+import { WaveVisualizer } from './ym-wave.js';
+import { openArtistPicker } from './artist-picker.js';
 
 function esc(value) {
   return String(value ?? '')
@@ -79,6 +81,7 @@ export function createMusicPlatformController({
   onShowPage,
   onModeChanged,
   onLikesChanged,
+  onLyricsOffsetsSynced,
 }) {
   const state = {
     mode: localStorage.getItem('app-mode') || 'listener',
@@ -99,7 +102,15 @@ export function createMusicPlatformController({
     favoritesOfflineOnly: false,
     favoritesSort: 'recent', // 'recent' | 'title' | 'artist' | 'duration'
     libraryHistoryExpanded: false,
-    waveMood: 'mix', // 'mix' | 'discovery' | 'familiar' | 'chill' | 'energy'
+    waveCharacter: 'balance', // 'familiar' | 'balance' | 'discovery'
+    waveMood: 'any', // 'any' | 'calm' | 'energetic' | 'focus'
+    waveLanguage: 'any', // 'any' | 'ru' | 'foreign'
+    waveTunerOpen: false,
+    waveSessionId: '',
+    waveBasisArtists: [],
+    wavePersonalized: false,
+    waveSessionLikedArtists: new Set(),
+    waveSessionSkippedArtists: new Set(),
     waveLoading: false,
     playlistSort: 'custom', // 'custom' | 'added_desc' | 'added_asc' | 'title' | 'artist' | 'duration'
     playlistFilter: '',
@@ -111,6 +122,7 @@ export function createMusicPlatformController({
       playlists: [],
       savedAlbums: [],
       followedArtists: [],
+      tasteArtists: [],
       history: [],
       searchHistory: [],
       dislikes: [],
@@ -129,6 +141,169 @@ export function createMusicPlatformController({
   let homeFeedRequest = 0;
   let homeFeedAbort = null;
   let homeMixRequest = 0;
+  let waveVisualizer = null;
+
+  // Restore saved Wave tuning settings
+  try {
+    const savedWave = JSON.parse(localStorage.getItem('wave-settings') || 'null');
+    if (savedWave && typeof savedWave === 'object') {
+      if (['familiar', 'balance', 'discovery'].includes(savedWave.character)) {
+        state.waveCharacter = savedWave.character;
+      }
+      if (['any', 'calm', 'energetic', 'focus'].includes(savedWave.mood)) {
+        state.waveMood = savedWave.mood;
+      }
+      if (['any', 'ru', 'foreign'].includes(savedWave.language)) {
+        state.waveLanguage = savedWave.language;
+      }
+    }
+  } catch {}
+
+  function saveWaveSettings() {
+    try {
+      localStorage.setItem(
+        'wave-settings',
+        JSON.stringify({
+          character: state.waveCharacter,
+          mood: state.waveMood,
+          language: state.waveLanguage,
+        }),
+      );
+    } catch {}
+  }
+
+  function getActiveWavePresetId() {
+    if (state.waveLanguage !== 'any') return 'custom';
+    if (state.waveCharacter === 'balance' && state.waveMood === 'any') return 'mix';
+    if (state.waveCharacter === 'discovery' && state.waveMood === 'any') return 'discovery';
+    if (state.waveCharacter === 'familiar' && state.waveMood === 'any') return 'familiar';
+    if (state.waveCharacter === 'balance' && state.waveMood === 'calm') return 'calm';
+    if (state.waveCharacter === 'balance' && state.waveMood === 'energetic') return 'energetic';
+    if (state.waveCharacter === 'balance' && state.waveMood === 'focus') return 'focus';
+    return 'custom';
+  }
+
+  function getWavePaletteKey() {
+    if (state.waveMood && state.waveMood !== 'any') return state.waveMood;
+    if (state.waveCharacter === 'discovery') return 'discovery';
+    if (state.waveCharacter === 'familiar') return 'familiar';
+    return 'balance';
+  }
+
+  function isWaveActive() {
+    return engine.context === 'wave' || engine.context === 'wave-offline';
+  }
+
+  function waveFootnoteHtml() {
+    const cur = engine.current;
+    const playingWave = isWaveActive() && Boolean(cur);
+    if (state.waveLoading) {
+      return 'Подбираем свежие треки для вашей волны…';
+    }
+    if (playingWave) {
+      const reason = cur.wave_reason ? ` · ${esc(cur.wave_reason)}` : '';
+      return `<strong>${esc(cur.title)}</strong> — ${esc(cur.artist)}${reason}`;
+    }
+    const labels = [];
+    if (state.waveCharacter === 'discovery') labels.push('Новые открытия');
+    else if (state.waveCharacter === 'familiar') labels.push('Знакомое');
+    if (state.waveMood === 'calm') labels.push('Спокойно');
+    else if (state.waveMood === 'energetic') labels.push('Бодро');
+    else if (state.waveMood === 'focus') labels.push('Фокус');
+    if (state.waveLanguage === 'ru') labels.push('Русский');
+    else if (state.waveLanguage === 'foreign') labels.push('Иностранный');
+
+    const basis = state.waveBasisArtists.length
+      ? state.waveBasisArtists
+      : (state.library.tasteArtists || [])
+          .slice(0, 3)
+          .map((a) => a.name)
+          .filter(Boolean);
+
+    if (labels.length && basis.length) {
+      return `${esc(labels.join(' · '))} · на основе ${esc(basis.slice(0, 3).join(', '))}`;
+    }
+    if (labels.length) {
+      return `Настройка потока: ${esc(labels.join(' · '))}`;
+    }
+    if (basis.length) {
+      return `Подстраивается под ваш вкус · ${esc(basis.slice(0, 3).join(', '))}`;
+    }
+    if (state.library.favorites.length || state.library.history.length) {
+      return 'Подстраивается под ваш вкус · каждый запуск — новые треки';
+    }
+    return 'Знакомимся с вашим вкусом · лайкайте треки или выберите исполнителей';
+  }
+
+  function syncWaveHeroUI() {
+    if (!homeRoot) return;
+    const hero = homeRoot.querySelector('.ym-wave-hero');
+    if (!hero) return;
+    const playingWave = isWaveActive() && (engine.playing || (engine.loading && !engine.paused));
+    const hasWaveTrack = isWaveActive() && Boolean(engine.current);
+
+    const playBtn = hero.querySelector('#home-start-wave');
+    if (playBtn) {
+      playBtn.disabled = Boolean(state.waveLoading);
+      playBtn.classList.toggle('is-paused', !playingWave);
+      const glyph = playingWave ? 'pause' : 'play';
+      if (playBtn.dataset.glyph !== glyph) {
+        playBtn.dataset.glyph = glyph;
+        playBtn.innerHTML = iconMarkup(glyph);
+      }
+      playBtn.setAttribute('aria-label', playingWave ? 'Пауза Моей волны' : 'Включить Мою волну');
+    }
+
+    const prevBtn = hero.querySelector('#wave-ctrl-prev');
+    const nextBtn = hero.querySelector('#wave-ctrl-next');
+    const dislikeBtn = hero.querySelector('#wave-ctrl-dislike');
+    if (prevBtn) prevBtn.disabled = !hasWaveTrack;
+    if (nextBtn) nextBtn.disabled = !hasWaveTrack;
+    if (dislikeBtn) {
+      dislikeBtn.hidden = !hasWaveTrack;
+      dislikeBtn.disabled = !hasWaveTrack;
+    }
+
+    const footnote = hero.querySelector('#wave-hero-footnote');
+    if (footnote) footnote.innerHTML = waveFootnoteHtml();
+
+    const activePreset = getActiveWavePresetId();
+    for (const chip of hero.querySelectorAll('[data-wave-preset]')) {
+      const act = chip.dataset.wavePreset === activePreset;
+      chip.classList.toggle('active', act);
+      chip.setAttribute('aria-pressed', String(act));
+    }
+    const tuneBtn = hero.querySelector('#wave-tune-toggle');
+    if (tuneBtn) {
+      const isCustom = activePreset === 'custom' || state.waveLanguage !== 'any';
+      tuneBtn.classList.toggle('has-custom', isCustom);
+      tuneBtn.setAttribute('aria-expanded', String(state.waveTunerOpen));
+    }
+    const tuner = hero.querySelector('#wave-tuner-panel');
+    if (tuner) {
+      tuner.hidden = !state.waveTunerOpen;
+      for (const b of tuner.querySelectorAll('[data-wave-char]')) {
+        const act = b.dataset.waveChar === state.waveCharacter;
+        b.classList.toggle('active', act);
+        b.setAttribute('aria-pressed', String(act));
+      }
+      for (const b of tuner.querySelectorAll('[data-wave-mood-axis]')) {
+        const act = b.dataset.waveMoodAxis === state.waveMood;
+        b.classList.toggle('active', act);
+        b.setAttribute('aria-pressed', String(act));
+      }
+      for (const b of tuner.querySelectorAll('[data-wave-lang]')) {
+        const act = b.dataset.waveLang === state.waveLanguage;
+        b.classList.toggle('active', act);
+        b.setAttribute('aria-pressed', String(act));
+      }
+      const tasteCountEl = tuner.querySelector('#wave-tuner-taste-count');
+      if (tasteCountEl) {
+        const n = state.library.tasteArtists?.length || 0;
+        tasteCountEl.textContent = n ? `Любимые исполнители (${n})` : 'Выбрать исполнителей';
+      }
+    }
+  }
   document.addEventListener(
     'error',
     (event) => {
@@ -324,6 +499,7 @@ export function createMusicPlatformController({
         playlists: data.playlists || [],
         savedAlbums: data.savedAlbums || [],
         followedArtists: data.followedArtists || [],
+        tasteArtists: data.tasteArtists || [],
         history: data.history || [],
         searchHistory: data.searchHistory || [],
         dislikes: data.dislikes || [],
@@ -336,6 +512,9 @@ export function createMusicPlatformController({
         ...state.library.history,
         ...state.library.playlists.flatMap((p) => p.tracks || []),
       ]);
+      if (data.lyricsOffsets && typeof data.lyricsOffsets === 'object') {
+        onLyricsOffsetsSynced?.(data.lyricsOffsets);
+      }
       onSidebarPlaylistsChanged?.(state.library.playlists, state.activePlaylistId);
       syncRowLikes();
       syncRowPlaylists();
@@ -431,6 +610,10 @@ export function createMusicPlatformController({
       }
       syncRowLikes();
       onLikesChanged?.();
+      if (nextFav && isWaveActive() && engine.current?.id === track.id) {
+        waveVisualizer?.celebrate();
+        if (track.artist_id > 0) state.waveSessionLikedArtists.add(Number(track.artist_id));
+      }
       renderListenerLibrary();
       renderFavoritesPage();
       if (homeRoot && !homeRoot.hidden) void renderHomePage();
@@ -1150,6 +1333,7 @@ export function createMusicPlatformController({
         ids.push(n);
       }
     };
+    for (const a of state.library.tasteArtists || []) push(a.id);
     for (const a of state.library.followedArtists) push(a.artist_id);
     for (const t of state.library.favorites) push(t.artist_id);
     for (const t of state.library.history) push(t.artist_id);
@@ -1190,29 +1374,19 @@ export function createMusicPlatformController({
       homeRoot.innerHTML = `<div class="home-shell"><div class="home-header"><div><h1>${timeGreeting()}</h1></div></div><div class="music-empty-box"><p>Загружаем главную…</p></div></div>`;
     }
 
-    const requestedGenre = state.homeGenre;
+    state.homeGenre = 0;
     const requestedToken = homeFeedRequest + 1;
-    const feed = await loadHomeFeed(requestedGenre, forceRefresh);
-    if (!homeRoot || requestedGenre !== state.homeGenre) return;
+    const feed = await loadHomeFeed(0, forceRefresh);
+    if (!homeRoot) return;
     if (feed === null && homeFeedAbort?.signal.aborted && homeFeedRequest !== requestedToken)
       return;
 
-    const genres = feed?.genres || [
-      { id: 0, name: 'Всё' },
-      { id: 116, name: 'Хип-хоп' },
-      { id: 132, name: 'Поп' },
-      { id: 152, name: 'Рок' },
-      { id: 85, name: 'Альтернатива' },
-      { id: 106, name: 'Электроника' },
-      { id: 113, name: 'Танцевальная' },
-      { id: 165, name: 'R&B' },
-      { id: 129, name: 'Джаз' },
-      { id: 98, name: 'Классика' },
-    ];
     const tracks = feed?.tracks || [];
+    const forgottenFavorites = feed?.forgottenFavorites || [];
     const playlists = feed?.playlists || [];
     const albums = feed?.albums || [];
     const artists = feed?.artists || [];
+    const isPersonalized = Boolean(feed?.personalized);
     const favs = getAllFavoriteTracks();
 
     // Quick Access tiles: ONLY user's own items (zero duplicate curated editorial playlists!)
@@ -1244,28 +1418,23 @@ export function createMusicPlatformController({
       });
     }
 
-    // Recent unique listening history (shown on "Всё")
+    // Recent unique listening history
     const recentUnique = [];
-    if (state.homeGenre === 0) {
-      const seenHist = new Set();
-      for (const h of state.library.history) {
-        if (!h?.id || seenHist.has(h.id)) continue;
-        seenHist.add(h.id);
-        recentUnique.push(h);
-        if (recentUnique.length >= 10) break;
-      }
+    const seenHist = new Set();
+    for (const h of state.library.history) {
+      if (!h?.id || seenHist.has(h.id)) continue;
+      seenHist.add(h.id);
+      recentUnique.push(h);
+      if (recentUnique.length >= 10) break;
     }
 
-    const activeGenreName = genres.find((g) => g.id === state.homeGenre)?.name || 'Всё';
-    const chartTitle = state.homeGenre === 0 ? 'Популярно сейчас' : `Чарт · ${activeGenreName}`;
+    const chartTitle = isPersonalized ? 'Подобрано для вас' : 'Популярно сейчас';
     const visibleTracks = state.homeShowAllTracks ? tracks : tracks.slice(0, 8);
-    const mix = state.homeGenre === 0 ? state.homeMix : null;
+    const mix = state.homeMix;
 
-    const genreSig = genres.map((g) => g.id).join(',');
     const existingShell = homeRoot.querySelector('.home-shell');
-    const existingGenres = homeRoot.querySelector('.home-genres-bar');
-    const needsShellRebuild =
-      !existingShell || !existingGenres || existingGenres.dataset.genreSig !== genreSig;
+    const existingHero = homeRoot.querySelector('.ym-wave-hero');
+    const needsShellRebuild = !existingShell || !existingHero;
 
     const quickHtml = quickTiles
       .map((tile) => {
@@ -1315,9 +1484,21 @@ export function createMusicPlatformController({
           playlists.length
             ? `<section class="home-section">
                 <div class="music-section-head">
-                  <h2>${state.homeGenre === 0 ? 'Подборки и плейлисты' : `Плейлисты · ${esc(activeGenreName)}`}</h2>
+                  <h2>${isPersonalized ? 'Подборки для вас' : 'Подборки и плейлисты'}</h2>
                 </div>
                 <div class="music-rail">${playlists.map(renderCatalogPlaylistCard).join('')}</div>
+              </section>`
+            : ''
+        }
+
+        ${
+          forgottenFavorites.length
+            ? `<section class="home-section">
+                <div class="music-section-head">
+                  <h2>Давно не слушали</h2>
+                  <button type="button" class="pill-chip" id="home-play-forgotten">${iconMarkup('play')}Включить</button>
+                </div>
+                <div class="music-rail" id="home-forgotten-rail">${forgottenFavorites.map(renderRecentTrackCard).join('')}</div>
               </section>`
             : ''
         }
@@ -1370,7 +1551,7 @@ export function createMusicPlatformController({
         ${
           artists.length
             ? `<section class="home-section">
-                <div class="music-section-head"><h2>Популярные артисты</h2></div>
+                <div class="music-section-head"><h2>${isPersonalized ? 'Исполнители для вас' : 'Популярные артисты'}</h2></div>
                 <div class="music-rail">${artists.map(renderArtistCard).join('')}</div>
               </section>`
             : ''
@@ -1378,13 +1559,20 @@ export function createMusicPlatformController({
       `;
 
     if (needsShellRebuild) {
-      const waveMoods = [
-        { id: 'mix', label: 'Моя волна' },
-        { id: 'discovery', label: 'Новые открытия' },
-        { id: 'familiar', label: 'Знакомое' },
-        { id: 'chill', label: 'Спокойно' },
-        { id: 'energy', label: 'Бодро' },
+      waveVisualizer?.destroy();
+      waveVisualizer = null;
+
+      const wavePresets = [
+        { id: 'mix', label: 'Моя волна', character: 'balance', mood: 'any' },
+        { id: 'discovery', label: 'Новые открытия', character: 'discovery', mood: 'any' },
+        { id: 'familiar', label: 'Знакомое', character: 'familiar', mood: 'any' },
+        { id: 'calm', label: 'Спокойно', character: 'balance', mood: 'calm' },
+        { id: 'energetic', label: 'Бодро', character: 'balance', mood: 'energetic' },
+        { id: 'focus', label: 'Фокус', character: 'balance', mood: 'focus' },
       ];
+      const activePreset = getActiveWavePresetId();
+      const tasteCount = state.library.tasteArtists?.length || 0;
+
       homeRoot.innerHTML = `<div class="home-shell">
         <div class="home-header">
           <div>
@@ -1398,72 +1586,155 @@ export function createMusicPlatformController({
           </div>
         </div>
 
-        <section class="home-wave-hero" aria-label="Моя волна">
-          <div class="home-wave-copy">
-            <span class="home-wave-kicker">Бесконечный поток</span>
-            <h2>Моя волна</h2>
-            <div class="home-wave-moods">
-              ${waveMoods
+        <section class="ym-wave-hero" aria-label="Моя волна">
+          <canvas class="ym-wave-canvas" aria-hidden="true"></canvas>
+          <div class="ym-wave-main">
+            <div class="ym-wave-title-row">
+              <h2>Моя волна</h2>
+            </div>
+            <div class="ym-wave-controls">
+              <button type="button" class="ym-wave-ctrl-btn" id="wave-ctrl-prev" aria-label="Предыдущий трек" title="Предыдущий трек">${iconMarkup('previous')}</button>
+              <button type="button" class="ym-wave-play is-paused" id="home-start-wave" data-glyph="play" aria-label="Включить Мою волну">${iconMarkup('play')}</button>
+              <button type="button" class="ym-wave-ctrl-btn" id="wave-ctrl-next" aria-label="Следующий трек" title="Следующий трек">${iconMarkup('next')}</button>
+              <button type="button" class="ym-wave-ctrl-btn is-dislike" id="wave-ctrl-dislike" aria-label="Не предлагать этот трек" title="Не моё — пропустить и не предлагать" hidden>${iconMarkup('close')}</button>
+            </div>
+            <span class="ym-wave-footnote" id="wave-hero-footnote">${waveFootnoteHtml()}</span>
+
+            <div class="ym-wave-presets" role="group" aria-label="Пресеты Моей волны">
+              ${wavePresets
                 .map(
-                  (m) =>
-                    `<button type="button" class="pill-chip${state.waveMood === m.id ? ' active' : ''}" data-wave-mood="${m.id}" aria-pressed="${state.waveMood === m.id}">${esc(m.label)}</button>`,
+                  (p) =>
+                    `<button type="button" class="ym-wave-chip${activePreset === p.id ? ' active' : ''}" data-wave-preset="${p.id}" data-char="${p.character}" data-mood="${p.mood}" aria-pressed="${activePreset === p.id}">${esc(p.label)}</button>`,
                 )
                 .join('')}
+              <button type="button" class="ym-wave-chip is-tune" id="wave-tune-toggle" aria-expanded="${state.waveTunerOpen}">
+                ${iconMarkup('sliders-horizontal')}<span>Настроить</span>
+              </button>
+            </div>
+
+            <div class="ym-wave-tuner" id="wave-tuner-panel"${state.waveTunerOpen ? '' : ' hidden'}>
+              <div class="ym-wave-axis">
+                <span class="ym-wave-axis-label">Характер</span>
+                <div class="ym-wave-axis-pills">
+                  <button type="button" class="ym-wave-axis-btn" data-wave-char="familiar">Знакомое</button>
+                  <button type="button" class="ym-wave-axis-btn" data-wave-char="balance">Баланс</button>
+                  <button type="button" class="ym-wave-axis-btn" data-wave-char="discovery">Открытия</button>
+                </div>
+              </div>
+              <div class="ym-wave-axis">
+                <span class="ym-wave-axis-label">Настроение</span>
+                <div class="ym-wave-axis-pills">
+                  <button type="button" class="ym-wave-axis-btn" data-wave-mood-axis="any">Любое</button>
+                  <button type="button" class="ym-wave-axis-btn" data-wave-mood-axis="calm">Спокойно</button>
+                  <button type="button" class="ym-wave-axis-btn" data-wave-mood-axis="energetic">Бодро</button>
+                  <button type="button" class="ym-wave-axis-btn" data-wave-mood-axis="focus">Фокус</button>
+                </div>
+              </div>
+              <div class="ym-wave-axis">
+                <span class="ym-wave-axis-label">Язык</span>
+                <div class="ym-wave-axis-pills">
+                  <button type="button" class="ym-wave-axis-btn" data-wave-lang="any">Любой</button>
+                  <button type="button" class="ym-wave-axis-btn" data-wave-lang="ru">Русский</button>
+                  <button type="button" class="ym-wave-axis-btn" data-wave-lang="foreign">Иностранный</button>
+                </div>
+              </div>
+              <div class="ym-wave-tuner-footer">
+                <button type="button" class="ym-wave-tuner-link" id="wave-tuner-artists-btn">
+                  ${iconMarkup('circle-user-round')}<span id="wave-tuner-taste-count">${tasteCount ? `Любимые исполнители (${tasteCount})` : 'Выбрать исполнителей'}</span>
+                </button>
+                <button type="button" class="ym-wave-tuner-reset" id="wave-tuner-reset">Сбросить</button>
+              </div>
             </div>
           </div>
-          <button type="button" class="home-wave-play" id="home-start-wave" aria-label="Запустить Мою волну">
-            ${iconMarkup('play')}<span>Запустить</span>
-          </button>
         </section>
 
         <section class="home-quick-grid" id="home-quick-grid" aria-label="Быстрый доступ">${quickHtml}</section>
 
-        <div class="filter-row home-genres-wrap">
-          <div class="home-genres-bar tab-pill-group" data-genre-sig="${esc(genreSig)}" role="tablist" aria-label="Жанры и настроения">
-            ${genres
-              .map(
-                (g) =>
-                  `<button type="button" class="pill-chip${g.id === state.homeGenre ? ' active selected' : ''}${g.preferred ? ' is-preferred' : ''}" data-home-genre="${g.id}" aria-pressed="${g.id === state.homeGenre}">${esc(g.name)}</button>`,
-              )
-              .join('')}
-          </div>
-        </div>
-
         <div id="home-feed-body" class="home-feed-body">${feedBodyHtml}</div>
       </div>`;
+
+      const canvas = homeRoot.querySelector('.ym-wave-canvas');
+      if (canvas) {
+        waveVisualizer = new WaveVisualizer(canvas, {
+          isPlaying: () => Boolean(engine.playing),
+          getAudio: () => ({ ...engine.visualAudio(), palette: engine.palette }),
+          getMoodPaletteKey: () => getWavePaletteKey(),
+        });
+      }
 
       homeRoot.querySelector('#home-go-search')?.addEventListener('click', () => {
         quickSearch?.open();
       });
       homeRoot.querySelector('#home-start-wave')?.addEventListener('click', () => {
-        void startPersonalWave(state.waveMood);
+        if (isWaveActive() && engine.current) {
+          engine.toggle();
+          syncWaveHeroUI();
+        } else {
+          void startPersonalWave();
+        }
       });
-      for (const mBtn of homeRoot.querySelectorAll('[data-wave-mood]')) {
-        mBtn.addEventListener('click', () => {
-          state.waveMood = mBtn.dataset.waveMood;
-          for (const other of homeRoot.querySelectorAll('[data-wave-mood]')) {
-            const act = other.dataset.waveMood === state.waveMood;
-            other.classList.toggle('active', act);
-            other.setAttribute('aria-pressed', String(act));
-          }
-          void startPersonalWave(state.waveMood);
+      homeRoot.querySelector('#wave-ctrl-prev')?.addEventListener('click', () => {
+        if (isWaveActive()) engine.previous?.();
+      });
+      homeRoot.querySelector('#wave-ctrl-next')?.addEventListener('click', () => {
+        if (isWaveActive()) engine.next?.(false, true);
+      });
+      homeRoot.querySelector('#wave-ctrl-dislike')?.addEventListener('click', () => {
+        if (isWaveActive() && engine.current) void dislikeTrack(engine.current);
+      });
+      for (const pBtn of homeRoot.querySelectorAll('[data-wave-preset]')) {
+        pBtn.addEventListener('click', () => {
+          state.waveCharacter = pBtn.dataset.char || 'balance';
+          state.waveMood = pBtn.dataset.mood || 'any';
+          state.waveLanguage = 'any';
+          saveWaveSettings();
+          syncWaveHeroUI();
+          void startPersonalWave();
         });
       }
+      homeRoot.querySelector('#wave-tune-toggle')?.addEventListener('click', () => {
+        state.waveTunerOpen = !state.waveTunerOpen;
+        syncWaveHeroUI();
+      });
+      for (const b of homeRoot.querySelectorAll('[data-wave-char]')) {
+        b.addEventListener('click', () => {
+          state.waveCharacter = b.dataset.waveChar;
+          saveWaveSettings();
+          syncWaveHeroUI();
+          void startPersonalWave();
+        });
+      }
+      for (const b of homeRoot.querySelectorAll('[data-wave-mood-axis]')) {
+        b.addEventListener('click', () => {
+          state.waveMood = b.dataset.waveMoodAxis;
+          saveWaveSettings();
+          syncWaveHeroUI();
+          void startPersonalWave();
+        });
+      }
+      for (const b of homeRoot.querySelectorAll('[data-wave-lang]')) {
+        b.addEventListener('click', () => {
+          state.waveLanguage = b.dataset.waveLang;
+          saveWaveSettings();
+          syncWaveHeroUI();
+          void startPersonalWave();
+        });
+      }
+      homeRoot.querySelector('#wave-tuner-reset')?.addEventListener('click', () => {
+        state.waveCharacter = 'balance';
+        state.waveMood = 'any';
+        state.waveLanguage = 'any';
+        saveWaveSettings();
+        syncWaveHeroUI();
+        void startPersonalWave();
+      });
+      homeRoot.querySelector('#wave-tuner-artists-btn')?.addEventListener('click', () => {
+        void openTasteArtistsPicker();
+      });
       homeRoot.querySelector('#home-refresh-btn')?.addEventListener('click', () => {
         void renderHomePage({ forceRefresh: true });
       });
-      const genresBar = homeRoot.querySelector('.home-genres-bar');
-      for (const btn of genresBar.querySelectorAll('[data-home-genre]')) {
-        btn.addEventListener('click', () => {
-          const next = Number(btn.dataset.homeGenre) || 0;
-          if (next === state.homeGenre) return;
-          state.homeGenre = next;
-          state.homeShowAllTracks = false;
-          selectPillButton(genresBar, 'data-home-genre', next);
-          void renderHomePage();
-        });
-      }
-      requestAnimationFrame(() => syncTabPill(genresBar, false));
+      syncWaveHeroUI();
     } else {
       const greeting = homeRoot.querySelector('#home-greeting');
       if (greeting) greeting.textContent = timeGreeting();
@@ -1471,15 +1742,21 @@ export function createMusicPlatformController({
       if (quickGrid) quickGrid.innerHTML = quickHtml;
       const bodyEl = homeRoot.querySelector('#home-feed-body');
       if (bodyEl) bodyEl.innerHTML = feedBodyHtml;
-      const genresBar = homeRoot.querySelector('.home-genres-bar');
-      if (genresBar) syncTabPill(genresBar, false);
+      syncWaveHeroUI();
     }
 
     wireTrackContainer(homeRoot, tracks);
     const recentBox = homeRoot.querySelector('#home-recent-rail');
     if (recentBox && recentUnique.length) wireTrackContainer(recentBox, recentUnique);
+    const forgottenBox = homeRoot.querySelector('#home-forgotten-rail');
+    if (forgottenBox && forgottenFavorites.length)
+      wireTrackContainer(forgottenBox, forgottenFavorites);
     const mixBox = homeRoot.querySelector('#home-mix-tracks');
     if (mixBox && mix?.tracks?.length) wireTrackContainer(mixBox, mix.tracks);
+
+    homeRoot.querySelector('#home-play-forgotten')?.addEventListener('click', () => {
+      if (forgottenFavorites[0]) onPlayTrack?.(forgottenFavorites[0], forgottenFavorites);
+    });
 
     homeRoot.querySelector('#home-retry-btn')?.addEventListener('click', () => {
       void renderHomePage({ forceRefresh: true });
@@ -1659,18 +1936,20 @@ export function createMusicPlatformController({
     if (!state.query) {
       const charts = await loadCharts();
       if (state.query) return;
-      const history = state.library.searchHistory || [];
+      const history = (state.library.searchHistory || [])
+        .map((item) => (typeof item === 'string' ? item : String(item?.query || '')).trim())
+        .filter((q) => q && q !== '[object Object]');
       const historyHtml = history.length
-        ? `<div>
+        ? `<div class="search-history-section">
             <div class="music-section-head">
               <h2>Недавний поиск</h2>
-              <button type="button" class="pill-chip" id="clear-search-hist-btn">Очистить</button>
+              <button type="button" class="text-action-btn" id="clear-search-hist-btn">Очистить всё</button>
             </div>
             <div class="history-chips-row">
               ${history
                 .map(
                   (q) =>
-                    `<span class="search-history-pill"><button type="button" data-hist-query="${esc(q)}">${esc(q)}</button><button type="button" data-hist-del="${esc(q)}" aria-label="Удалить">${iconMarkup('close')}</button></span>`,
+                    `<span class="search-history-pill"><button type="button" class="search-history-term" data-hist-query="${esc(q)}">${iconMarkup('clock')}<span>${esc(q)}</span></button><button type="button" class="search-history-del" data-hist-del="${esc(q)}" aria-label="Удалить «${esc(q)}»" title="Удалить из истории">${iconMarkup('close')}</button></span>`,
                 )
                 .join('')}
             </div>
@@ -1682,7 +1961,7 @@ export function createMusicPlatformController({
       const chartArtists = show('artists') ? charts?.artists?.slice(0, 10) || [] : [];
       const chartAlbums = show('albums') ? charts?.albums?.slice(0, 10) || [] : [];
 
-      body.innerHTML = `${historyHtml}
+      const nextHtml = `${historyHtml}
         ${
           chartTracks.length
             ? `<div><div class="music-section-head"><h2>Популярно сейчас</h2></div><div class="music-track-list">${chartTracks
@@ -1702,6 +1981,15 @@ export function createMusicPlatformController({
             ? `<div><div class="music-section-head"><h2>Альбомы</h2></div><div class="music-rail">${chartAlbums.map(renderAlbumCard).join('')}</div></div>`
             : ''
         }`;
+
+      if (body.dataset.emptyRenderedSig === nextHtml) {
+        syncPlayingRows();
+        syncRowLikes();
+        syncRowPlaylists();
+        return;
+      }
+      body.dataset.emptyRenderedSig = nextHtml;
+      body.innerHTML = nextHtml;
 
       wireTrackContainer(body, chartTracks);
       body.querySelector('#clear-search-hist-btn')?.addEventListener('click', async () => {
@@ -1729,6 +2017,7 @@ export function createMusicPlatformController({
       return;
     }
 
+    delete body.dataset.emptyRenderedSig;
     const d = state.searchData;
     if (!d) return;
     const tracks = d.tracks || [];
@@ -2211,6 +2500,7 @@ export function createMusicPlatformController({
             <div class="detail-sub" title="Количество подписчиков исполнителя в каталоге Deezer">${data.nb_fan ? `${Number(data.nb_fan).toLocaleString('ru-RU')} слушателей · каталог Deezer` : ''}</div>
             <div class="detail-actions">
               <button type="button" class="music-btn-primary" id="detail-play-all">${iconMarkup('play')}Слушать</button>
+              <button type="button" class="music-btn-secondary" id="detail-artist-wave">${iconMarkup('sparkles')}Волна по артисту</button>
               <button type="button" class="music-btn-secondary${following ? ' is-saved' : ''}" id="detail-follow">${iconMarkup(following ? 'check' : 'plus')}${following ? 'В медиатеке' : 'Подписаться'}</button>
             </div>
           </div>
@@ -2227,6 +2517,9 @@ export function createMusicPlatformController({
       detailRoot.querySelector('#detail-back')?.addEventListener('click', backFromDetail);
       detailRoot.querySelector('#detail-play-all')?.addEventListener('click', () => {
         if (tracks[0]) onPlayTrack?.(tracks[0], tracks);
+      });
+      detailRoot.querySelector('#detail-artist-wave')?.addEventListener('click', () => {
+        void startPersonalWave({ seedArtistId: Number(data.id || 0) });
       });
       detailRoot.querySelector('#detail-follow')?.addEventListener('click', async (ev) => {
         const btn = ev.currentTarget;
@@ -3201,8 +3494,7 @@ export function createMusicPlatformController({
     if (!q || filteredPlaylists.length) {
       sections.push(`<section class="lib-section">
         <div class="music-section-head">
-          <h2>Плейлисты</h2>
-          <span class="lib-count">${state.library.playlists.length}</span>
+          <h2>Плейлисты <span class="lib-count">${state.library.playlists.length}</span></h2>
         </div>
         <div class="music-rail lib-playlists-rail">
           ${
@@ -3253,8 +3545,7 @@ export function createMusicPlatformController({
     if (filteredAlbums.length || !q) {
       sections.push(`<section class="lib-section">
         <div class="music-section-head">
-          <h2>Альбомы</h2>
-          <span class="lib-count">${filteredAlbums.length}</span>
+          <h2>Альбомы <span class="lib-count">${filteredAlbums.length}</span></h2>
         </div>
         ${
           filteredAlbums.length
@@ -3279,8 +3570,7 @@ export function createMusicPlatformController({
     if (filteredArtists.length || !q) {
       sections.push(`<section class="lib-section">
         <div class="music-section-head">
-          <h2>Артисты</h2>
-          <span class="lib-count">${filteredArtists.length}</span>
+          <h2>Артисты <span class="lib-count">${filteredArtists.length}</span></h2>
         </div>
         ${
           filteredArtists.length
@@ -3321,8 +3611,7 @@ export function createMusicPlatformController({
     if (savedPreview.length) {
       sections.push(`<section class="lib-section">
         <div class="music-section-head">
-          <h2>Сохранённые и локальные файлы</h2>
-          <span class="lib-count">${filteredSaved.length}</span>
+          <h2>Сохранённые и локальные файлы <span class="lib-count">${filteredSaved.length}</span></h2>
         </div>
         <div class="music-track-list lib-saved-list">${savedPreview
           .map((t, i) => renderTrackRow(t, i, { compact: true }))
@@ -3331,11 +3620,20 @@ export function createMusicPlatformController({
     }
 
     if (!sections.length) {
+      delete body.dataset.renderedSig;
       body.innerHTML = `<div class="music-empty-box">${iconMarkup('search')}<h3>Ничего не найдено</h3><p>Попробуйте изменить запрос или выключить фильтр «Офлайн».</p></div>`;
       return;
     }
 
-    body.innerHTML = sections.join('');
+    const nextHtml = sections.join('');
+    if (body.dataset.renderedSig === nextHtml) {
+      syncPlayingRows();
+      syncRowLikes();
+      syncRowPlaylists();
+      return;
+    }
+    body.dataset.renderedSig = nextHtml;
+    body.innerHTML = nextHtml;
 
     body
       .querySelector('#lib-new-playlist-card')
@@ -3867,11 +4165,14 @@ export function createMusicPlatformController({
 
   engine.addEventListener('change', (ev) => {
     syncPlayingRows(ev);
+    syncWaveHeroUI();
     if (!engine.loading && creditQueue.size) void fillCredits();
   });
+  engine.addEventListener('pause', () => syncWaveHeroUI());
   async function dislikeTrack(track) {
     if (!track?.id) return;
     try {
+      if (track.artist_id > 0) state.waveSessionSkippedArtists.add(Number(track.artist_id));
       await api('/api/music/dislikes', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -3891,6 +4192,7 @@ export function createMusicPlatformController({
     const aid = Number(artist?.artist_id ?? artist?.id ?? 0);
     if (!aid) return;
     try {
+      state.waveSessionSkippedArtists.add(aid);
       await api('/api/music/dislikes', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -3905,7 +4207,60 @@ export function createMusicPlatformController({
     }
   }
 
-  async function startPersonalWave(mood = 'mix') {
+  async function openTasteArtistsPicker(onUpdated) {
+    await openArtistPicker({
+      api,
+      onSaved: async (artists) => {
+        state.library.tasteArtists = artists || [];
+        state.homeFeeds.clear();
+        state.homeMixKey = '';
+        syncWaveHeroUI();
+        if (homeRoot && !homeRoot.hidden) void renderHomePage({ forceRefresh: true });
+        onUpdated?.(state.library.tasteArtists);
+      },
+      onToast,
+    });
+  }
+
+  function buildWaveUrl({ exclude = [], seedArtistId = 0 } = {}) {
+    const qs = new URLSearchParams();
+    qs.set('character', state.waveCharacter || 'balance');
+    qs.set('mood', state.waveMood || 'any');
+    qs.set('language', state.waveLanguage || 'any');
+    if (state.waveSessionId) qs.set('session', state.waveSessionId);
+    if (exclude.length) qs.set('exclude', exclude.join(','));
+    if (state.waveSessionLikedArtists.size) {
+      qs.set('session_liked', [...state.waveSessionLikedArtists].slice(-12).join(','));
+    }
+    if (state.waveSessionSkippedArtists.size) {
+      qs.set('session_skipped', [...state.waveSessionSkippedArtists].slice(-12).join(','));
+    }
+    if (seedArtistId > 0) qs.set('seed_artist', String(seedArtistId));
+    return `/api/catalog/wave?${qs.toString()}`;
+  }
+
+  async function startPersonalWave(opts = {}) {
+    // Support legacy string call startPersonalWave('chill') cleanly
+    if (typeof opts === 'string') {
+      if (opts === 'chill') {
+        state.waveCharacter = 'balance';
+        state.waveMood = 'calm';
+      } else if (opts === 'energy') {
+        state.waveCharacter = 'balance';
+        state.waveMood = 'energetic';
+      } else if (opts === 'discovery') {
+        state.waveCharacter = 'discovery';
+        state.waveMood = 'any';
+      } else if (opts === 'familiar') {
+        state.waveCharacter = 'familiar';
+        state.waveMood = 'any';
+      } else if (opts === 'mix') {
+        state.waveCharacter = 'balance';
+        state.waveMood = 'any';
+      }
+      saveWaveSettings();
+      opts = {};
+    }
     if (state.offlineMode) {
       const localPool = [...getAllFavoriteTracks(), ...getMergedAllTracks()].filter(isTrackOffline);
       if (!localPool.length) {
@@ -3917,32 +4272,40 @@ export function createMusicPlatformController({
         [localPool[i], localPool[j]] = [localPool[j], localPool[i]];
       }
       onPlayTrack?.(localPool[0], localPool, { context: 'wave-offline' });
+      syncWaveHeroUI();
       return;
     }
     if (state.waveLoading) return;
     state.waveLoading = true;
-    const btn = homeRoot?.querySelector('#home-start-wave');
-    if (btn) btn.disabled = true;
+    state.waveSessionId = `w${Date.now().toString(36)}`;
+    state.waveSessionLikedArtists.clear();
+    state.waveSessionSkippedArtists.clear();
+    syncWaveHeroUI();
     try {
-      const exclude = state.library.history
-        .slice(0, 20)
-        .map((t) => t.id)
-        .join(',');
+      const exclude = [
+        ...(engine.current?.id ? [engine.current.id] : []),
+        ...state.library.history.slice(0, 30).map((t) => t.id),
+      ];
       const data = await api(
-        `/api/catalog/wave?mood=${encodeURIComponent(mood)}&exclude=${encodeURIComponent(exclude)}`,
+        buildWaveUrl({
+          exclude: [...new Set(exclude)].slice(0, 35),
+          seedArtistId: Number(opts?.seedArtistId || 0),
+        }),
       );
       const tracks = data?.tracks || [];
       if (!tracks.length) {
-        onToast?.('Не удалось подобрать треки для волны. Попробуйте позже.');
+        onToast?.('Не удалось подобрать треки для волны. Попробуйте изменить настройки.');
         return;
       }
+      state.waveBasisArtists = Array.isArray(data.basis_artists) ? data.basis_artists : [];
+      state.wavePersonalized = Boolean(data.personalized);
       registerTracks(tracks);
       onPlayTrack?.(tracks[0], tracks, { context: 'wave' });
     } catch (err) {
       onToast?.(err.message || 'Не удалось запустить Мою волну');
     } finally {
       state.waveLoading = false;
-      if (btn) btn.disabled = false;
+      syncWaveHeroUI();
     }
   }
 
@@ -3950,16 +4313,11 @@ export function createMusicPlatformController({
   async function maybeRefillWave() {
     if (waveRefilling || engine.context !== 'wave' || state.offlineMode) return;
     const remaining = engine.queue.length - 1 - engine.index;
-    if (remaining > 3) return;
+    if (remaining > 4) return;
     waveRefilling = true;
     try {
-      const exclude = engine.queue
-        .slice(Math.max(0, engine.index - 20))
-        .map((t) => t.id)
-        .join(',');
-      const data = await api(
-        `/api/catalog/wave?mood=${encodeURIComponent(state.waveMood)}&exclude=${encodeURIComponent(exclude)}`,
-      );
+      const exclude = engine.queue.slice(Math.max(0, engine.index - 40)).map((t) => t.id);
+      const data = await api(buildWaveUrl({ exclude }));
       if (engine.context === 'wave' && data?.tracks?.length) {
         registerTracks(data.tracks);
         engine.appendWaveTracks(data.tracks);
@@ -3973,6 +4331,7 @@ export function createMusicPlatformController({
 
   let recordedSequence = -1;
   engine.addEventListener('playing', () => {
+    syncWaveHeroUI();
     void maybeRefillWave();
     if (recordedSequence === engine.sequence) return;
     recordedSequence = engine.sequence;
@@ -3985,7 +4344,13 @@ export function createMusicPlatformController({
       api('/api/music/history', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ track: cur, outcome: 'started' }),
+        body: JSON.stringify({
+          track: cur,
+          outcome: 'started',
+          context: engine.context || 'manual',
+          mood: state.waveMood || 'any',
+          sessionId: state.waveSessionId || '',
+        }),
       })
         .then(() => refreshMusicLibrary())
         .catch(() => {});
@@ -3997,6 +4362,13 @@ export function createMusicPlatformController({
     const track = trackRegistry.get(d.track_id) || engine.current;
     if (!track) return;
     const outcome = d.action === 'complete' ? 'completed' : d.action;
+    if (isWaveActive() && track.artist_id > 0) {
+      if (outcome === 'early_skip') {
+        state.waveSessionSkippedArtists.add(Number(track.artist_id));
+      } else if (outcome === 'completed') {
+        state.waveSessionLikedArtists.add(Number(track.artist_id));
+      }
+    }
     void api('/api/music/history', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -4004,6 +4376,9 @@ export function createMusicPlatformController({
         track,
         updateOutcome: true,
         outcome,
+        context: engine.context || 'manual',
+        mood: state.waveMood || 'any',
+        sessionId: state.waveSessionId || '',
         durationPlayedSec: Number(d.listened_sec || 0),
         trackDurationSec: Number(track.duration_sec || 0),
         completionRatio: Number(d.listen_ratio || 0),
@@ -4033,6 +4408,7 @@ export function createMusicPlatformController({
     dislikeTrack,
     dislikeArtist,
     startPersonalWave,
+    openTasteArtistsPicker,
     isTrackLiked,
     isSaved,
     toggleSaved,

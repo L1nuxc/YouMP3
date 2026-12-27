@@ -21,6 +21,7 @@
     <link rel="stylesheet" href="/ym-player.css" />
     <link rel="stylesheet" href="/music-platform.css" />
     <link rel="stylesheet" href="/listener-design.css" />
+    <link rel="stylesheet" href="/ym-wave.css" />
   </head>
   <body
     data-service="youtube"
@@ -184,31 +185,44 @@
                     aria-label="Фильтр по библиотеке"
                   />
                 </div>
-                <button
-                  type="button"
-                  id="listener-offline-toggle"
-                  class="pill-chip"
-                  aria-pressed="false"
-                  title="Показать только скачанные и кешированные треки"
-                >
-                  <span data-icon="hard-drive"></span>Офлайн
-                </button>
-                <button
-                  type="button"
-                  id="listener-offline-mode-btn"
-                  class="pill-chip"
-                  data-offline-mode-toggle
-                  aria-pressed="false"
-                  title="Воспроизводить только локально доступные треки"
-                >
-                  <span data-icon="circle-alert"></span>Только локально
-                </button>
-                <button type="button" id="lib-header-new-playlist" class="pill-chip">
-                  <span data-icon="plus"></span>Плейлист
-                </button>
-                <label class="pill-chip" for="import" style="cursor: pointer">
-                  <span data-icon="plus"></span>Файл
-                </label>
+                <div class="lib-tool-group" role="group" aria-label="Фильтры библиотеки">
+                  <button
+                    type="button"
+                    id="listener-offline-toggle"
+                    class="lib-tool-btn"
+                    aria-pressed="false"
+                    title="Показать только скачанные и кешированные треки"
+                  >
+                    <span data-icon="hard-drive"></span><span>Офлайн</span>
+                  </button>
+                  <button
+                    type="button"
+                    id="listener-offline-mode-btn"
+                    class="lib-tool-btn"
+                    data-offline-mode-toggle
+                    aria-pressed="false"
+                    title="Только локально: воспроизводить только доступные на устройстве треки"
+                  >
+                    <span data-icon="wifi-off"></span><span>Локально</span>
+                  </button>
+                </div>
+                <div class="lib-tool-group" role="group" aria-label="Добавить в библиотеку">
+                  <button
+                    type="button"
+                    id="lib-header-new-playlist"
+                    class="lib-tool-btn"
+                    title="Создать новый плейлист"
+                  >
+                    <span data-icon="list-plus"></span><span>Плейлист</span>
+                  </button>
+                  <label
+                    class="lib-tool-btn"
+                    for="import"
+                    title="Импортировать локальный аудиофайл"
+                  >
+                    <span data-icon="folder-plus"></span><span>Файл</span>
+                  </label>
+                </div>
               </div>
             </div>
             <div id="listener-library-body" class="library-dashboard"></div>
@@ -275,7 +289,7 @@
           <div class="page-heading">
             <h1>Настройки</h1>
             <span id="settings-message" role="status"></span>
-            <span class="version-badge">v1.0.1</span>
+            <span class="version-badge">v1.0.2</span>
           </div>
           <div class="settings-card">
             <section id="account-settings">
@@ -302,6 +316,40 @@
                 <button type="button" id="mode-toggle-pill" aria-haspopup="dialog">
                   <span data-icon="headphones"></span>Сменить
                 </button>
+              </div>
+            </section>
+            <section id="recommendations-settings">
+              <div class="settings-section-icon" data-icon="sparkles"></div>
+              <h2>Рекомендации и Моя волна</h2>
+              <div class="pref-row">
+                <div>
+                  <strong>Любимые исполнители</strong>
+                  <p id="taste-artists-hint" class="hint">
+                    Выберите артистов, чтобы «Моя волна» и главная точнее попадали в ваш вкус.
+                  </p>
+                </div>
+                <button type="button" id="open-taste-artists-btn" aria-haspopup="dialog">
+                  <span data-icon="sliders-horizontal"></span>Настроить
+                </button>
+              </div>
+              <div id="taste-artists-preview" class="taste-artists-chips"></div>
+              <div class="lastfm-key-row">
+                <div>
+                  <strong>Last.fm API (опционально)</strong>
+                  <p class="hint">
+                    Улучшает похожих артистов и теги настроения без входа в аккаунт Last.fm.
+                  </p>
+                </div>
+                <div class="lastfm-key-input-wrap">
+                  <input
+                    id="lastfm-api-key-input"
+                    type="password"
+                    autocomplete="off"
+                    placeholder="API Key (необязательно)"
+                    aria-label="Last.fm API Key"
+                  />
+                  <button type="button" id="lastfm-api-key-save">Сохранить</button>
+                </div>
               </div>
             </section>
             <section id="playback-settings">
@@ -354,6 +402,34 @@
                     />
                   </span>
                   <output id="crossfade-label" for="crossfade-setting">Выкл.</output>
+                </span>
+              </div>
+              <div class="fade-control">
+                <div class="fade-control-info">
+                  <label id="seek-step-title" for="seek-step-setting">Шаг перемотки</label>
+                  <p id="seek-step-hint">Длительность перемотки стрелками ← →</p>
+                </div>
+                <span class="crossfade-value">
+                  <span class="jelly-slider" style="--jelly-position: 0">
+                    <span class="jelly-rail" aria-hidden="true"></span>
+                    <span class="jelly-shapes" aria-hidden="true">
+                      <span class="jelly-thumb"></span>
+                      <span class="jelly-drop"></span>
+                    </span>
+                    <span class="jelly-label" aria-hidden="true">5 с</span>
+                    <input
+                      type="range"
+                      id="seek-step-setting"
+                      min="5"
+                      max="30"
+                      step="5"
+                      value="5"
+                      aria-labelledby="seek-step-title"
+                      aria-describedby="seek-step-hint"
+                      aria-valuetext="5 секунд"
+                    />
+                  </span>
+                  <output id="seek-step-label" for="seek-step-setting">5 с</output>
                 </span>
               </div>
             </section>

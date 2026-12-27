@@ -100,6 +100,9 @@ fn asset_relative_path(url_path: &str) -> Option<&'static str> {
         "/ym-player.css" => Some("public/ym-player.css"),
         "/music-platform.css" => Some("public/music-platform.css"),
         "/listener-design.css" => Some("public/listener-design.css"),
+        "/ym-wave.css" => Some("public/ym-wave.css"),
+        "/ym-wave.js" => Some("public/ym-wave.js"),
+        "/artist-picker.js" => Some("public/artist-picker.js"),
         "/notifications.js" => Some("public/notifications.js"),
         "/ym-springs.js" => Some("public/ym-springs.js"),
         "/ym-tab-pill.js" => Some("public/ym-tab-pill.js"),
@@ -242,6 +245,14 @@ fn router_with_routes(state: Arc<AppState>, routes: Router<Arc<AppState>>) -> Ro
         .route("/api/catalog/mix", get(music_routes::catalog_mix))
         .route("/api/catalog/wave", get(music_routes::catalog_wave))
         .route(
+            "/api/catalog/artist-suggestions",
+            get(music_routes::catalog_artist_suggestions),
+        )
+        .route(
+            "/api/catalog/artist/{id}/related",
+            get(music_routes::catalog_artist_related),
+        )
+        .route(
             "/api/catalog/playlist/{id}",
             get(music_routes::catalog_playlist),
         )
@@ -317,6 +328,10 @@ fn router_with_routes(state: Arc<AppState>, routes: Router<Arc<AppState>>) -> Ro
         .route(
             "/api/music/artists/{id}",
             post(music_routes::music_artist_post).delete(music_routes::music_artist_delete),
+        )
+        .route(
+            "/api/music/taste-artists",
+            get(music_routes::music_taste_artists_get).put(music_routes::music_taste_artists_put),
         )
         .route(
             "/api/music/history",

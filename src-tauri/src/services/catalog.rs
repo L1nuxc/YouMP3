@@ -654,6 +654,7 @@ pub struct CatalogService {
     cache: Mutex<HashMap<String, (Value, i64)>>,
     track_ranks: DashMap<String, i64>,
     curated_cache: Mutex<HashMap<String, (CatalogPlaylist, Vec<Track>, i64)>>,
+    recent_wave_served: Mutex<Vec<(String, i64)>>,
 }
 
 impl CatalogService {
@@ -664,7 +665,71 @@ impl CatalogService {
             cache: Mutex::new(HashMap::new()),
             track_ranks: DashMap::new(),
             curated_cache: Mutex::new(HashMap::new()),
+            recent_wave_served: Mutex::new(Vec::new()),
         })
+    }
+
+    pub fn http_client(&self) -> &Client {
+        &self.client
+    }
+
+    pub fn is_known_ru_artist(&self, artist_id: i64) -> bool {
+        RU_INDEX.1.contains(&artist_id)
+    }
+
+    pub fn normalize_deezer_artist_pub(raw: &Value) -> CatalogArtist {
+        Self::normalize_deezer_artist(raw)
+    }
+
+    pub fn remember_served_wave_ids(&self, ids: &[String]) {
+        if ids.is_empty() {
+            return;
+        }
+        let now = now_ms();
+        let ttl = 20 * 60 * 1000;
+        let mut ring = self.recent_wave_served.lock();
+        ring.retain(|(_, ts)| now - *ts < ttl);
+        for id in ids {
+            if !id.is_empty() {
+                ring.push((id.clone(), now));
+            }
+        }
+        if ring.len() > 240 {
+            let excess = ring.len() - 240;
+            ring.drain(0..excess);
+        }
+    }
+
+    pub fn get_recently_served_wave_ids(&self) -> Vec<String> {
+        let now = now_ms();
+        let ttl = 20 * 60 * 1000;
+        let mut ring = self.recent_wave_served.lock();
+        ring.retain(|(_, ts)| now - *ts < ttl);
+        ring.iter().map(|(id, _)| id.clone()).collect()
+    }
+
+    pub async fn get_related_artists_list(&self, artist_id: &str) -> Result<Value> {
+        let id: i64 = artist_id
+            .parse()
+            .ok()
+            .filter(|&n| n > 0)
+            .ok_or_else(|| anyhow!("Invalid artist id"))?;
+        let val = self
+            .fetch_deezer(format!("/artist/{id}/related?limit=10"))
+            .await
+            .unwrap_or_else(|_| json!({ "data": [] }));
+        let mut seen = HashSet::new();
+        let artists: Vec<CatalogArtist> = val
+            .get("data")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .map(Self::normalize_deezer_artist)
+                    .filter(|a| a.id > 0 && !a.name.is_empty() && seen.insert(a.id))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(json!({ "artists": artists }))
     }
 
     fn remember_rank(&self, raw: &Value) {
@@ -1592,11 +1657,25 @@ impl CatalogService {
                 .unwrap_or_default()
         };
 
-        let relevant_seeds: Vec<_> = if gid == 0 {
-            profile.seed_artists.iter().take(5).cloned().collect()
+        let has_personal_taste = !profile.seed_artists.is_empty();
+
+        // Pick rotated slice of the user's top seeds so Home stays fresh & personalized
+        let rotated_seeds: Vec<_> = if has_personal_taste {
+            let take_n = profile.seed_artists.len().min(8);
+            let mut pool = profile.seed_artists.clone();
+            if refresh && pool.len() > 3 {
+                let shift = rotation_seed % pool.len();
+                pool.rotate_left(shift);
+            }
+            pool.into_iter().take(take_n).collect()
         } else {
-            profile
-                .seed_artists
+            vec![]
+        };
+
+        let relevant_seeds: Vec<_> = if gid == 0 {
+            rotated_seeds.iter().take(5).cloned().collect()
+        } else {
+            rotated_seeds
                 .iter()
                 .filter(|sa| {
                     RU_INDEX
@@ -1612,28 +1691,38 @@ impl CatalogService {
 
         let rel_futs: Vec<_> = relevant_seeds
             .iter()
-            .take(3)
-            .map(|sa| self.fetch_deezer(format!("/artist/{}/related?limit=6", sa.id)))
+            .take(4)
+            .map(|sa| self.fetch_deezer(format!("/artist/{}/related?limit=10", sa.id)))
             .collect();
         let rel_results = futures_util::future::join_all(rel_futs).await;
-        let mut seen_rel: HashSet<i64> = profile.seed_artists.iter().map(|a| a.id).collect();
-        let mut related_artists = Vec::new();
+        let seed_set_all: HashSet<i64> = profile.seed_artists.iter().map(|a| a.id).collect();
+        let mut rel_overlap: HashMap<i64, (CatalogArtist, usize)> = HashMap::new();
         let mut first_rel_ids = Vec::new();
         for (idx, res) in rel_results.into_iter().enumerate() {
             if let Ok(val) = res {
                 if let Some(arr) = val.get("data").and_then(|v| v.as_array()) {
                     for raw in arr {
                         let a = Self::normalize_deezer_artist(raw);
-                        if idx == 0 && a.id > 0 && first_rel_ids.len() < 5 {
+                        if a.id <= 0 || a.name.is_empty() || disliked_artists.contains(&a.id) {
+                            continue;
+                        }
+                        if idx == 0 && first_rel_ids.len() < 6 {
                             first_rel_ids.push(a.id);
                         }
-                        if a.id > 0 && !a.name.is_empty() && seen_rel.insert(a.id) {
-                            related_artists.push(a);
+                        if !seed_set_all.contains(&a.id) {
+                            rel_overlap
+                                .entry(a.id)
+                                .and_modify(|(_, c)| *c += 1)
+                                .or_insert((a, 1));
                         }
                     }
                 }
             }
         }
+        let mut related_ranked: Vec<(CatalogArtist, usize)> = rel_overlap.into_values().collect();
+        related_ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.nb_fan.cmp(&a.0.nb_fan)));
+        let related_artists: Vec<CatalogArtist> =
+            related_ranked.into_iter().map(|(a, _)| a).collect();
 
         let selected_roster = rotate_slice(&genre_roster, 10, rotation_seed);
         let dedup_limit = |lists: &[Vec<i64>], cap: usize| -> Vec<i64> {
@@ -1641,7 +1730,7 @@ impl CatalogService {
             let mut seen = HashSet::new();
             for list in lists {
                 for &id in list {
-                    if id > 0 && seen.insert(id) {
+                    if id > 0 && !disliked_artists.contains(&id) && seen.insert(id) {
                         out.push(id);
                         if out.len() >= cap {
                             return out;
@@ -1652,29 +1741,60 @@ impl CatalogService {
             out
         };
 
-        let track_artist_ids = dedup_limit(
-            &[
-                relevant_seeds.iter().take(3).map(|a| a.id).collect(),
-                related_artists.iter().take(4).map(|a| a.id).collect(),
-                selected_roster.iter().map(|a| a.0).collect(),
-            ],
-            10,
-        );
-        let album_artist_ids = dedup_limit(
-            &[
-                relevant_seeds.iter().take(4).map(|a| a.id).collect(),
-                related_artists.iter().take(3).map(|a| a.id).collect(),
-                selected_roster.iter().take(6).map(|a| a.0).collect(),
-            ],
-            8,
-        );
-        let artist_card_ids = dedup_limit(
-            &[
-                related_artists.iter().take(6).map(|a| a.id).collect(),
-                selected_roster.iter().map(|a| a.0).collect(),
-            ],
-            12,
-        );
+        // When user has personal taste on Home (gid == 0), NEVER dilute with unrelated RU_GENRE_ARTISTS!
+        let track_artist_ids = if has_personal_taste && gid == 0 {
+            dedup_limit(
+                &[
+                    related_artists.iter().take(6).map(|a| a.id).collect(),
+                    relevant_seeds.iter().take(5).map(|a| a.id).collect(),
+                ],
+                10,
+            )
+        } else {
+            dedup_limit(
+                &[
+                    relevant_seeds.iter().take(3).map(|a| a.id).collect(),
+                    related_artists.iter().take(4).map(|a| a.id).collect(),
+                    selected_roster.iter().map(|a| a.0).collect(),
+                ],
+                10,
+            )
+        };
+        let album_artist_ids = if has_personal_taste && gid == 0 {
+            dedup_limit(
+                &[
+                    relevant_seeds.iter().take(5).map(|a| a.id).collect(),
+                    related_artists.iter().take(4).map(|a| a.id).collect(),
+                ],
+                8,
+            )
+        } else {
+            dedup_limit(
+                &[
+                    relevant_seeds.iter().take(4).map(|a| a.id).collect(),
+                    related_artists.iter().take(3).map(|a| a.id).collect(),
+                    selected_roster.iter().take(6).map(|a| a.0).collect(),
+                ],
+                8,
+            )
+        };
+        let artist_card_ids = if has_personal_taste && gid == 0 {
+            dedup_limit(
+                &[
+                    related_artists.iter().take(12).map(|a| a.id).collect(),
+                    relevant_seeds.iter().take(4).map(|a| a.id).collect(),
+                ],
+                12,
+            )
+        } else {
+            dedup_limit(
+                &[
+                    related_artists.iter().take(6).map(|a| a.id).collect(),
+                    selected_roster.iter().map(|a| a.0).collect(),
+                ],
+                12,
+            )
+        };
 
         struct DynamicBp {
             id: String,
@@ -1685,13 +1805,13 @@ impl CatalogService {
             exclude_liked: bool,
         }
         let mut blueprints: Vec<DynamicBp> = Vec::new();
-        if gid == 0 && !profile.seed_artists.is_empty() {
-            let mut mix_ids: Vec<i64> = profile.seed_artists.iter().take(4).map(|a| a.id).collect();
+        if gid == 0 && has_personal_taste {
+            let mut mix_ids: Vec<i64> = rotated_seeds.iter().take(4).map(|a| a.id).collect();
             mix_ids.extend(related_artists.iter().take(4).map(|a| a.id));
             blueprints.push(DynamicBp {
                 id: "ru:personal-mix".into(),
                 title: "Микс дня".into(),
-                description: "По вашим любимым трекам и похожим исполнителям".into(),
+                description: "По вашим любимым трекам и близким исполнителям".into(),
                 creator: "Для вас".into(),
                 artist_ids: mix_ids,
                 exclude_liked: false,
@@ -1700,46 +1820,55 @@ impl CatalogService {
                 blueprints.push(DynamicBp {
                     id: "ru:discover".into(),
                     title: "Новые открытия".into(),
-                    description: "Похожие исполнители, которых ещё нет в любимом".into(),
+                    description: "Близкие по звучанию артисты, которых ещё нет в любимом".into(),
                     creator: "Для вас".into(),
                     artist_ids: related_artists.iter().take(8).map(|a| a.id).collect(),
                     exclude_liked: true,
                 });
             }
-            if let Some(lead) = profile.seed_artists.first() {
-                if !lead.name.is_empty() {
-                    let mut wave_ids = vec![lead.id];
-                    wave_ids.extend(first_rel_ids.iter().copied());
-                    blueprints.push(DynamicBp {
-                        id: format!("ru:artist-wave:{}", lead.id),
-                        title: format!("В стиле {}", lead.name),
-                        description: format!("{} и близкие по духу артисты", lead.name),
-                        creator: "Для вас".into(),
-                        artist_ids: wave_ids,
-                        exclude_liked: false,
-                    });
+            // Generate up to 2 rotating "В стиле <Artist>" personal shelves from user's own taste!
+            for (slot, lead) in relevant_seeds.iter().take(2).enumerate() {
+                if lead.name.is_empty() {
+                    continue;
                 }
+                let mut wave_ids = vec![lead.id];
+                if slot == 0 {
+                    wave_ids.extend(first_rel_ids.iter().copied());
+                } else {
+                    wave_ids.extend(related_artists.iter().skip(2).take(5).map(|a| a.id));
+                }
+                blueprints.push(DynamicBp {
+                    id: format!("ru:artist-wave:{}", lead.id),
+                    title: format!("В стиле {}", lead.name),
+                    description: format!("{} и близкие по духу артисты", lead.name),
+                    creator: "Для вас".into(),
+                    artist_ids: wave_ids,
+                    exclude_liked: false,
+                });
             }
         }
 
-        let pref_set: HashSet<i64> = preferred_genre_ids.iter().copied().collect();
-        let mut editorial: Vec<&CuratedBlueprint> = CURATED_RU_PLAYLISTS
-            .iter()
-            .filter(|bp| gid == 0 || bp.genre_id == gid)
-            .collect();
-        editorial.sort_by_key(|bp| if pref_set.contains(&bp.genre_id) { 0 } else { 1 });
-        for bp in editorial {
-            if blueprints.len() >= 6 {
-                break;
+        // Only add editorial playlists when user has NO personal taste (cold start) or explicitly browses a genre tab
+        if !has_personal_taste || gid != 0 {
+            let pref_set: HashSet<i64> = preferred_genre_ids.iter().copied().collect();
+            let mut editorial: Vec<&CuratedBlueprint> = CURATED_RU_PLAYLISTS
+                .iter()
+                .filter(|bp| gid == 0 || bp.genre_id == gid)
+                .collect();
+            editorial.sort_by_key(|bp| if pref_set.contains(&bp.genre_id) { 0 } else { 1 });
+            for bp in editorial {
+                if blueprints.len() >= 6 {
+                    break;
+                }
+                blueprints.push(DynamicBp {
+                    id: bp.id.to_string(),
+                    title: bp.title.to_string(),
+                    description: bp.description.to_string(),
+                    creator: bp.creator.to_string(),
+                    artist_ids: bp.artist_ids.to_vec(),
+                    exclude_liked: false,
+                });
             }
-            blueprints.push(DynamicBp {
-                id: bp.id.to_string(),
-                title: bp.title.to_string(),
-                description: bp.description.to_string(),
-                creator: bp.creator.to_string(),
-                artist_ids: bp.artist_ids.to_vec(),
-                exclude_liked: false,
-            });
         }
 
         let blueprint_lead_ids: Vec<i64> = blueprints
@@ -1922,7 +2051,9 @@ impl CatalogService {
             "genreId": gid,
             "genres": ordered_genres,
             "preferredGenreIds": preferred_genre_ids,
+            "personalized": has_personal_taste,
             "tracks": ru_tracks,
+            "forgottenFavorites": profile.forgotten_favorites.iter().take(10).collect::<Vec<_>>(),
             "playlists": ru_playlists,
             "artists": artist_out,
             "albums": ru_albums,

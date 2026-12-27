@@ -175,13 +175,16 @@ pub async fn get_lyrics(
     }
     .to_string();
 
+    let saved_offset = db.get_lyrics_offset(&track.id).map(|(ms, _)| ms);
     let saved = db.save_lyrics(&LyricsEntry {
         track_id: track.id.clone(),
         synced_lrc,
         plain_lyrics,
         instrumental,
         status,
-        offset_ms: existing.as_ref().map(|e| e.offset_ms).unwrap_or(0),
+        offset_ms: saved_offset
+            .or_else(|| existing.as_ref().map(|e| e.offset_ms))
+            .unwrap_or(0),
         source: "lrclib".to_string(),
         updated_at: Some(now_ms()),
     });

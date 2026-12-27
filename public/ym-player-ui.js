@@ -1,6 +1,11 @@
 import { mountWindowControls } from './window-controls.js';
 import { iconMarkup } from './icons.js';
-import { animateDropdown, interfaceMotion, springFrames, systemReducedMotion } from './ym-springs.js';
+import {
+  animateDropdown,
+  interfaceMotion,
+  springFrames,
+  systemReducedMotion,
+} from './ym-springs.js';
 import { activeLine, parseLrc, retryLyrics } from './ym-lyrics.js';
 import {
   animateDeck,
@@ -56,29 +61,59 @@ function captureMix(root, expanded) {
       const animation = target.animate(frames, { duration });
       if (remove) animation.onfinish = animation.oncancel = () => target.remove();
     };
-    animate(cover, SPRING_VISCOUS.map(t => ({
-      opacity: 1 - t, scale: String(1 + 0.08 * t), filter: 'blur(' + 5 * t + 'px)',
-    })), true);
-    animate(incoming, SPRING_VISCOUS.map(t => ({
-      opacity: t, scale: String(0.92 + 0.08 * t), filter: 'blur(' + 4 * (1 - t) + 'px)',
-    })));
-    animate(title, SPRING_VISCOUS.map(t => ({
-      opacity: 1 - t, transform: 'translateY(' + -10 * t + 'px)',
-    })), true);
-    animate(metadata, SPRING_VISCOUS.map(t => ({
-      opacity: t, transform: 'translateY(' + 10 * (1 - t) + 'px)',
-    })));
-    stage.animate([
-      {boxShadow: '0 0 0 transparent'},
-      {boxShadow: '0 0 18px color-mix(in srgb, var(--cover-color) 60%, transparent)', offset: 0.25},
-      {boxShadow: '0 0 0 transparent'},
-    ], {duration: durationMs});
-    if (fill) for (const input of root.querySelectorAll('[data-seek]')) {
-      const reset = input.animate(SPRING_VISCOUS.map(t => ({
-        '--range-fill': Math.max(0, parseFloat(fill) * (1 - t)) + '%',
-      })), { duration });
-      input.addEventListener('pointerdown', () => reset.cancel(), {once: true});
-    }
+    animate(
+      cover,
+      SPRING_VISCOUS.map((t) => ({
+        opacity: 1 - t,
+        scale: String(1 + 0.08 * t),
+        filter: 'blur(' + 5 * t + 'px)',
+      })),
+      true,
+    );
+    animate(
+      incoming,
+      SPRING_VISCOUS.map((t) => ({
+        opacity: t,
+        scale: String(0.92 + 0.08 * t),
+        filter: 'blur(' + 4 * (1 - t) + 'px)',
+      })),
+    );
+    animate(
+      title,
+      SPRING_VISCOUS.map((t) => ({
+        opacity: 1 - t,
+        transform: 'translateY(' + -10 * t + 'px)',
+      })),
+      true,
+    );
+    animate(
+      metadata,
+      SPRING_VISCOUS.map((t) => ({
+        opacity: t,
+        transform: 'translateY(' + 10 * (1 - t) + 'px)',
+      })),
+    );
+    stage.animate(
+      [
+        { boxShadow: '0 0 0 transparent' },
+        {
+          boxShadow: '0 0 18px color-mix(in srgb, var(--cover-color) 60%, transparent)',
+          offset: 0.25,
+        },
+        { boxShadow: '0 0 0 transparent' },
+      ],
+      { duration: durationMs },
+    );
+    if (fill)
+      for (const input of root.querySelectorAll('[data-seek]')) {
+        const reset = input.animate(
+          SPRING_VISCOUS.map((t) => ({
+            '--range-fill': Math.max(0, parseFloat(fill) * (1 - t)) + '%',
+          })),
+          { duration },
+        );
+        input.addEventListener('pointerdown', () => reset.cancel(), { once: true });
+      }
   };
 }
 
@@ -223,8 +258,8 @@ export function createYaMusicPlayerUI({
   let renderedQueue;
   let queueLimit = 60;
   let disposeCoverRipple = null;
-  let expandedSideTab = 'lyrics'; // 'lyrics' | 'queue'
-  let queueDrag;
+  let queuePointerDrag = null;
+  let suppressQueueClick = 0;
   let queueTrigger;
   let playlistMenuTrigger;
   let playlistMenuTrack;
@@ -232,6 +267,7 @@ export function createYaMusicPlayerUI({
   let songActionsTrack;
   let playerSwipe;
   let suppressPlayerClick = 0;
+  const offsetSaveTimers = new Map();
 
   const titleSelector = '.player-name-link, .expanded-metadata h1 a';
   const titleAnimations = new WeakMap();
@@ -360,8 +396,9 @@ export function createYaMusicPlayerUI({
       : `linear-gradient(to right, ${stops.join(', ')})`;
     for (const root of [barEl, dialogEl]) {
       for (const input of root.querySelectorAll('[data-seek]')) {
-        const end = contiguous ? Math.min(100, 100 * buffered.end(0) / duration) + '%' : '0%';
-        if (input.style.getPropertyValue('--buffer-end') !== end) input.style.setProperty('--buffer-end', end);
+        const end = contiguous ? Math.min(100, (100 * buffered.end(0)) / duration) + '%' : '0%';
+        if (input.style.getPropertyValue('--buffer-end') !== end)
+          input.style.setProperty('--buffer-end', end);
         if (input.style.getPropertyValue('--range-buffer-background') !== layer) {
           input.style.setProperty('--range-buffer-background', layer);
         }
@@ -446,7 +483,8 @@ export function createYaMusicPlayerUI({
     }
 
     renderQueue();
-    if (dialogEl.open && expandedSideTab === 'queue') renderExpandedQueue();
+    const eq = queuePanel.querySelector('.ym-eq');
+    if (eq) eq.classList.toggle('is-paused', !(engine.playing || pending));
     updateLikes();
   }
 
@@ -568,6 +606,7 @@ export function createYaMusicPlayerUI({
     const current = index === engine.index;
     const isUnavailable = engine.unavailableIds?.has(getTrackId(track));
     const editable = engine.canEditQueue && !current;
+    const isPlaying = engine.playing || (engine.loading && !engine.paused);
     const artist = escapeHtml(
       getTrackArtists(track)
         .map((a) => a.name)
@@ -575,9 +614,16 @@ export function createYaMusicPlayerUI({
     );
     const attrs = `data-index="${index}"`;
     const titleAttr = isUnavailable ? ' title="Недоступен — нажмите, чтобы попробовать снова"' : '';
-    return `<div class="queued-row${isUnavailable ? ' is-unavailable' : ''}" ${editable ? 'draggable="true"' : ''} ${attrs}>
+    const eqOverlay = current
+      ? `<span class="ym-eq${isPlaying ? '' : ' is-paused'}" aria-hidden="true"><i></i><i></i><i></i><i></i></span>`
+      : '';
+    const gripHtml = editable
+      ? `<span class="queue-drag-handle" aria-hidden="true" title="Перетащите для изменения порядка"><i></i><i></i><i></i><i></i><i></i><i></i></span>`
+      : '';
+    return `<div class="queued-row${isUnavailable ? ' is-unavailable' : ''}${editable ? ' is-editable' : ''}" ${editable ? 'data-draggable="true"' : ''} ${attrs}>
+      ${gripHtml}
       <button type="button" class="compact-track${current ? ' current' : ''}${isUnavailable ? ' is-unavailable' : ''}" data-action="play-queued" ${attrs}${current ? ' aria-current="true"' : ''}${titleAttr}>
-        ${imageMarkup(getTrackCover(track), '', 'compact-track-cover')}
+        <span class="compact-track-cover-wrap">${imageMarkup(getTrackCover(track), '', 'compact-track-cover')}${eqOverlay}</span>
         <span class="compact-track-label"><strong>${escapeHtml(track.title)}</strong><small>${isUnavailable ? 'Недоступен · ' : ''}${artist}</small></span>
         <span class="compact-track-duration">${isUnavailable ? iconMarkup('circle-alert') : formatTime(getTrackDuration(track))}</span>
       </button>
@@ -628,57 +674,197 @@ export function createYaMusicPlayerUI({
     if (scrollTop) queuePanel.querySelector('.queue-panel-list').scrollTop = scrollTop;
   }
 
+  function cleanupQueueDrag(resetTransforms = true) {
+    if (!queuePointerDrag) return;
+    const drag = queuePointerDrag;
+    queuePointerDrag = null;
+    if (drag.rafId) cancelAnimationFrame(drag.rafId);
+    if (drag.captured && queuePanel.hasPointerCapture?.(drag.pointerId)) {
+      try {
+        queuePanel.releasePointerCapture(drag.pointerId);
+      } catch {}
+    }
+    drag.listEl?.classList.remove('is-reordering');
+    if (resetTransforms) {
+      for (const r of drag.rows) {
+        r.classList.remove('is-dragging', 'is-shifting');
+        r.style.transform = '';
+        r.style.zIndex = '';
+      }
+    }
+  }
+
+  function updateQueueDragPositions() {
+    const drag = queuePointerDrag;
+    if (!drag || !drag.active) return;
+    const scrollDelta = drag.listEl.scrollTop - drag.startScrollTop;
+    const rawDy = drag.clientY - drag.startY + scrollDelta;
+    const minDy = -drag.origPos * drag.stepHeight - 6;
+    const maxDy = (drag.rows.length - 1 - drag.origPos) * drag.stepHeight + 6;
+    const dy = Math.max(minDy, Math.min(maxDy, rawDy));
+    drag.row.style.transform = `translate3d(0, ${dy}px, 0) scale(1.02)`;
+
+    const offsetSlots = Math.round(dy / drag.stepHeight);
+    const targetPos = Math.max(0, Math.min(drag.rows.length - 1, drag.origPos + offsetSlots));
+    if (targetPos !== drag.targetPos) {
+      drag.targetPos = targetPos;
+      drag.rows.forEach((r, idx) => {
+        if (idx === drag.origPos) return;
+        let shift = 0;
+        if (targetPos > drag.origPos && idx > drag.origPos && idx <= targetPos) {
+          shift = -drag.stepHeight;
+        } else if (targetPos < drag.origPos && idx >= targetPos && idx < drag.origPos) {
+          shift = drag.stepHeight;
+        }
+        r.style.transform = shift ? `translate3d(0, ${shift}px, 0)` : '';
+      });
+    }
+  }
+
+  function queueAutoScrollStep() {
+    const drag = queuePointerDrag;
+    if (!drag || !drag.active) return;
+    const rect = drag.listEl.getBoundingClientRect();
+    const edge = 36;
+    let delta = 0;
+    if (drag.clientY < rect.top + edge) {
+      delta = -Math.ceil(((rect.top + edge - drag.clientY) / edge) * 9);
+    } else if (drag.clientY > rect.bottom - edge) {
+      delta = Math.ceil(((drag.clientY - (rect.bottom - edge)) / edge) * 9);
+    }
+    if (delta !== 0) {
+      const before = drag.listEl.scrollTop;
+      drag.listEl.scrollTop += delta;
+      if (drag.listEl.scrollTop !== before) {
+        updateQueueDragPositions();
+      }
+      drag.rafId = requestAnimationFrame(queueAutoScrollStep);
+    } else {
+      drag.rafId = 0;
+    }
+  }
+
   queuePanel.addEventListener(
-    'dragstart',
+    'pointerdown',
     (event) => {
-      const row = event.target.closest('.queued-row[draggable]');
-      if (!row) return;
-      queueDrag = { index: Number(row.dataset.index), render: renderedQueue };
-      event.dataTransfer.effectAllowed = 'move';
-      event.dataTransfer.setData('text/plain', row.querySelector('strong').textContent);
+      if (event.button !== 0 || !event.isPrimary) return;
+      if (event.target instanceof Element && event.target.closest('.queue-tools')) return;
+      const row =
+        event.target instanceof Element
+          ? event.target.closest('.queued-row[data-draggable="true"]')
+          : null;
+      const listEl = row?.closest('.queue-panel-list');
+      if (!row || !listEl) return;
+      const rows = [...listEl.querySelectorAll('.queued-row[data-draggable="true"]')];
+      const origPos = rows.indexOf(row);
+      if (origPos < 0 || rows.length < 2) return;
+      const firstRect = rows[0].getBoundingClientRect();
+      const secondRect = rows[1].getBoundingClientRect();
+      const stepHeight = Math.max(
+        40,
+        Math.round(secondRect.top - firstRect.top) || Math.round(row.offsetHeight),
+      );
+      queuePointerDrag = {
+        pointerId: event.pointerId,
+        row,
+        listEl,
+        rows,
+        origPos,
+        targetPos: origPos,
+        fromIndex: Number(row.dataset.index),
+        startY: event.clientY,
+        clientY: event.clientY,
+        startScrollTop: listEl.scrollTop,
+        stepHeight,
+        active: false,
+        captured: false,
+        rafId: 0,
+      };
     },
     { signal },
   );
+
   queuePanel.addEventListener(
-    'dragover',
+    'pointermove',
     (event) => {
-      const row = event.target.closest('.queued-row[draggable]');
-      if (!row || queueDrag?.render !== renderedQueue) return;
+      const drag = queuePointerDrag;
+      if (!drag || drag.pointerId !== event.pointerId) return;
+      drag.clientY = event.clientY;
+      if (!drag.active) {
+        if (Math.abs(event.clientY - drag.startY) < 6) return;
+        drag.active = true;
+        suppressQueueClick = performance.now() + 450;
+        try {
+          queuePanel.setPointerCapture(event.pointerId);
+          drag.captured = true;
+        } catch {}
+        drag.listEl.classList.add('is-reordering');
+        drag.row.classList.add('is-dragging');
+        for (const r of drag.rows) {
+          if (r !== drag.row) r.classList.add('is-shifting');
+        }
+      }
       event.preventDefault();
-      event.dataTransfer.dropEffect = 'move';
-      queuePanel.querySelector('[data-drop]')?.removeAttribute('data-drop');
-      const to = Number(row.dataset.index);
-      if (to !== queueDrag.index) row.dataset.drop = to > queueDrag.index ? 'after' : 'before';
+      updateQueueDragPositions();
+      if (!drag.rafId) {
+        const rect = drag.listEl.getBoundingClientRect();
+        if (drag.clientY < rect.top + 36 || drag.clientY > rect.bottom - 36) {
+          drag.rafId = requestAnimationFrame(queueAutoScrollStep);
+        }
+      }
     },
     { signal },
   );
-  queuePanel.addEventListener(
-    'dragleave',
-    (event) => {
-      const row = event.target.closest('[data-drop]');
-      if (row && !row.contains(event.relatedTarget)) row.removeAttribute('data-drop');
-    },
-    { signal },
-  );
-  queuePanel.addEventListener(
-    'drop',
-    (event) => {
-      const row = event.target.closest('.queued-row[draggable]');
-      if (!row || queueDrag?.render !== renderedQueue) return;
-      event.preventDefault();
-      engine.moveQueued(queueDrag.index, Number(row.dataset.index));
-      queueDrag = undefined;
-    },
-    { signal },
-  );
-  queuePanel.addEventListener(
-    'dragend',
-    () => {
-      queueDrag = undefined;
-      queuePanel.querySelector('[data-drop]')?.removeAttribute('data-drop');
-    },
-    { signal },
-  );
+
+  const finishQueueDrag = (event, cancelled = false) => {
+    const drag = queuePointerDrag;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    if (!drag.active) {
+      cleanupQueueDrag(true);
+      return;
+    }
+    suppressQueueClick = performance.now() + 380;
+    const { fromIndex, origPos, targetPos, row, stepHeight, rows } = drag;
+    const toIndex =
+      !cancelled && targetPos !== origPos ? Number(rows[targetPos]?.dataset.index) : fromIndex;
+    if (drag.rafId) {
+      cancelAnimationFrame(drag.rafId);
+      drag.rafId = 0;
+    }
+    if (drag.captured && queuePanel.hasPointerCapture?.(drag.pointerId)) {
+      try {
+        queuePanel.releasePointerCapture(drag.pointerId);
+      } catch {}
+      drag.captured = false;
+    }
+    const snapY = cancelled ? 0 : (targetPos - origPos) * stepHeight;
+    if (interfaceMotion() && row.isConnected) {
+      row.classList.add('is-settling');
+      row.style.transform = `translate3d(0, ${snapY}px, 0) scale(1)`;
+      const snapshot = drag;
+      window.setTimeout(() => {
+        if (queuePointerDrag === snapshot) cleanupQueueDrag(true);
+        else {
+          row.classList.remove('is-dragging', 'is-settling');
+          row.style.transform = '';
+        }
+        if (toIndex !== fromIndex && Number.isInteger(toIndex)) {
+          engine.moveQueued(fromIndex, toIndex);
+        }
+      }, 150);
+    } else {
+      cleanupQueueDrag(true);
+      if (toIndex !== fromIndex && Number.isInteger(toIndex)) {
+        engine.moveQueued(fromIndex, toIndex);
+      }
+    }
+  };
+
+  queuePanel.addEventListener('pointerup', (event) => finishQueueDrag(event, false), { signal });
+  queuePanel.addEventListener('pointercancel', (event) => finishQueueDrag(event, true), { signal });
+  queuePanel.addEventListener('lostpointercapture', (event) => finishQueueDrag(event, false), {
+    signal,
+  });
 
   function toggleQueue(trigger) {
     if (queuePanel.matches(':popover-open')) {
@@ -687,17 +873,16 @@ export function createYaMusicPlayerUI({
     }
     closePlaylistMenu();
     closeSongActions();
-    (dialogEl.open ? dialogEl : hostEl).append(queuePanel);
+    hostEl.append(queuePanel);
     queueTrigger = trigger;
     queuePanel.showPopover();
     renderedQueue = undefined;
     queueLimit = 60;
     renderQueue();
-    if (dialogEl.open && expandedSideTab === 'queue') renderExpandedQueue();
     updateQueueButtons();
     queuePanel.querySelector('[data-action="close-queue"]')?.focus({ preventScroll: true });
     queuePanel.dataset.side = 'above';
-    animateDropdown(queuePanel, [...queuePanel.querySelectorAll('.compact-track')]);
+    animateDropdown(queuePanel, [...queuePanel.querySelectorAll('.queued-row')]);
   }
 
   // Track popovers positioning
@@ -954,11 +1139,61 @@ export function createYaMusicPlayerUI({
   function updateOffsetUI(syncedAvailable) {
     const wrap = dialogEl.querySelector('[data-lyrics-offset-wrap]');
     const label = dialogEl.querySelector('[data-lyrics-offset-label]');
+    const dock = dialogEl.querySelector('.lyrics-control-dock');
     if (!wrap || !label) return;
     const shown = dialogEl.classList.contains('show-lyrics') && syncedAvailable;
     wrap.hidden = !shown;
+    dock?.classList.toggle('has-sync', shown);
     const sec = (lyricOffsetMs / 1000).toFixed(1);
     label.textContent = `${lyricOffsetMs > 0 ? '+' : ''}${sec}с`;
+    label.classList.toggle('is-shifted', lyricOffsetMs !== 0);
+    label.dataset.tooltip =
+      lyricOffsetMs !== 0
+        ? `Сдвиг текста: ${lyricOffsetMs > 0 ? '+' : ''}${sec}с · нажмите для сброса`
+        : 'Синхронизация текста · сдвигайте, если слова не попадают в ритм';
+  }
+
+  function persistTrackOffset(track, offsetMs) {
+    const trackKey = getTrackId(track);
+    if (!trackKey) return;
+    const clamped = Math.max(-15000, Math.min(15000, Math.round(Number(offsetMs) || 0)));
+    if (clamped === 0) delete offsetsMap[trackKey];
+    else offsetsMap[trackKey] = clamped;
+    saveOffsetsMap(offsetsMap);
+
+    const prevTimer = offsetSaveTimers.get(trackKey);
+    if (prevTimer) clearTimeout(prevTimer);
+    offsetSaveTimers.set(
+      trackKey,
+      window.setTimeout(() => {
+        offsetSaveTimers.delete(trackKey);
+        void callbacks.onSaveLyricsOffset?.(track, clamped);
+      }, 280),
+    );
+  }
+
+  function syncLyricsOffsets(remoteOffsets = {}) {
+    if (!remoteOffsets || typeof remoteOffsets !== 'object') return;
+    let changed = false;
+    for (const [trackId, val] of Object.entries(remoteOffsets)) {
+      const ms = Math.max(-15000, Math.min(15000, Math.round(Number(val) || 0)));
+      const prev = Number(offsetsMap[trackId]) || 0;
+      if (ms !== prev) {
+        if (ms === 0) delete offsetsMap[trackId];
+        else offsetsMap[trackId] = ms;
+        changed = true;
+      }
+    }
+    if (changed) saveOffsetsMap(offsetsMap);
+    const curId = getTrackId(engine.current);
+    if (curId && curId in remoteOffsets) {
+      const next = Math.max(-15000, Math.min(15000, Math.round(Number(remoteOffsets[curId]) || 0)));
+      if (next !== lyricOffsetMs) {
+        lyricOffsetMs = next;
+        activeLyric = -1;
+        updateLyrics(true);
+      }
+    }
   }
 
   function updateLyrics(animate = true) {
@@ -1036,6 +1271,19 @@ export function createYaMusicPlayerUI({
 
       const syncedLrc = data.synced_lrc || data.lrc || '';
       const plainText = data.plain_lyrics || data.plain || '';
+      if (typeof data.offset_ms === 'number' && Number.isFinite(data.offset_ms)) {
+        const remoteMs = Math.max(-15000, Math.min(15000, Math.round(data.offset_ms)));
+        if (remoteMs !== 0 || !(trackKey in offsetsMap)) {
+          lyricOffsetMs = remoteMs;
+          if (remoteMs === 0) delete offsetsMap[trackKey];
+          else offsetsMap[trackKey] = remoteMs;
+          saveOffsetsMap(offsetsMap);
+        } else if (offsetsMap[trackKey]) {
+          // Migrate legacy local-only offset to server & account sync
+          lyricOffsetMs = Number(offsetsMap[trackKey]) || 0;
+          void callbacks.onSaveLyricsOffset?.(t, lyricOffsetMs);
+        }
+      }
       lyricLines = data.instrumental ? [] : parseLrc(syncedLrc);
       if (!lyricLines.length && !data.instrumental && plainText) {
         plainLyricLines = String(plainText)
@@ -1081,7 +1329,6 @@ export function createYaMusicPlayerUI({
           'Текст пока не найден',
           'В LRCLIB пока нет текста именно этой версии песни.',
           'mic-2',
-          '<button type="button" class="secondary-button" data-action="expanded-side-tab" data-tab="queue">Открыть очередь</button>',
         );
       }
       updateLyrics();
@@ -1105,6 +1352,8 @@ export function createYaMusicPlayerUI({
     const shown = dialogEl.classList.toggle('show-lyrics');
     button.setAttribute('aria-pressed', String(shown));
     button.classList.toggle('selected', shown);
+    button.dataset.tooltip = shown ? 'Скрыть текст песни' : 'Показать текст песни';
+    dialogEl.querySelector('.lyrics-control-dock')?.classList.toggle('is-open', shown);
     panel.hidden = !shown;
     animateDeck(deck, previous);
     setLyricsFollowing(shown);
@@ -1125,42 +1374,6 @@ export function createYaMusicPlayerUI({
         );
       }
     }
-  }
-
-  function renderExpandedQueue() {
-    const listEl = dialogEl.querySelector('[data-expanded-queue-list]');
-    if (!listEl) return;
-    const start = engine.index;
-    const items = engine.queue.slice(start + 1, start + 61);
-    if (!items.length) {
-      listEl.innerHTML = emptyMarkup(
-        'Очередь пуста',
-        'Добавьте треки из поиска, альбома или плейлиста.',
-        'list-music',
-      );
-      return;
-    }
-    listEl.innerHTML = `<div class="expanded-queue-items">${items
-      .map((tr, offset) => queueTrackMarkup(tr, start + offset + 1))
-      .join('')}</div>`;
-  }
-
-  function setExpandedSideTab(tab) {
-    expandedSideTab = tab === 'queue' ? 'queue' : 'lyrics';
-    const lyricsBody = dialogEl.querySelector('.lyrics-panel-body');
-    const queueBody = dialogEl.querySelector('.expanded-queue-body');
-    if (lyricsBody) lyricsBody.hidden = expandedSideTab !== 'lyrics';
-    if (queueBody) queueBody.hidden = expandedSideTab !== 'queue';
-    for (const btn of dialogEl.querySelectorAll('[data-action="expanded-side-tab"]')) {
-      if (!btn.closest('.expanded-side-tabs')) continue;
-      const active = btn.dataset.tab === expandedSideTab;
-      btn.classList.toggle('selected', active);
-      btn.setAttribute('aria-selected', String(active));
-    }
-    const tools = dialogEl.querySelector('.lyrics-tools');
-    if (tools) tools.hidden = expandedSideTab !== 'lyrics';
-    updateOffsetUI(expandedSideTab === 'lyrics' && lyricLines.length > 0);
-    if (expandedSideTab === 'queue') renderExpandedQueue();
   }
 
   function openFullPlayer(lyrics = callbacks?.getMode?.() !== 'compact') {
@@ -1212,7 +1425,6 @@ export function createYaMusicPlayerUI({
               <div class="expanded-actions">
                 <button type="button" class="icon-button like-button" data-action="like-current" aria-label="В любимое">${iconMarkup('heart')}</button>
                 ${actionButton('add-playlist-menu', 'plus', 'В библиотеку или плейлист', `data-id="${escapeHtml(id)}" aria-expanded="false" aria-controls="playlist-menu"`)}
-                ${actionButton('queue', 'list-music', 'Очередь', 'aria-controls="playback-queue" aria-expanded="false" data-expanded-queue')}
                 ${actionButton('track-menu', 'ellipsis', 'Действия с песней', `data-id="${escapeHtml(id)}" aria-expanded="false" aria-controls="song-actions"`)}
               </div>
             </div>
@@ -1232,21 +1444,21 @@ export function createYaMusicPlayerUI({
             </div>
           </div>
           <div class="lyrics-tabs">
-            <button type="button" class="chip${lyrics ? ' selected' : ''}" data-action="lyrics-view" aria-pressed="${lyrics}" aria-controls="player-lyrics">Текст песни</button>
-            <span class="lyrics-sync-offset" data-lyrics-offset-wrap hidden>
-              <button type="button" class="chip" data-action="lyrics-offset" data-delta="-500" aria-label="Сдвинуть текст раньше на 0.5 секунды" data-tooltip="Синхронизация: −0.5с">−0.5с</button>
-              <span class="lyrics-offset-value" data-lyrics-offset-label>0.0с</span>
-              <button type="button" class="chip" data-action="lyrics-offset" data-delta="500" aria-label="Сдвинуть текст позже на 0.5 секунды" data-tooltip="Синхронизация: +0.5с">+0.5с</button>
-            </span>
+            <div class="lyrics-control-dock${lyrics ? ' is-open' : ''}">
+              <button type="button" class="lyrics-toggle-btn${lyrics ? ' selected' : ''}" data-action="lyrics-view" aria-pressed="${lyrics}" aria-controls="player-lyrics" data-tooltip="${lyrics ? 'Скрыть текст песни' : 'Показать текст песни'}">${iconMarkup('mic-2')}<span>Текст</span></button>
+              <span class="lyrics-sync-offset" data-lyrics-offset-wrap hidden>
+                <span class="lyrics-dock-divider" aria-hidden="true"></span>
+                <span class="lyrics-sync-icon" data-tooltip="Синхронизация текста с музыкой">${iconMarkup('clock')}</span>
+                <button type="button" class="lyrics-offset-step" data-action="lyrics-offset" data-delta="-500" aria-label="Сдвинуть текст раньше на 0.5 секунды" data-tooltip="Текст раньше (−0.5с)">−</button>
+                <button type="button" class="lyrics-offset-value" data-action="lyrics-offset-reset" data-lyrics-offset-label aria-label="Сбросить сдвиг синхронизации текста" data-tooltip="Синхронизация текста · нажмите для сброса">0.0с</button>
+                <button type="button" class="lyrics-offset-step" data-action="lyrics-offset" data-delta="500" aria-label="Сдвинуть текст позже на 0.5 секунды" data-tooltip="Текст позже (+0.5с)">+</button>
+              </span>
+            </div>
           </div>
         </div>
-        <section id="player-lyrics" class="lyrics-panel" aria-label="Текст и очередь" ${lyrics ? '' : 'hidden'}>
+        <section id="player-lyrics" class="lyrics-panel" aria-label="Текст песни" ${lyrics ? '' : 'hidden'}>
           <div class="expanded-side-header">
-            <div class="expanded-side-tabs" role="tablist" aria-label="Панель плеера">
-              <button type="button" role="tab" class="chip${expandedSideTab === 'lyrics' ? ' selected' : ''}" data-action="expanded-side-tab" data-tab="lyrics" aria-selected="${expandedSideTab === 'lyrics'}">Текст</button>
-              <button type="button" role="tab" class="chip${expandedSideTab === 'queue' ? ' selected' : ''}" data-action="expanded-side-tab" data-tab="queue" aria-selected="${expandedSideTab === 'queue'}">Очередь</button>
-            </div>
-            <div class="lyrics-tools"${expandedSideTab !== 'lyrics' ? ' hidden' : ''}>
+            <div class="lyrics-tools">
               <span class="follow-lyrics-control" tabindex="0">
                 <button type="button" class="icon-button follow-lyrics" data-action="follow-lyrics" aria-label="Вернуться к текущей строке" aria-pressed="true" disabled>
                   ${iconMarkup('locate-fixed')}
@@ -1255,14 +1467,13 @@ export function createYaMusicPlayerUI({
               </span>
             </div>
           </div>
-          <div class="lyrics-panel-body"${expandedSideTab !== 'lyrics' ? ' hidden' : ''}>
+          <div class="lyrics-panel-body">
             <div class="lyrics-scroll" tabindex="0" aria-label="Строки песни">${loadingMarkup()}</div>
             <div class="lyrics-footer">
               <span class="lyrics-credit">Тексты · LRCLIB</span>
               <span class="lyrics-credit" data-lyrics-sync hidden>Текст без синхронизации</span>
             </div>
           </div>
-          <div class="expanded-queue-body" data-expanded-queue-list${expandedSideTab !== 'queue' ? ' hidden' : ''}></div>
         </section>
       </div>
       <div class="expanded-audio-status">
@@ -1280,7 +1491,6 @@ export function createYaMusicPlayerUI({
     mountPlayerRanges(dialogEl);
     updatePlayerControls();
     updateProgress();
-    if (expandedSideTab === 'queue') renderExpandedQueue();
     void loadLyrics();
   }
 
@@ -1538,7 +1748,6 @@ export function createYaMusicPlayerUI({
         const firstNew = engine.index + queueLimit + 1;
         queueLimit += 60;
         renderQueue();
-        if (dialogEl.open && expandedSideTab === 'queue') renderExpandedQueue();
         queuePanel.querySelector(`[data-action="play-queued"][data-index="${firstNew}"]`)?.focus();
       } else if (action === 'queue-clear' || action === 'queue-undo') {
         if (action === 'queue-clear') engine.clearUpcoming();
@@ -1564,6 +1773,7 @@ export function createYaMusicPlayerUI({
         )?.focus({ preventScroll: true });
         row?.scrollIntoView({ block: 'nearest' });
       } else if (action === 'play-queued') {
+        if (performance.now() < suppressQueueClick) return;
         engine.playQueued(Number(target.dataset.index));
       } else if (action === 'expand' || action === 'lyrics') {
         openFullPlayer(true);
@@ -1571,19 +1781,19 @@ export function createYaMusicPlayerUI({
         collapseFullPlayer();
       } else if (action === 'lyrics-view') {
         toggleLyricsView(target);
-      } else if (action === 'expanded-side-tab') {
-        setExpandedSideTab(target.dataset.tab);
       } else if (action === 'lyrics-offset') {
         const delta = Number(target.dataset.delta) || 0;
-        const trackKey = getTrackId(engine.current);
         lyricOffsetMs = Math.max(-15000, Math.min(15000, lyricOffsetMs + delta));
-        if (trackKey) {
-          if (lyricOffsetMs === 0) delete offsetsMap[trackKey];
-          else offsetsMap[trackKey] = lyricOffsetMs;
-          saveOffsetsMap(offsetsMap);
-        }
+        if (engine.current) persistTrackOffset(engine.current, lyricOffsetMs);
         activeLyric = -1;
         updateLyrics(true);
+      } else if (action === 'lyrics-offset-reset') {
+        if (lyricOffsetMs === 0) return;
+        lyricOffsetMs = 0;
+        if (engine.current) persistTrackOffset(engine.current, 0);
+        activeLyric = -1;
+        updateLyrics(true);
+        toast('Синхронизация текста сброшена');
       } else if (action === 'seek-lyric') {
         if (engine.mode === 'full') {
           setLyricsFollowing(true);
@@ -1904,9 +2114,23 @@ export function createYaMusicPlayerUI({
   dialogEl.addEventListener('scroll', positionTrackMenus, { passive: true, signal });
   window.addEventListener('resize', positionTrackMenus, { signal });
 
+  function updatePlayerCredits() {
+    const t = engine.current;
+    if (!t) return;
+    const artistsText = getTrackArtists(t)
+      .map((a) => a.name)
+      .join(', ');
+    const barMobile = barEl.querySelector('.mobile-track-artist');
+    if (barMobile) barMobile.textContent = artistsText;
+    const barCredits = barEl.querySelector('.player-artist-link');
+    if (barCredits) barCredits.outerHTML = artistLinksMarkup(t, 'player-artist-link');
+    const fullCredits = dialogEl.querySelector('.expanded-artist-link');
+    if (fullCredits) fullCredits.outerHTML = artistLinksMarkup(t, 'expanded-artist-link');
+  }
+
   // Engine listeners
   engine.addEventListener('change', updatePlayerControls, { signal });
-  engine.addEventListener('creditschange', renderPlayer, { signal });
+  engine.addEventListener('creditschange', updatePlayerCredits, { signal });
   engine.addEventListener('bufferprogress', updateBufferProgress, { signal });
   engine.addEventListener('timeupdate', updateProgress, { signal });
   engine.addEventListener(
@@ -1914,8 +2138,11 @@ export function createYaMusicPlayerUI({
     () => {
       const expanded = dialogEl.open && dialogEl.classList.contains('full-player-dialog');
       const mix = engine.lastTransition;
-      const animate = mix?.kind === 'crossfade' && mix.to === engine.current &&
-        document.body.dataset.mode !== 'studio' && interfaceMotion();
+      const animate =
+        mix?.kind === 'crossfade' &&
+        mix.to === engine.current &&
+        document.body.dataset.mode !== 'studio' &&
+        interfaceMotion();
       const bar = animate && captureMix(barEl, false);
       const full = animate && expanded && captureMix(dialogEl, true);
       renderPlayer();
@@ -1953,6 +2180,7 @@ export function createYaMusicPlayerUI({
     toggleQueue,
     enqueueTrack,
     updateLikes,
+    syncLyricsOffsets,
     destroy,
   };
 }

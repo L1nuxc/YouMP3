@@ -2863,6 +2863,7 @@ scheduleRefresh();
       ymPlayerUI?.updateLikes();
     },
     onLikesChanged: () => ymPlayerUI?.updateLikes(),
+    onLyricsOffsetsSynced: (offsets) => ymPlayerUI?.syncLyricsOffsets(offsets),
     onToast: toast,
     onSidebarPlaylistsChanged: (playlists, activeId) => {
       floatingSidebar?.renderPlaylists(playlists, activeId);
@@ -2983,6 +2984,18 @@ scheduleRefresh();
         if (!res.ok) throw new Error('Не удалось загрузить текст');
         return res.json();
       },
+      onSaveLyricsOffset: async (track, offsetMs) => {
+        if (!track?.id) return;
+        try {
+          await api(`/api/music/lyrics/${encodeURIComponent(track.id)}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ offset_ms: offsetMs }),
+          });
+        } catch {
+          // Local cache already saved; ignore transient server errors
+        }
+      },
       onToast: toast,
       getMode: () => musicPlatform.state.mode,
     },
@@ -3095,6 +3108,60 @@ scheduleRefresh();
 
   // Titlebar Mode Pill & Context Panel Toggle
   $('#mode-toggle-pill')?.addEventListener('click', () => void musicPlatform.openModePicker());
+
+  // Settings: Recommendations — Favorite Taste Artists + optional Last.fm API key
+  function renderTasteArtistsSettings(artists = null) {
+    const list = Array.isArray(artists) ? artists : musicPlatform.state.library.tasteArtists || [];
+    const wrap = $('#taste-artists-preview');
+    const hint = $('#taste-artists-hint');
+    if (hint) {
+      hint.textContent = list.length
+        ? `Выбрано ${list.length} исполнителей — они задают основу для «Моей волны» и главной.`
+        : 'Выберите артистов, чтобы «Моя волна» и главная точнее попадали в ваш вкус.';
+    }
+    if (!wrap) return;
+    if (!list.length) {
+      wrap.innerHTML = '';
+      return;
+    }
+    const escTxt = (s) =>
+      String(s ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    wrap.innerHTML =
+      list
+        .slice(0, 14)
+        .map(
+          (a) =>
+            `<span class="taste-artist-pill">${a.picture_url ? `<img src="${escTxt(a.picture_url)}" alt="" loading="lazy" referrerpolicy="no-referrer" />` : '<span class="taste-artist-pill-icon"></span>'}<span>${escTxt(a.name)}</span></span>`,
+        )
+        .join('') +
+      (list.length > 14 ? `<span class="taste-artist-pill">+${list.length - 14}</span>` : '');
+  }
+
+  $('#open-taste-artists-btn')?.addEventListener('click', () => {
+    void musicPlatform.openTasteArtistsPicker((saved) => renderTasteArtistsSettings(saved));
+  });
+
+  const lfmInput = $('#lastfm-api-key-input');
+  const lfmSave = $('#lastfm-api-key-save');
+  if (lfmInput) {
+    lfmInput.value = localStorage.getItem('lastfm-api-key') || '';
+  }
+  lfmSave?.addEventListener('click', async () => {
+    if (!lfmInput) return;
+    const key = lfmInput.value.trim();
+    localStorage.setItem('lastfm-api-key', key);
+    try {
+      await window.yoump3FlushPreferences?.();
+      toast(key ? 'Last.fm API ключ сохранён' : 'Last.fm API ключ очищен');
+    } catch {
+      toast('Не удалось сохранить ключ Last.fm');
+    }
+  });
+
   // Settings: Mode Switcher + Crossfade + Audio Cache
 
   const cfInput = $('#crossfade-setting');
@@ -3143,6 +3210,6 @@ scheduleRefresh();
     if (activePage === 'home') void musicPlatform.renderHomePage();
     else if (activePage === 'favorites') page('favorites');
   }
-  void musicPlatform.refreshMusicLibrary();
+  void musicPlatform.refreshMusicLibrary().then(() => renderTasteArtistsSettings());
   void refreshCacheStats();
 }

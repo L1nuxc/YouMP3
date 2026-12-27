@@ -140,8 +140,10 @@ export function createMusicRouter({
 
     const favorites = db.getFavorites();
     const followed = db.getFollowedArtists();
+    const tasteArtists = db.getTasteArtists ? db.getTasteArtists() : [];
+    const playlists = db.getPlaylists ? db.getPlaylists() : [];
     const savedAlbums = db.getSavedAlbums();
-    const history = db.getHistory(80);
+    const history = db.getHistory(160);
     const dislikes = db.getDislikes ? db.getDislikes() : [];
     const dislikedTrackIds = dislikes
       .filter((d) => d.kind === 'track' && d.track_id)
@@ -152,13 +154,35 @@ export function createMusicRouter({
     const dislikedArtistSet = new Set(dislikedArtistIds);
 
     // Explicit positive taste weights
-    for (const a of followed) addArtist(a.artist_id, a.name, 7);
+    for (const a of tasteArtists) addArtist(a.id, a.name, 14);
+    for (const a of followed) addArtist(a.artist_id, a.name, 8);
+    const favCap = new Map();
     for (const t of favorites) {
-      addArtist(t.artist_id, t.artist, 5);
+      if (t.artist_id > 0) {
+        const prev = favCap.get(t.artist_id) || 0;
+        if (prev < 20) {
+          const delta = Math.min(5, 20 - prev);
+          favCap.set(t.artist_id, prev + delta);
+          addArtist(t.artist_id, t.artist, delta);
+        }
+      }
       addAlbumId(t.album_id);
     }
+    const plCap = new Map();
+    for (const pl of playlists) {
+      for (const t of pl.tracks || []) {
+        if (t.artist_id > 0) {
+          const prev = plCap.get(t.artist_id) || 0;
+          if (prev < 12) {
+            const delta = Math.min(3, 12 - prev);
+            plCap.set(t.artist_id, prev + delta);
+            addArtist(t.artist_id, t.artist, delta);
+          }
+        }
+      }
+    }
     for (const alb of savedAlbums) {
-      addArtist(alb.artist_id, alb.artist, 3);
+      addArtist(alb.artist_id, alb.artist, 4);
       addAlbumId(alb.album_id);
     }
 
@@ -186,15 +210,32 @@ export function createMusicRouter({
     const seedArtists = [...artistMap.values()]
       .filter((a) => a.weight > 0 && !dislikedArtistSet.has(a.id))
       .sort((a, b) => b.weight - a.weight)
-      .slice(0, 10);
+      .slice(0, 30);
+
+    const now = Date.now();
+    const waveRecentTrackIds = db.getWaveRecentTrackIds
+      ? db.getWaveRecentTrackIds(now - 14 * 86400000, 400)
+      : [];
+    const waveRecentArtistCounts = db.getWaveRecentArtistCounts
+      ? db.getWaveRecentArtistCounts(now - 2 * 86400000)
+      : {};
+    const recent14d = new Set(
+      history.filter((h) => now - Number(h.played_at || 0) < 14 * 86400000).map((h) => h.id),
+    );
+    const forgottenFavorites = favorites
+      .filter((t) => !recent14d.has(t.id) && !dislikedTrackIds.includes(t.id))
+      .slice(0, 30);
 
     return {
       seedArtists,
-      seedAlbumIds: albumIds.slice(0, 6),
+      seedAlbumIds: albumIds.slice(0, 8),
       likedTrackIds: favorites.map((t) => t.id),
-      recentTrackIds: history.slice(0, 40).map((t) => t.id),
+      recentTrackIds: history.slice(0, 60).map((t) => t.id),
       dislikedTrackIds,
       dislikedArtistIds,
+      waveRecentTrackIds,
+      waveRecentArtistCounts,
+      forgottenFavorites,
     };
   }
 
@@ -268,8 +309,42 @@ export function createMusicRouter({
         .split(',')
         .map((s) => s.trim())
         .filter(Boolean);
-      const mood = u.searchParams.get('mood') || 'mix';
-      const result = await catalog.getPersonalWave(buildUserProfile(), { excludeIds, mood });
+      const mood = u.searchParams.get('mood') || 'any';
+      const character = u.searchParams.get('character') || '';
+      const language = u.searchParams.get('language') || 'any';
+      const sessionLiked = (u.searchParams.get('session_liked') || '')
+        .split(',')
+        .map(Number)
+        .filter((n) => n > 0);
+      const sessionSkipped = (u.searchParams.get('session_skipped') || '')
+        .split(',')
+        .map(Number)
+        .filter((n) => n > 0);
+      const result = await catalog.getPersonalWave(buildUserProfile(), {
+        excludeIds,
+        mood,
+        character,
+        language,
+        sessionLiked,
+        sessionSkipped,
+      });
+      json(res, 200, result);
+      return true;
+    }
+
+    if (pathname === '/api/catalog/artist-suggestions') {
+      if (req.method !== 'GET') return (json(res, 405, { error: 'Метод не поддерживается' }), true);
+      const index = Number(u.searchParams.get('index') || 0);
+      const result = await catalog.getArtistSuggestions(buildUserProfile(), index);
+      json(res, 200, result);
+      return true;
+    }
+
+    const artistRelatedMatch = pathname.match(/^\/api\/catalog\/artist\/([^/]+)\/related$/);
+    if (artistRelatedMatch) {
+      if (req.method !== 'GET') return (json(res, 405, { error: 'Метод не поддерживается' }), true);
+      const artistId = decodeSegment(artistRelatedMatch[1]);
+      const result = await catalog.getRelatedArtistsList(artistId);
       json(res, 200, result);
       return true;
     }
@@ -457,6 +532,7 @@ export function createMusicRouter({
       if (req.method === 'PATCH') {
         const body = await bodyJSON(req);
         const updated = lyrics.updateLyricsOffset(db, id, body.offset_ms);
+        onLibraryMutate?.();
         json(res, 200, updated);
         return true;
       }
@@ -472,11 +548,18 @@ export function createMusicRouter({
         playlists: db.getPlaylists(),
         savedAlbums: db.getSavedAlbums(),
         followedArtists: db.getFollowedArtists(),
+        tasteArtists: db.getTasteArtists ? db.getTasteArtists() : [],
         history: db.getHistory(),
         searchHistory: db.getSearchHistory(),
         dislikes: db.getDislikes ? db.getDislikes() : [],
         cachedIds: db.getCachedTrackIds(),
         pinnedCacheIds: db.getPinnedCachedTrackIds ? db.getPinnedCachedTrackIds() : [],
+        lyricsOffsets: Object.fromEntries(
+          (db.getAllLyricsOffsets ? db.getAllLyricsOffsets() : []).map((row) => [
+            row.track_id,
+            row.offset_ms,
+          ]),
+        ),
       });
       return true;
     }
@@ -825,6 +908,26 @@ export function createMusicRouter({
       return true;
     }
 
+    if (pathname === '/api/music/taste-artists') {
+      if (req.method === 'GET') {
+        json(res, 200, { artists: db.getTasteArtists ? db.getTasteArtists() : [] });
+        return true;
+      }
+      if (req.method === 'PUT') {
+        const body = await bodyJSON(req);
+        const list = Array.isArray(body.artists) ? body.artists : [];
+        if (list.length > 50) {
+          json(res, 400, { error: 'Выберите не больше 50 исполнителей.' });
+          return true;
+        }
+        const saved = db.setTasteArtists ? db.setTasteArtists(list) : [];
+        json(res, 200, { artists: saved });
+        return true;
+      }
+      json(res, 405, { error: 'Метод не поддерживается' });
+      return true;
+    }
+
     if (pathname === '/api/music/history') {
       if (req.method === 'POST') {
         const body = await bodyJSON(req);
@@ -843,6 +946,19 @@ export function createMusicRouter({
           body.updateOutcome && db.recordPlayOutcome
             ? db.recordPlayOutcome(trackInput, meta)
             : db.recordPlay(trackInput, meta);
+        if (
+          (body.context === 'wave' || body.context === 'wave-offline') &&
+          db.recordWavePlay &&
+          recorded?.id
+        ) {
+          db.recordWavePlay(
+            recorded.id,
+            recorded.artist_id || 0,
+            body.mood || 'any',
+            body.sessionId || '',
+            body.outcome || 'started',
+          );
+        }
         json(res, 200, recorded);
         return true;
       }

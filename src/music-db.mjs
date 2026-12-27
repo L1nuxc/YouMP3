@@ -229,6 +229,30 @@ export function createMusicDb(downloadsDir, mode = 'listener') {
       deleted_at INTEGER NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS taste_artists (
+      artist_id INTEGER PRIMARY KEY,
+      name TEXT NOT NULL,
+      picture_url TEXT DEFAULT '',
+      position INTEGER NOT NULL DEFAULT 0,
+      added_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS wave_history (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      track_id TEXT NOT NULL,
+      artist_id INTEGER DEFAULT 0,
+      mood TEXT DEFAULT 'mix',
+      session_id TEXT DEFAULT '',
+      played_at INTEGER NOT NULL,
+      outcome TEXT DEFAULT 'queued'
+    );
+
+    CREATE TABLE IF NOT EXISTS lyrics_offsets (
+      track_id TEXT PRIMARY KEY,
+      offset_ms INTEGER NOT NULL DEFAULT 0,
+      updated_at INTEGER NOT NULL
+    );
+
     CREATE INDEX IF NOT EXISTS idx_tracks_fav ON tracks(is_favorite, added_at DESC);
     CREATE INDEX IF NOT EXISTS idx_play_history_at ON play_history(played_at DESC, id DESC);
     CREATE INDEX IF NOT EXISTS idx_playlist_tracks_pos ON playlist_tracks(playlist_id, position ASC);
@@ -254,6 +278,9 @@ export function createMusicDb(downloadsDir, mode = 'listener') {
   }
   if (!histCols.has('outcome')) {
     sqlite.exec("ALTER TABLE play_history ADD COLUMN outcome TEXT DEFAULT 'started'");
+  }
+  if (!histCols.has('context')) {
+    sqlite.exec("ALTER TABLE play_history ADD COLUMN context TEXT DEFAULT 'manual'");
   }
 
   const stmtUpsertTrack = sqlite.prepare(`
@@ -507,6 +534,19 @@ export function createMusicDb(downloadsDir, mode = 'listener') {
   `);
   const stmtUpdateLyricsOffset = sqlite.prepare(`
     UPDATE lyrics_cache SET offset_ms = ?, updated_at = ? WHERE track_id = ?
+  `);
+  const stmtGetLyricsOffset = sqlite.prepare(`
+    SELECT track_id, offset_ms, updated_at FROM lyrics_offsets WHERE track_id = ?
+  `);
+  const stmtGetAllLyricsOffsets = sqlite.prepare(`
+    SELECT track_id, offset_ms, updated_at FROM lyrics_offsets
+  `);
+  const stmtUpsertLyricsOffset = sqlite.prepare(`
+    INSERT INTO lyrics_offsets (track_id, offset_ms, updated_at)
+    VALUES (?, ?, ?)
+    ON CONFLICT(track_id) DO UPDATE SET
+      offset_ms = excluded.offset_ms,
+      updated_at = excluded.updated_at
   `);
 
   function runTransaction(fn) {
@@ -1219,19 +1259,52 @@ export function createMusicDb(downloadsDir, mode = 'listener') {
     };
   }
 
+  function getLyricsOffset(trackId) {
+    const row = stmtGetLyricsOffset.get(String(trackId));
+    if (!row) return null;
+    return {
+      track_id: row.track_id,
+      offset_ms: Number(row.offset_ms || 0),
+      updated_at: Number(row.updated_at || 0),
+    };
+  }
+
+  function getAllLyricsOffsets() {
+    return stmtGetAllLyricsOffsets.all().map((row) => ({
+      track_id: row.track_id,
+      offset_ms: Number(row.offset_ms || 0),
+      updated_at: Number(row.updated_at || 0),
+    }));
+  }
+
+  function setLyricsOffset(trackId, offsetMs, updatedAt = Date.now()) {
+    const id = String(trackId);
+    const rounded = Math.max(-60000, Math.min(60000, Math.round(Number(offsetMs || 0))));
+    const ts = Number(updatedAt || Date.now());
+    stmtUpsertLyricsOffset.run(id, rounded, ts);
+    stmtUpdateLyricsOffset.run(rounded, ts, id);
+    return { track_id: id, offset_ms: rounded, updated_at: ts };
+  }
+
   function getLyrics(trackId) {
-    return hydrateLyrics(stmtGetLyrics.get(String(trackId)));
+    const hydrated = hydrateLyrics(stmtGetLyrics.get(String(trackId)));
+    const savedOffset = getLyricsOffset(trackId);
+    if (!hydrated) return null;
+    if (savedOffset) hydrated.offset_ms = savedOffset.offset_ms;
+    return hydrated;
   }
 
   function saveLyrics(entry) {
     const now = Date.now();
+    const savedOffset = getLyricsOffset(entry.track_id);
+    const offset = savedOffset ? savedOffset.offset_ms : Math.round(Number(entry.offset_ms || 0));
     stmtSaveLyrics.run(
       String(entry.track_id),
       entry.synced_lrc ?? null,
       entry.plain_lyrics ?? null,
       entry.instrumental ? 1 : 0,
       String(entry.status || 'not_found'),
-      Math.round(Number(entry.offset_ms || 0)),
+      offset,
       String(entry.source || 'lrclib'),
       Number(entry.updated_at || now),
     );
@@ -1239,13 +1312,19 @@ export function createMusicDb(downloadsDir, mode = 'listener') {
   }
 
   function updateLyricsOffset(trackId, offsetMs) {
-    const info = stmtUpdateLyricsOffset.run(
-      Math.round(Number(offsetMs || 0)),
-      Date.now(),
-      String(trackId),
+    const saved = setLyricsOffset(trackId, offsetMs, Date.now());
+    return (
+      getLyrics(trackId) || {
+        track_id: saved.track_id,
+        synced_lrc: null,
+        plain_lyrics: null,
+        instrumental: false,
+        status: 'not_found',
+        offset_ms: saved.offset_ms,
+        source: 'lrclib',
+        updated_at: saved.updated_at,
+      }
     );
-    if (!info.changes) return null;
-    return getLyrics(trackId);
   }
 
   // Insert missing items. Never replace a newer local playlist or its ordering.
@@ -1329,6 +1408,79 @@ export function createMusicDb(downloadsDir, mode = 'listener') {
     });
   }
 
+  function getTasteArtists() {
+    return sqlite
+      .prepare(
+        'SELECT artist_id, name, picture_url, position FROM taste_artists ORDER BY position ASC, added_at DESC',
+      )
+      .all()
+      .map((r) => ({
+        id: Number(r.artist_id),
+        name: r.name || '',
+        picture_url: r.picture_url || '',
+        position: Number(r.position || 0),
+      }));
+  }
+
+  function setTasteArtists(artists = []) {
+    const now = Date.now();
+    const saved = [];
+    const seen = new Set();
+    runTransaction(() => {
+      sqlite.prepare('DELETE FROM taste_artists').run();
+      const ins = sqlite.prepare(
+        'INSERT INTO taste_artists (artist_id, name, picture_url, position, added_at) VALUES (?, ?, ?, ?, ?)',
+      );
+      artists.forEach((a, pos) => {
+        const id = Number(a?.id ?? a?.artist_id ?? 0);
+        if (!Number.isFinite(id) || id <= 0 || seen.has(id) || saved.length >= 50) return;
+        seen.add(id);
+        const name = String(a?.name || '').trim() || `Artist #${id}`;
+        const pic = String(a?.picture_url || '').trim();
+        ins.run(id, name, pic, pos, now);
+        saved.push({ id, name, picture_url: pic, position: pos });
+      });
+    });
+    return saved;
+  }
+
+  function getWaveRecentTrackIds(sinceMs, limit = 400) {
+    return sqlite
+      .prepare(
+        'SELECT DISTINCT track_id FROM wave_history WHERE played_at >= ? ORDER BY played_at DESC LIMIT ?',
+      )
+      .all(sinceMs, Math.max(1, Math.min(1000, Number(limit) || 400)))
+      .map((r) => r.track_id);
+  }
+
+  function getWaveRecentArtistCounts(sinceMs) {
+    const out = {};
+    for (const r of sqlite
+      .prepare(
+        'SELECT artist_id, COUNT(*) AS cnt FROM wave_history WHERE artist_id > 0 AND played_at >= ? GROUP BY artist_id',
+      )
+      .all(sinceMs)) {
+      out[Number(r.artist_id)] = Number(r.cnt || 0);
+    }
+    return out;
+  }
+
+  function recordWavePlay(trackId, artistId, mood, sessionId, outcome) {
+    if (!trackId) return;
+    sqlite
+      .prepare(
+        'INSERT INTO wave_history (track_id, artist_id, mood, session_id, played_at, outcome) VALUES (?, ?, ?, ?, ?, ?)',
+      )
+      .run(
+        String(trackId),
+        Number(artistId || 0),
+        String(mood || 'any'),
+        String(sessionId || ''),
+        Date.now(),
+        String(outcome || 'started'),
+      );
+  }
+
   function close() {
     sqlite.close();
   }
@@ -1364,6 +1516,11 @@ export function createMusicDb(downloadsDir, mode = 'listener') {
     getFollowedArtists,
     followArtist,
     unfollowArtist,
+    getTasteArtists,
+    setTasteArtists,
+    getWaveRecentTrackIds,
+    getWaveRecentArtistCounts,
+    recordWavePlay,
     getSavedAlbums,
     getSavedAlbum,
     getAlbumTracks,
@@ -1401,6 +1558,9 @@ export function createMusicDb(downloadsDir, mode = 'listener') {
     getLyrics,
     saveLyrics,
     updateLyricsOffset,
+    getLyricsOffset,
+    getAllLyricsOffsets,
+    setLyricsOffset,
     close,
   };
 }

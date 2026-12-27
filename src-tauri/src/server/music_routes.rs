@@ -1,6 +1,9 @@
 use crate::db::{MusicDb, PlayMeta};
-use crate::models::{Contributor, SeedArtist, Track, UserProfile};
+use crate::models::{Contributor, SeedArtist, TasteArtist, Track, UserProfile};
+use crate::services::catalog::CatalogService;
 use crate::services::lyrics;
+use crate::services::wave::{self, WaveParams};
+use crate::utils::now_ms;
 use crate::{AppState, ProfileState};
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, State};
@@ -256,24 +259,21 @@ async fn resolve_track_record(
 }
 
 pub fn build_user_profile(db: &MusicDb) -> UserProfile {
-    let mut artist_map: HashMap<i64, SeedArtist> = HashMap::new();
-    let mut add_artist = |id: i64, name: &str, weight: i64| {
+    let now = now_ms();
+    let mut artist_scores: HashMap<i64, (String, f64)> = HashMap::new();
+    let mut add_artist = |id: i64, name: &str, weight: f64| {
         if id <= 0 {
             return;
         }
-        artist_map
+        artist_scores
             .entry(id)
             .and_modify(|e| {
-                e.weight += weight;
-                if e.name.is_empty() && !name.is_empty() {
-                    e.name = name.to_string();
+                e.1 += weight;
+                if e.0.is_empty() && !name.is_empty() {
+                    e.0 = name.to_string();
                 }
             })
-            .or_insert_with(|| SeedArtist {
-                id,
-                name: name.to_string(),
-                weight,
-            });
+            .or_insert_with(|| (name.to_string(), weight));
     };
 
     let mut album_ids = Vec::new();
@@ -284,11 +284,14 @@ pub fn build_user_profile(db: &MusicDb) -> UserProfile {
         }
     };
 
+    let taste_artists = db.get_taste_artists();
     let favorites = db.get_favorites();
+    let playlists = db.get_playlists();
     let followed = db.get_followed_artists();
     let saved_albums = db.get_saved_albums();
-    let history = db.get_history(80);
+    let history = db.get_history(200);
     let dislikes = db.get_dislikes();
+    let search_history = db.get_search_history(15);
 
     let disliked_track_ids: Vec<String> = dislikes
         .iter()
@@ -301,39 +304,83 @@ pub fn build_user_profile(db: &MusicDb) -> UserProfile {
         .map(|d| d.artist_id)
         .collect();
     let disliked_artist_set: HashSet<i64> = disliked_artist_ids.iter().copied().collect();
+    let disliked_track_set: HashSet<&str> = disliked_track_ids.iter().map(|s| s.as_str()).collect();
 
-    for a in &followed {
-        add_artist(a.artist_id, &a.name, 7);
+    // 1. Explicit Settings Taste Artists (strongest intentional signal!)
+    let taste_artist_ids: Vec<i64> = taste_artists.iter().map(|a| a.id).collect();
+    for a in &taste_artists {
+        add_artist(a.id, &a.name, 14.0);
     }
+
+    // 2. Followed Artists
+    for a in &followed {
+        add_artist(a.artist_id, &a.name, 8.0);
+    }
+
+    // 3. Favorites (capped per artist at +20 so one heavily-liked album doesn't monopolize)
+    let mut fav_artist_cap: HashMap<i64, f64> = HashMap::new();
     for t in &favorites {
-        add_artist(t.artist_id, &t.artist, 5);
+        if t.artist_id > 0 {
+            let acc = fav_artist_cap.entry(t.artist_id).or_insert(0.0);
+            if *acc < 20.0 {
+                let delta = (5.0_f64).min(20.0 - *acc);
+                *acc += delta;
+                add_artist(t.artist_id, &t.artist, delta);
+            }
+        }
         add_album(t.album_id);
     }
+
+    // 4. User Playlists (capped per artist at +12)
+    let mut pl_artist_cap: HashMap<i64, f64> = HashMap::new();
+    for pl in &playlists {
+        for t in &pl.tracks {
+            if t.artist_id > 0 {
+                let acc = pl_artist_cap.entry(t.artist_id).or_insert(0.0);
+                if *acc < 12.0 {
+                    let delta = (3.0_f64).min(12.0 - *acc);
+                    *acc += delta;
+                    add_artist(t.artist_id, &t.artist, delta);
+                }
+            }
+        }
+    }
+
+    // 5. Saved Albums
     for alb in &saved_albums {
-        add_artist(alb.artist_id, &alb.artist, 3);
+        add_artist(alb.artist_id, &alb.artist, 4.0);
         add_album(alb.album_id);
     }
 
+    // 6. Behavioral Listening History with 21-day half-life time decay
     let mut completed_counts: HashMap<String, usize> = HashMap::new();
+    let mut recent_played_14d: HashSet<String> = HashSet::new();
+    let cutoff_14d = now - 14 * 24 * 60 * 60 * 1000;
     for (i, h) in history.iter().enumerate() {
+        if h.played_at >= cutoff_14d {
+            recent_played_14d.insert(h.track.id.clone());
+        }
         let aid = h.track.artist_id;
         if aid <= 0 {
             continue;
         }
+        let age_days = ((now - h.played_at).max(0) as f64) / 86_400_000.0;
+        let decay = (0.5_f64).powf(age_days / 21.0).max(0.25);
         match h.outcome.as_str() {
-            "early_skip" => add_artist(aid, &h.track.artist, -3),
-            "mid_skip" => add_artist(aid, &h.track.artist, -1),
+            "early_skip" => add_artist(aid, &h.track.artist, -4.0 * decay),
+            "mid_skip" => add_artist(aid, &h.track.artist, -1.5 * decay),
             "completed" => {
                 let c = completed_counts.entry(h.track.id.clone()).or_insert(0);
                 *c += 1;
-                add_artist(aid, &h.track.artist, if *c > 1 { 3 } else { 2 });
-                if i < 12 {
+                let base = if *c > 1 { 4.0 } else { 2.8 };
+                add_artist(aid, &h.track.artist, base * decay);
+                if i < 16 {
                     add_album(h.track.album_id);
                 }
             }
             "played" => {
-                add_artist(aid, &h.track.artist, 1);
-                if i < 12 {
+                add_artist(aid, &h.track.artist, 1.4 * decay);
+                if i < 16 {
                     add_album(h.track.album_id);
                 }
             }
@@ -341,21 +388,51 @@ pub fn build_user_profile(db: &MusicDb) -> UserProfile {
         }
     }
 
-    let mut seed_artists: Vec<SeedArtist> = artist_map
-        .into_values()
-        .filter(|a| a.weight > 0 && !disliked_artist_set.contains(&a.id))
+    // Forgotten favorites: liked tracks not played in the last 14 days
+    let forgotten_favorites: Vec<Track> = favorites
+        .iter()
+        .filter(|t| {
+            !recent_played_14d.contains(&t.id)
+                && !disliked_track_set.contains(t.id.as_str())
+                && !disliked_artist_set.contains(&t.artist_id)
+        })
+        .take(30)
+        .cloned()
+        .collect();
+
+    let mut seed_artists: Vec<SeedArtist> = artist_scores
+        .into_iter()
+        .filter(|(id, (_, w))| *w > 0.5 && !disliked_artist_set.contains(id))
+        .map(|(id, (name, w))| SeedArtist {
+            id,
+            name,
+            weight: w.round().max(1.0) as i64,
+        })
         .collect();
     seed_artists.sort_by(|a, b| b.weight.cmp(&a.weight));
-    seed_artists.truncate(10);
-    album_ids.truncate(6);
+    seed_artists.truncate(30);
+    album_ids.truncate(8);
+
+    // Wave Memory cooldowns & artist fatigue
+    let wave_recent_track_ids = db.get_wave_recent_track_ids(now - 14 * 86_400_000, 400);
+    let wave_skipped_track_ids = db.get_wave_skipped_track_ids(now - 60 * 86_400_000, 300);
+    let wave_recent_artist_counts = db.get_wave_recent_artist_counts(now - 2 * 86_400_000);
+    let all_heard_track_ids = db.get_all_heard_track_ids(2500);
 
     UserProfile {
         seed_artists,
         seed_album_ids: album_ids,
         liked_track_ids: favorites.into_iter().map(|t| t.id).collect(),
-        recent_track_ids: history.into_iter().take(40).map(|h| h.track.id).collect(),
+        recent_track_ids: history.into_iter().take(60).map(|h| h.track.id).collect(),
         disliked_track_ids,
         disliked_artist_ids,
+        taste_artist_ids,
+        wave_recent_track_ids,
+        wave_skipped_track_ids,
+        wave_recent_artist_counts,
+        all_heard_track_ids,
+        forgotten_favorites,
+        recent_searches: search_history.into_iter().map(|s| s.query).collect(),
     }
 }
 
@@ -456,19 +533,136 @@ pub async fn catalog_wave(
 ) -> Response {
     let profile = get_profile(&state, pick_mode(&headers, &params));
     let up = build_user_profile(&profile.db);
-    let exclude: Vec<String> = params
-        .get("exclude")
-        .map(|s| {
-            s.split(',')
-                .map(|x| x.trim().to_string())
-                .filter(|x| !x.is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
-    let mood = params.get("mood").map(|s| s.as_str()).unwrap_or("mix");
-    match state.catalog.get_personal_wave(&up, &exclude, mood).await {
+    let lastfm_key = std::env::var("LASTFM_API_KEY")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            state
+                .preferences
+                .read()
+                .get("lastfm-api-key")
+                .cloned()
+                .filter(|s| !s.trim().is_empty())
+        });
+    let wave_params = WaveParams::from_query(&params, lastfm_key);
+    match wave::generate_personal_wave(&state.catalog, &profile.db, &up, &wave_params).await {
         Ok(v) => Json(v).into_response(),
         Err(e) => json_err(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+pub async fn catalog_artist_suggestions(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let profile = get_profile(&state, pick_mode(&headers, &params));
+    let up = build_user_profile(&profile.db);
+    let index = params
+        .get("index")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0);
+    match wave::get_artist_suggestions(&state.catalog, &up, index).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+pub async fn catalog_artist_related(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    match state.catalog.get_related_artists_list(&id).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+pub async fn music_taste_artists_get(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let profile = get_profile(&state, pick_mode(&headers, &params));
+    let artists = profile.db.get_taste_artists();
+    Json(json!({ "artists": artists })).into_response()
+}
+
+pub async fn music_taste_artists_put(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+    body: axum::body::Bytes,
+) -> Response {
+    let mode = pick_mode(&headers, &params);
+    let profile = get_profile(&state, mode);
+    let val = match parse_json_body(&body, false) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+
+    let mut list: Vec<TasteArtist> = Vec::new();
+    if let Some(arr) = val.get("artists").and_then(|v| v.as_array()) {
+        if arr.len() > 50 {
+            return json_err(StatusCode::BAD_REQUEST, "Выберите не больше 50 исполнителей.");
+        }
+        for (pos, item) in arr.iter().enumerate() {
+            let id = item
+                .get("id")
+                .or_else(|| item.get("artist_id"))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            if id <= 0 {
+                continue;
+            }
+            let name = item
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let picture_url = item
+                .get("picture_url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            list.push(TasteArtist {
+                id,
+                name,
+                picture_url,
+                position: pos as i64,
+            });
+        }
+    } else if let Some(ids) = val.get("artist_ids").and_then(|v| v.as_array()) {
+        if ids.len() > 50 {
+            return json_err(StatusCode::BAD_REQUEST, "Выберите не больше 50 исполнителей.");
+        }
+        for (pos, raw_id) in ids.iter().enumerate() {
+            let id = raw_id.as_i64().unwrap_or(0);
+            if id <= 0 {
+                continue;
+            }
+            if let Ok(raw) = state.catalog.fetch_deezer(format!("/artist/{id}")).await {
+                let a = CatalogService::normalize_deezer_artist_pub(&raw);
+                if a.id > 0 {
+                    list.push(TasteArtist {
+                        id: a.id,
+                        name: a.name,
+                        picture_url: a.picture_url,
+                        position: pos as i64,
+                    });
+                }
+            }
+        }
+    }
+
+    match profile.db.set_taste_artists(&list) {
+        Ok(saved) => {
+            maybe_schedule_sync(&state, mode);
+            Json(json!({ "artists": saved })).into_response()
+        }
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
 
@@ -722,7 +916,8 @@ pub async fn music_lyrics_patch(
     AxumPath(id): AxumPath<String>,
     body: axum::body::Bytes,
 ) -> Response {
-    let profile = get_profile(&state, pick_mode(&headers, &params));
+    let mode = pick_mode(&headers, &params);
+    let profile = get_profile(&state, mode);
     let val = match parse_json_body(&body, false) {
         Ok(v) => v,
         Err(r) => return r,
@@ -732,7 +927,10 @@ pub async fn music_lyrics_patch(
         .and_then(|v| v.as_f64())
         .unwrap_or(f64::NAN);
     match lyrics::update_lyrics_offset(&profile.db, &id, offset) {
-        Ok(updated) => Json(updated).into_response(),
+        Ok(updated) => {
+            maybe_schedule_sync(&state, mode);
+            Json(updated).into_response()
+        }
         Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
@@ -744,17 +942,24 @@ pub async fn music_library(
 ) -> Response {
     let profile = get_profile(&state, pick_mode(&headers, &params));
     let db = &profile.db;
+    let lyrics_offsets: serde_json::Map<String, Value> = db
+        .get_all_lyrics_offsets()
+        .into_iter()
+        .map(|(tid, ms, _)| (tid, json!(ms)))
+        .collect();
     Json(json!({
         "favorites": db.get_favorites(),
         "savedTracks": db.get_saved_tracks(),
         "playlists": db.get_playlists(),
         "savedAlbums": db.get_saved_albums(),
         "followedArtists": db.get_followed_artists(),
+        "tasteArtists": db.get_taste_artists(),
         "history": db.get_history(50),
         "searchHistory": db.get_search_history(15),
         "dislikes": db.get_dislikes(),
         "cachedIds": db.get_cached_track_ids(),
         "pinnedCacheIds": db.get_pinned_cached_track_ids(),
+        "lyricsOffsets": lyrics_offsets,
     }))
     .into_response()
 }
@@ -1410,6 +1615,18 @@ pub async fn music_history_post(
         completion_ratio: val.get("completionRatio").and_then(|v| v.as_f64()),
         outcome: val
             .get("outcome")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()),
+        context: val
+            .get("context")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()),
+        mood: val
+            .get("mood")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()),
+        session_id: val
+            .get("sessionId")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string()),
     };
