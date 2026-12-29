@@ -2335,7 +2335,7 @@ pub async fn generate_personal_wave(
     }))
 }
 
-/// Suggest popular + personalized artists for the Settings Favorite Artists picker.
+/// Suggest popular + personalized artists for the Settings Favorite Artists picker (Yandex Music primary).
 pub async fn get_artist_suggestions(
     catalog: &CatalogService,
     profile: &UserProfile,
@@ -2345,73 +2345,117 @@ pub async fn get_artist_suggestions(
     let mut seen: HashSet<i64> = HashSet::new();
     let mut seen_names: HashSet<String> = HashSet::new();
 
-    if index == 0 {
-        let seed_ids: Vec<i64> = profile.seed_artists.iter().take(4).map(|a| a.id).collect();
-        let (seed_details, rel_lists, chart) = tokio::join!(
-            futures_util::future::join_all(
-                seed_ids
-                    .iter()
-                    .map(|id| catalog.fetch_deezer(format!("/artist/{id}")))
-            ),
-            futures_util::future::join_all(
-                seed_ids
-                    .iter()
-                    .take(3)
-                    .map(|id| catalog.fetch_deezer(format!("/artist/{id}/related?limit=8")))
-            ),
-            catalog.fetch_deezer("/chart/0/artists?limit=30")
-        );
-
-        let mut push_unique = |a: CatalogArtist| {
-            let name_key = a.name.trim().to_lowercase();
-            if a.id > 0 && !name_key.is_empty() && seen.insert(a.id) && seen_names.insert(name_key) {
-                out.push(a);
-            }
-        };
-
-        for res in seed_details {
-            if let Ok(raw) = res {
-                push_unique(CatalogService::normalize_deezer_artist_pub(&raw));
-            }
+    fn push_unique(
+        out: &mut Vec<CatalogArtist>,
+        seen: &mut HashSet<i64>,
+        seen_names: &mut HashSet<String>,
+        a: CatalogArtist,
+    ) {
+        let name_key = artist_key(&a.name);
+        if a.id > 0
+            && !name_key.is_empty()
+            && !a.picture_url.is_empty()
+            && seen.insert(a.id)
+            && seen_names.insert(name_key)
+        {
+            out.push(a);
         }
-        for res in rel_lists {
-            if let Ok(val) = res {
-                if let Some(arr) = val.get("data").and_then(|v| v.as_array()) {
-                    for raw in arr {
-                        push_unique(CatalogService::normalize_deezer_artist_pub(raw));
+    }
+
+    if let Ok(chart) = catalog.fetch_yandex("/landing3/chart").await {
+        if let Some(arr) = chart
+            .pointer("/result/chart/tracks")
+            .and_then(|v| v.as_array())
+        {
+            for item in arr.iter().skip(index) {
+                let raw_t = item.get("track").unwrap_or(item);
+                if let Some(a_arr) = raw_t.get("artists").and_then(|v| v.as_array()) {
+                    for ra in a_arr {
+                        push_unique(
+                            &mut out,
+                            &mut seen,
+                            &mut seen_names,
+                            catalog.normalize_yandex_artist(ra),
+                        );
+                        if out.len() >= 30 {
+                            break;
+                        }
                     }
                 }
-            }
-        }
-        if let Ok(val) = chart {
-            if let Some(arr) = val.get("data").and_then(|v| v.as_array()) {
-                for raw in arr {
-                    push_unique(CatalogService::normalize_deezer_artist_pub(raw));
+                if out.len() >= 30 {
+                    break;
                 }
             }
         }
-        let next_index = if out.len() >= 18 { Some(24usize) } else { None };
-        out.truncate(30);
-        return Ok(json!({ "artists": out, "next_index": next_index }));
     }
 
-    let val = catalog
-        .fetch_deezer(format!("/chart/0/artists?limit=24&index={index}"))
-        .await
-        .unwrap_or_else(|_| json!({ "data": [] }));
-    if let Some(arr) = val.get("data").and_then(|v| v.as_array()) {
-        for raw in arr {
-            let a = CatalogService::normalize_deezer_artist_pub(raw);
-            if a.id > 0 && !a.name.is_empty() && seen.insert(a.id) {
-                out.push(a);
+    if index == 0 {
+        let seed_names: Vec<String> = profile
+            .seed_artists
+            .iter()
+            .filter(|a| !a.name.trim().is_empty())
+            .take(4)
+            .map(|a| a.name.clone())
+            .collect();
+        let ym_res = futures_util::future::join_all(
+            seed_names.iter().map(|n| catalog.resolve_ym_artist_id(n)),
+        )
+        .await;
+        let ym_ids: Vec<i64> = ym_res.into_iter().flatten().map(|(id, _, _)| id).collect();
+        let briefs = futures_util::future::join_all(
+            ym_ids
+                .iter()
+                .map(|id| catalog.fetch_yandex(format!("/artists/{id}/brief-info"))),
+        )
+        .await;
+        let mut personal: Vec<CatalogArtist> = Vec::new();
+        for b in briefs.into_iter().flatten() {
+            if let Some(a) = b.pointer("/result/artist") {
+                personal.push(catalog.normalize_yandex_artist(a));
+            }
+            if let Some(arr) = b.pointer("/result/similarArtists").and_then(|v| v.as_array()) {
+                for r in arr.iter().take(6) {
+                    personal.push(catalog.normalize_yandex_artist(r));
+                }
+            }
+        }
+        // Put personalized suggestions before general chart artists
+        if !personal.is_empty() {
+            let chart_tail = std::mem::take(&mut out);
+            seen.clear();
+            seen_names.clear();
+            for a in personal.into_iter().chain(chart_tail) {
+                push_unique(&mut out, &mut seen, &mut seen_names, a);
+                if out.len() >= 30 {
+                    break;
+                }
             }
         }
     }
-    let next_index = if out.len() >= 20 && index < 96 {
+
+    if out.len() < 12 {
+        let val = catalog
+            .fetch_deezer(format!("/chart/0/artists?limit=24&index={index}"))
+            .await
+            .unwrap_or_else(|_| json!({ "data": [] }));
+        if let Some(arr) = val.get("data").and_then(|v| v.as_array()) {
+            for raw in arr {
+                push_unique(
+                    &mut out,
+                    &mut seen,
+                    &mut seen_names,
+                    CatalogService::normalize_deezer_artist_pub(raw),
+                );
+            }
+        }
+    }
+
+    let next_index = if out.len() >= 18 && index < 75 {
         Some(index + 24)
     } else {
         None
     };
+    out.truncate(30);
     Ok(json!({ "artists": out, "next_index": next_index }))
 }
 

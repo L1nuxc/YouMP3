@@ -71,6 +71,10 @@ fn normalize_track_for_upsert(track: &Track) -> Result<(Track, String)> {
         track.source.clone()
     } else if id.starts_with("dz:") {
         "deezer".to_string()
+    } else if id.starts_with("ym:") {
+        "yandex".to_string()
+    } else if id.starts_with("it:") {
+        "itunes".to_string()
     } else if id.starts_with("yt:") {
         "youtube".to_string()
     } else if id.starts_with("sc:") {

@@ -21,6 +21,8 @@ use tokio::fs;
 use url::Url;
 
 const COVER_ALLOWLIST: &[&str] = &[
+    "https://avatars.yandex.net/",
+    "https://is1-ssl.mzstatic.com/",
     "https://e-cdns-images.dzcdn.net/",
     "https://cdns-images.dzcdn.net/",
     "https://cdn-images.dzcdn.net/",
@@ -85,6 +87,10 @@ fn track_from_json(v: &Value, fallback_id: Option<&str>) -> Option<Track> {
         .unwrap_or_else(|| {
             if id.starts_with("dz:") {
                 "deezer".into()
+            } else if id.starts_with("ym:") {
+                "yandex".into()
+            } else if id.starts_with("it:") {
+                "itunes".into()
             } else if id.starts_with("yt:") {
                 "youtube".into()
             } else if id.starts_with("sc:") {
@@ -201,6 +207,10 @@ async fn resolve_track_record(
     if !title.is_empty() || !source_url.is_empty() {
         let source = if id.starts_with("dz:") {
             "deezer"
+        } else if id.starts_with("ym:") {
+            "yandex"
+        } else if id.starts_with("it:") {
+            "itunes"
         } else if id.starts_with("sc:") {
             "soundcloud"
         } else if id.starts_with("yt:") {
@@ -234,8 +244,8 @@ async fn resolve_track_record(
             return Some(saved);
         }
     }
-    if let Some(rest) = id.strip_prefix("dz:") {
-        if let Ok(fetched) = state.catalog.get_track(rest).await {
+    if id.starts_with("dz:") || id.starts_with("ym:") || id.starts_with("it:") {
+        if let Ok(fetched) = state.catalog.get_track(id).await {
             if let Ok(saved) = db.upsert_track(&fetched) {
                 return Some(saved);
             }
@@ -716,7 +726,12 @@ pub async fn catalog_track(
     AxumPath(id): AxumPath<String>,
 ) -> Response {
     match state.catalog.get_track(&id).await {
-        Ok(t) => Json(t).into_response(),
+        Ok(t) => {
+            if state.listener.db.get_track(&t.id).is_some() {
+                let _ = state.listener.db.upsert_track(&t);
+            }
+            Json(t).into_response()
+        }
         Err(e) => json_err(StatusCode::BAD_GATEWAY, e.to_string()),
     }
 }

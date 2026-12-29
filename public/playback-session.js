@@ -7,11 +7,20 @@ const maxBytes = 160 * 1024;
 function metadata(track) {
   if (!track || typeof track.id !== 'string' || !track.id) return null;
   if (track.source === 'local') return { id: text(track.id, 100), source: 'local' };
-  if (!/^dz:[0-9]{1,16}$/.test(track.id) || !track.title) return null;
-  const deezer_id = Number(track.id.slice(3));
+  if (!/^(?:dz|ym|it):[0-9]{1,16}$/.test(track.id) || !track.title) return null;
+  const isDz = track.id.startsWith('dz:');
+  const isYm = track.id.startsWith('ym:');
+  const rawId = Number(track.id.slice(3));
+  const deezer_id = isDz ? rawId : 0;
+  const source = isYm ? 'yandex' : isDz ? 'deezer' : 'itunes';
+  const defaultUrl = isYm
+    ? 'https://music.yandex.ru/track/' + rawId
+    : isDz
+      ? 'https://www.deezer.com/track/' + rawId
+      : text(track.source_url, 500);
   return {
     id: track.id,
-    source: 'deezer',
+    source,
     deezer_id,
     title: text(track.title),
     artist: text(track.artist),
@@ -24,10 +33,13 @@ function metadata(track) {
           .map((a) => ({ id: number(a?.id), name: text(a?.name, 120) }))
           .filter((a) => a.name)
       : [],
-    cover_url: /^https:\/\/[^/]*\.dzcdn\.net\//i.test(track.cover_url)
-      ? text(track.cover_url, 500)
-      : '',
-    source_url: 'https://www.deezer.com/track/' + deezer_id,
+    cover_url:
+      /^https:\/\/(?:[^/]*\.dzcdn\.net|avatars\.yandex\.net|is1-ssl\.mzstatic\.com)\//i.test(
+        track.cover_url,
+      )
+        ? text(track.cover_url, 500)
+        : '',
+    source_url: defaultUrl,
     duration_sec: number(track.duration_sec),
     isrc: text(track.isrc, 32),
     is_explicit: !!track.is_explicit,
