@@ -3196,7 +3196,7 @@ export function createMusicPlatformController({
             ${iconMarkup('search')}
             <input type="search" id="playlist-quick-find" placeholder="На устройстве и в каталоге…" aria-label="Найти трек для плейлиста" />
           </div>
-          <div id="playlist-quick-results" class="music-track-list" style="margin-top:10px"></div>
+          <div id="playlist-quick-results" class="music-track-list"></div>
         </section>
         ${
           allTracks.length

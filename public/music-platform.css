@@ -493,15 +493,6 @@ body.music-platform.panel-hidden :is(#context-panel, .panel-resizer) {
   display: none;
 }
 
-/* Listener mode keeps Download page hidden from primary nav (still reachable via Studio mode or Settings) */
-body.music-platform[data-mode='listener'] .studio-only {
-  display: none !important;
-}
-
-body.music-platform[data-mode='studio'] .listener-only {
-  display: none !important;
-}
-
 /* Redesigned Compact Search & Catalog */
 .catalog-search-shell {
   display: flex;
@@ -1314,6 +1305,14 @@ body.music-platform[data-mode='studio'] .listener-only {
 .music-btn-primary .icon {
   width: 17px;
   height: 17px;
+  fill: none;
+  stroke: currentColor;
+  flex-shrink: 0;
+}
+
+.music-btn-primary .icon[data-icon='play'],
+.music-btn-primary .icon[data-icon='pause'],
+.music-btn-primary .icon.is-filled {
   fill: currentColor;
 }
 
@@ -1770,22 +1769,74 @@ body.music-platform[data-mode='studio'] .listener-only {
   top: auto;
   bottom: 0;
 }
+body.is-reordering-playlist {
+  user-select: none;
+  cursor: grabbing;
+}
+#playlist-tracks-box .music-track-row.is-moving {
+  opacity: 0.58;
+  background: rgba(255, 255, 255, 0.08);
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.42);
+  position: relative;
+  z-index: 4;
+}
+#playlist-tracks-box .music-track-row[data-move-edge] {
+  position: relative;
+}
+#playlist-tracks-box .music-track-row[data-move-edge]::after {
+  content: '';
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  top: -1px;
+  height: 2px;
+  border-radius: 999px;
+  background: #f4f4f3;
+  box-shadow: 0 0 10px rgba(255, 255, 255, 0.65);
+  pointer-events: none;
+  z-index: 5;
+}
+#playlist-tracks-box .music-track-row[data-move-edge='after']::after {
+  top: auto;
+  bottom: -1px;
+}
+.pl-drag-handle {
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+.pl-drag-handle:active {
+  cursor: grabbing;
+}
 .finder-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin-bottom: 8px;
+  gap: 10px;
+  margin-bottom: 10px;
 }
 .playlist-finder .finder-head h3 {
   margin: 0;
+  font-size: 13.5px;
+  font-weight: 640;
+  color: #f4f4f3;
 }
 .playlist-finder {
   scroll-margin-top: 12px;
-  margin: 0 0 16px;
-  padding: 16px;
-  border-radius: 20px;
-  background: rgba(145, 145, 145, 0.06);
-  border: 1px solid rgba(255, 255, 255, 0.07);
+  width: min(640px, 100%);
+  margin: 0 0 18px;
+  padding: 14px 16px;
+  border-radius: 16px;
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.24);
+}
+#playlist-quick-results {
+  margin-top: 10px;
+}
+#playlist-quick-results:empty {
+  display: none;
+  margin: 0;
 }
 
 #playlist-quick-results [data-quick-add].active:disabled {
@@ -1998,8 +2049,15 @@ body.music-platform #player.legacy-player-hidden {
   box-shadow: none;
 }
 .music-platform .playlist-finder-input {
-  max-width: 460px;
-  height: 44px;
+  width: 100%;
+  max-width: none;
+  height: 40px;
+  border-radius: 11px;
+  background: rgba(0, 0, 0, 0.28);
+  border: 1px solid rgba(255, 255, 255, 0.11);
+}
+.music-platform .playlist-finder-input:focus-within {
+  border-color: rgba(255, 255, 255, 0.3);
 }
 .music-platform .catalog-input-wrap input::-webkit-search-cancel-button {
   display: none;
@@ -2541,13 +2599,6 @@ body.music-platform .sidebar-collapsed .sidebar .sidebar-toggle .icon {
   }
 }
 
-body.music-platform[data-mode='studio'][data-studio-view='catalog'] #listener-library-view {
-  display: block !important;
-}
-body.music-platform[data-studio-view='catalog']
-  :is(#studio-library-view, .music-library-filters label[for='import']) {
-  display: none !important;
-}
 .studio-library-switch {
   display: flex;
   gap: 8px;

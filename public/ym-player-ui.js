@@ -508,6 +508,8 @@ export function createYaMusicPlayerUI({
     renderQueue();
     const eq = queuePanel.querySelector('.ym-eq');
     if (eq) eq.classList.toggle('is-paused', !(engine.playing || pending));
+    const expandedPlayer = dialogEl.querySelector('.expanded-player');
+    if (expandedPlayer) expandedPlayer.classList.toggle('is-paused', !(engine.playing || pending));
     updateLikes();
   }
 
