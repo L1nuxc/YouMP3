@@ -1566,6 +1566,7 @@ pub fn create_main_window(
         .inner_size(init_w, init_h)
         .min_inner_size(760.0, 640.0)
         .decorations(false)
+        .disable_drag_drop_handler()
         .background_color(tauri::window::Color(11, 11, 11, 255))
         .visible(false)
         .initialization_script(desktop_state.bridge.script(&desktop_state.origin))

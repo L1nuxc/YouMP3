@@ -66,6 +66,8 @@ pub struct NativePlayerState {
     pub crossfade_sec: f32,
     pub ended: bool,
     pub error: Option<String>,
+    #[serde(rename = "autoCrossfadedId", skip_serializing_if = "Option::is_none")]
+    pub auto_crossfaded_id: Option<String>,
     pub spectrum: SpectrumSnapshot,
 }
 
@@ -186,6 +188,7 @@ struct MixerState {
     crossfade_sec: f32,
     fade_pos_frames: u64,
     fade_total_frames: u64,
+    auto_crossfaded_id: Option<String>,
     output_rate: u32,
     fft_ring: [f32; FFT_RING_LEN],
     fft_write_idx: usize,
@@ -202,6 +205,7 @@ impl MixerState {
             crossfade_sec: 0.0,
             fade_pos_frames: 0,
             fade_total_frames: 0,
+            auto_crossfaded_id: None,
             output_rate: output_rate.max(8000),
             fft_ring: [0.0; FFT_RING_LEN],
             fft_write_idx: 0,
@@ -376,6 +380,7 @@ impl NativeAudioEngine {
         if let Some(old) = m.outgoing.take() { old.stop(); }
         m.primary = Some(deck);
         m.playing = autoplay;
+        m.auto_crossfaded_id = None;
         *self.rhythm.lock() = RhythmState::default();
     }
 
@@ -406,6 +411,7 @@ impl NativeAudioEngine {
         m.primary = m.secondary.take();
         m.fade_pos_frames = 0;
         m.fade_total_frames = ((sec as f64) * m.output_rate as f64).round().max(1.0) as u64;
+        m.auto_crossfaded_id = None;
         true
     }
 
@@ -434,6 +440,7 @@ impl NativeAudioEngine {
     pub fn stop(&self) {
         let mut m = self.mixer.lock();
         m.playing = false;
+        m.auto_crossfaded_id = None;
         if let Some(old) = m.outgoing.take() { old.stop(); }
         if let Some(old) = m.primary.take() {
             old.stop();
@@ -465,8 +472,8 @@ impl NativeAudioEngine {
     }
 
     pub fn snapshot(&self, include_spectrum: bool) -> NativePlayerState {
-        let (available, playing, volume, crossfade_sec, output_rate, primary, ring_copy) = {
-            let m = self.mixer.lock();
+        let (available, playing, volume, crossfade_sec, output_rate, primary, auto_crossfaded_id, ring_copy) = {
+            let mut m = self.mixer.lock();
             let ring_opt = if include_spectrum && m.playing && m.primary.is_some() {
                 let mut samples = [0.0f32; FFT_SIZE];
                 let start = (m.fft_write_idx + FFT_RING_LEN - FFT_SIZE) % FFT_RING_LEN;
@@ -484,6 +491,7 @@ impl NativeAudioEngine {
                 m.crossfade_sec,
                 m.output_rate,
                 m.primary.clone(),
+                m.auto_crossfaded_id.take(),
                 ring_opt,
             )
         };
@@ -507,6 +515,7 @@ impl NativeAudioEngine {
                 crossfade_sec,
                 ended: false,
                 error: None,
+                auto_crossfaded_id,
                 spectrum,
             };
         };
@@ -531,6 +540,7 @@ impl NativeAudioEngine {
             crossfade_sec,
             ended,
             error: err,
+            auto_crossfaded_id,
             spectrum,
         }
     }
@@ -623,6 +633,41 @@ fn render_audio_callback_f32(mixer_arc: &Arc<Mutex<MixerState>>, out: &mut [f32]
 
     let vol = m.volume;
     let frames = out.len() / channels.max(1);
+
+    // Auto-crossfade when the primary decoder hits EOF earlier than catalog duration
+    // (common in My Wave streams) and a secondary deck is already ready.
+    if m.crossfade_sec >= 0.15 && m.outgoing.is_none() {
+        let should_auto = if let (Some(ref p), Some(ref s)) = (&m.primary, &m.secondary) {
+            if p.decoder_eof.load(Ordering::Relaxed)
+                && s.ready.load(Ordering::Acquire)
+                && s.error.lock().is_none()
+            {
+                let rem_frames = (p.pcm.lock().len() / 2) as u64;
+                let fade_frames =
+                    (m.crossfade_sec.clamp(0.15, 8.0) * m.output_rate as f32).round() as u64;
+                if rem_frames > 0 && rem_frames <= fade_frames {
+                    Some(rem_frames.max(1))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(fade_len) = should_auto {
+            let new_primary = m.secondary.take().unwrap();
+            let old_primary = m.primary.take().unwrap();
+            let next_id = new_primary.track_id.clone();
+            m.outgoing = Some(old_primary);
+            m.primary = Some(new_primary);
+            m.fade_pos_frames = 0;
+            m.fade_total_frames = fade_len;
+            m.auto_crossfaded_id = Some(next_id);
+        }
+    }
+
     let primary = m.primary.clone().unwrap();
     let outgoing = m.outgoing.clone();
     let mut tail = outgoing.as_ref().map(|d| d.pcm.lock());
@@ -988,6 +1033,38 @@ mod tests {
         assert_eq!(samples[3399], 0.2);
         assert!(old.stop_flag.load(Ordering::Acquire));
         assert_eq!(engine.snapshot(false).time, 1700. / 8000.);
+    }
+
+    #[test]
+    fn auto_crossfade_on_decoder_eof_sets_id() {
+        let engine = NativeAudioEngine {
+            available: Arc::new(AtomicBool::new(true)),
+            mixer: Arc::new(Mutex::new(MixerState::new(8000))),
+            rhythm: Mutex::new(RhythmState::default()),
+            shutdown_flag: Arc::new(AtomicBool::new(false)),
+        };
+        let old = DeckBuffer::new("ym:1".into(), 8000, 180., None);
+        let next = DeckBuffer::new("ym:2".into(), 8000, 180., None);
+        // Only 1000 stereo frames left (2000 f32s) with decoder_eof=true
+        old.pcm.lock().extend(vec![0.5; 2000]);
+        old.ready.store(true, Ordering::Release);
+        old.decoder_eof.store(true, Ordering::Release);
+        next.pcm.lock().extend(vec![0.25; 4000]);
+        next.ready.store(true, Ordering::Release);
+        {
+            let mut mixer = engine.mixer.lock();
+            mixer.playing = true;
+            mixer.crossfade_sec = 2.0;
+            mixer.primary = Some(old);
+            mixer.secondary = Some(next);
+        }
+        let mut samples = [0.0f32; 400];
+        render_audio_callback_f32(&engine.mixer, &mut samples, 2);
+        let snap1 = engine.snapshot(false);
+        assert_eq!(snap1.auto_crossfaded_id.as_deref(), Some("ym:2"));
+        assert_eq!(snap1.track_id, "ym:2");
+        // auto_crossfaded_id is consumed once
+        assert_eq!(engine.snapshot(false).auto_crossfaded_id, None);
     }
 
     #[test]

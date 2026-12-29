@@ -881,8 +881,17 @@ export function createMusicPlatformController({
     }
     void fillCredits();
   });
+  let creditRetryTimer = 0;
   async function fillCredits() {
-    if (engine.loading) return;
+    if (engine.loading) {
+      if (!creditRetryTimer && creditQueue.size) {
+        creditRetryTimer = setTimeout(() => {
+          creditRetryTimer = 0;
+          void fillCredits();
+        }, 350);
+      }
+      return;
+    }
     while (requests < 1 && creditQueue.size) {
       const row = creditQueue.values().next().value;
       creditQueue.delete(row);
@@ -893,7 +902,7 @@ export function createMusicPlatformController({
         !row.isConnected ||
         !t ||
         checked.has(id) ||
-        !/^dz:\d+$/.test(id) ||
+        !/^(?:dz|ym):\d+$/.test(id) ||
         t.contributors?.length > 1
       )
         continue;
@@ -1031,8 +1040,23 @@ export function createMusicPlatformController({
     </div>`;
   }
 
+  engine.addEventListener('creditschange', () => {
+    const cur = engine.current;
+    if (!cur?.id || !Array.isArray(cur.contributors) || cur.contributors.length <= 1) return;
+    const reg = trackRegistry.get(cur.id);
+    if (reg) reg.contributors = cur.contributors;
+    const links = artistLinks(cur);
+    for (const el of document.querySelectorAll(
+      `[data-track-id="${CSS.escape(cur.id)}"] .music-track-sub`,
+    )) {
+      el.innerHTML = links;
+    }
+  });
+
   function observeCredits(container) {
-    for (const row of container.querySelectorAll('.music-track-row[data-track-id^="dz:"]')) {
+    for (const row of container.querySelectorAll(
+      '.music-track-row[data-track-id^="dz:"], .music-track-row[data-track-id^="ym:"]',
+    )) {
       const id = row.dataset.trackId;
       if (!checked.has(id) && !(trackRegistry.get(id)?.contributors?.length > 1))
         visibleRows.observe(row);
@@ -2525,16 +2549,18 @@ export function createMusicPlatformController({
     if (tracks.length < 2) return;
     const mode = state.mode;
     const indexOfRow = (row) => (row ? Number(row.dataset.playlistIndex) : -1);
-    let dragged = null;
     let busy = false;
     const clearMark = () =>
-      container.querySelector('[data-move-edge]')?.removeAttribute('data-move-edge');
+      container.querySelectorAll('[data-move-edge]').forEach((el) => el.removeAttribute('data-move-edge'));
+
     async function move(from, to, keyboard = false) {
       if (
         busy ||
         mode !== state.mode ||
         !container.isConnected ||
         from === to ||
+        from < 0 ||
+        to < 0 ||
         !tracks[from] ||
         !tracks[to]
       )
@@ -2542,11 +2568,21 @@ export function createMusicPlatformController({
       busy = true;
       container.setAttribute('aria-busy', 'true');
       const trackId = tracks[from].id;
+      const targetId = tracks[to].id;
+
+      // Optimistic DOM reorder for instant visual feedback
+      const fromRow = container.querySelector(`.music-track-row[data-playlist-index="${from}"]`);
+      const toRow = container.querySelector(`.music-track-row[data-playlist-index="${to}"]`);
+      if (fromRow && toRow && fromRow !== toRow) {
+        if (to > from) toRow.after(fromRow);
+        else toRow.before(fromRow);
+      }
+
       try {
         await api(`/api/music/playlists/${encodeURIComponent(playlist.id)}/tracks`, {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ trackId, targetId: tracks[to].id }),
+          body: JSON.stringify({ trackId, targetId }),
         });
         if (mode !== state.mode) return;
         const batch = batches.get(container);
@@ -2568,6 +2604,7 @@ export function createMusicPlatformController({
         container.removeAttribute('aria-busy');
       }
     }
+
     container.addEventListener('click', (event) => {
       const button = event.target.closest('[data-pl-move-up], [data-pl-move-down]');
       if (!button) return;
@@ -2581,36 +2618,155 @@ export function createMusicPlatformController({
       event.preventDefault();
       void move(from, from + (event.key === 'ArrowUp' ? -1 : 1), true);
     });
-    container.addEventListener('dragstart', (event) => {
-      dragged = event.target.closest('.music-track-row');
-      if (!dragged) return;
-      event.dataTransfer.effectAllowed = 'copyMove';
-      dragged.classList.add('is-moving');
+
+    // Pointer-events drag & drop (works reliably in Tauri v2 WebView2 on Windows)
+    let dragState = null;
+    const scroller = container.closest('#workspace') || container.closest('.workspace') || document.scrollingElement;
+    let scrollRaf = 0;
+
+    const findTarget = (clientY) => {
+      const rows = [...container.querySelectorAll('.music-track-row[data-playlist-index]')];
+      if (!rows.length) return null;
+      let bestRow = null;
+      let bestDist = Infinity;
+      let edge = 'after';
+      for (const r of rows) {
+        const rect = r.getBoundingClientRect();
+        if (clientY >= rect.top && clientY <= rect.bottom) {
+          return { row: r, edge: clientY < rect.top + rect.height / 2 ? 'before' : 'after' };
+        }
+        const dTop = Math.abs(clientY - rect.top);
+        const dBot = Math.abs(clientY - rect.bottom);
+        if (dTop < bestDist) {
+          bestDist = dTop;
+          bestRow = r;
+          edge = 'before';
+        }
+        if (dBot < bestDist) {
+          bestDist = dBot;
+          bestRow = r;
+          edge = 'after';
+        }
+      }
+      return bestRow ? { row: bestRow, edge } : null;
+    };
+
+    const stopScroll = () => {
+      if (scrollRaf) {
+        cancelAnimationFrame(scrollRaf);
+        scrollRaf = 0;
+      }
+    };
+
+    const tickScroll = () => {
+      if (!dragState?.active || !scroller) {
+        scrollRaf = 0;
+        return;
+      }
+      const rect = scroller.getBoundingClientRect?.() || { top: 0, bottom: window.innerHeight };
+      const y = dragState.lastY;
+      let delta = 0;
+      if (y < rect.top + 56) delta = -Math.max(4, Math.round((rect.top + 56 - y) / 3));
+      else if (y > rect.bottom - 56) delta = Math.max(4, Math.round((y - (rect.bottom - 56)) / 3));
+      if (delta !== 0) {
+        scroller.scrollTop += delta;
+        const hit = findTarget(y);
+        clearMark();
+        if (hit && hit.row !== dragState.row) {
+          hit.row.dataset.moveEdge = hit.edge;
+          dragState.targetRow = hit.row;
+          dragState.edge = hit.edge;
+        }
+      }
+      scrollRaf = requestAnimationFrame(tickScroll);
+    };
+
+    const cleanupDrag = () => {
+      stopScroll();
+      clearMark();
+      document.body.classList.remove('is-reordering-playlist');
+      if (dragState?.row) {
+        dragState.row.classList.remove('is-moving');
+        try {
+          dragState.row.releasePointerCapture(dragState.pointerId);
+        } catch {}
+      }
+      dragState = null;
+    };
+
+    container.addEventListener('pointerdown', (event) => {
+      if (busy || event.button !== 0) return;
+      const row = event.target.closest('.music-track-row[data-playlist-index]');
+      if (!row || !container.contains(row)) return;
+      const isHandle = Boolean(event.target.closest('.pl-drag-handle'));
+      if (
+        !isHandle &&
+        event.target.closest('button, a, input, select, textarea, [data-play-track], [data-like-track], [data-track-more], [data-pl-move-up], [data-pl-move-down]')
+      ) {
+        return;
+      }
+      dragState = {
+        pointerId: event.pointerId,
+        row,
+        from: indexOfRow(row),
+        startY: event.clientY,
+        lastY: event.clientY,
+        active: isHandle,
+        targetRow: null,
+        edge: 'after',
+      };
+      if (isHandle) {
+        event.preventDefault();
+        row.classList.add('is-moving');
+        document.body.classList.add('is-reordering-playlist');
+        try {
+          row.setPointerCapture(event.pointerId);
+        } catch {}
+        if (!scrollRaf) scrollRaf = requestAnimationFrame(tickScroll);
+      }
     });
-    container.addEventListener('dragover', (event) => {
-      const target = event.target.closest('.music-track-row');
-      if (!dragged || !target) return;
+
+    container.addEventListener('pointermove', (event) => {
+      if (!dragState || event.pointerId !== dragState.pointerId) return;
+      dragState.lastY = event.clientY;
+      if (!dragState.active) {
+        if (Math.abs(event.clientY - dragState.startY) < 6) return;
+        dragState.active = true;
+        dragState.row.classList.add('is-moving');
+        document.body.classList.add('is-reordering-playlist');
+        try {
+          dragState.row.setPointerCapture(event.pointerId);
+        } catch {}
+        if (!scrollRaf) scrollRaf = requestAnimationFrame(tickScroll);
+      }
       event.preventDefault();
-      event.dataTransfer.dropEffect = 'move';
+      const hit = findTarget(event.clientY);
       clearMark();
-      if (target !== dragged)
-        target.dataset.moveEdge = indexOfRow(target) > indexOfRow(dragged) ? 'after' : 'before';
+      if (hit && hit.row !== dragState.row) {
+        hit.row.dataset.moveEdge = hit.edge;
+        dragState.targetRow = hit.row;
+        dragState.edge = hit.edge;
+      } else {
+        dragState.targetRow = null;
+      }
     });
-    container.addEventListener('dragleave', (event) => {
-      if (!container.contains(event.relatedTarget)) clearMark();
-    });
-    container.addEventListener('drop', (event) => {
-      const target = event.target.closest('.music-track-row');
-      if (!dragged || !target) return;
-      event.preventDefault();
-      clearMark();
-      void move(indexOfRow(dragged), indexOfRow(target));
-    });
-    container.addEventListener('dragend', () => {
-      clearMark();
-      dragged?.classList.remove('is-moving');
-      dragged = null;
-    });
+
+    const finishDrag = (event, cancelled = false) => {
+      if (!dragState || event.pointerId !== dragState.pointerId) return;
+      const { active, from, targetRow, edge } = dragState;
+      cleanupDrag();
+      if (cancelled || !active || !targetRow) return;
+      const targetIdx = indexOfRow(targetRow);
+      if (targetIdx < 0 || from < 0 || targetIdx === from) return;
+      let to = targetIdx;
+      if (from < targetIdx && edge === 'before') to = targetIdx - 1;
+      else if (from > targetIdx && edge === 'after') to = targetIdx + 1;
+      to = Math.max(0, Math.min(tracks.length - 1, to));
+      if (to !== from) void move(from, to);
+    };
+
+    container.addEventListener('pointerup', (event) => finishDrag(event, false));
+    container.addEventListener('pointercancel', (event) => finishDrag(event, true));
   }
 
   const albumBatches = new Map();
@@ -3175,14 +3331,16 @@ export function createMusicPlatformController({
         const panel = showPanel(
           anchor,
           'playlist-more-menu',
-          `<button type="button" data-pl-act="wave"${allTracks.length ? '' : ' disabled'}>${iconMarkup('sparkles')}<span>Моя волна по плейлисту</span></button>
-          <button type="button" data-pl-act="play-next"${hasTracks ? '' : ' disabled'}>${iconMarkup('next')}<span>Играть следующим</span></button>
-          <button type="button" data-pl-act="queue-end"${hasTracks ? '' : ' disabled'}>${iconMarkup('list-plus')}<span>Добавить в конец очереди</span></button>
-          <button type="button" data-pl-act="copy-to"${hasTracks ? '' : ' disabled'}>${iconMarkup('folder-plus')}<span>Добавить в плейлист / Любимое…</span></button>
-          <div class="playlist-more-sep"></div>
-          <button type="button" data-pl-act="export-txt"${allTracks.length ? '' : ' disabled'}>${iconMarkup('download')}<span>Экспортировать в TXT</span></button>
-          <button type="button" data-pl-act="duplicate">${iconMarkup('copy')}<span>Дублировать плейлист</span></button>
-          <button type="button" class="danger-text" data-pl-act="delete">${iconMarkup('trash')}<span>Удалить плейлист</span></button>`,
+          `<div class="action-list">
+            <button type="button" data-pl-act="wave"${allTracks.length ? '' : ' disabled'}>${iconMarkup('sparkles')}<span>Моя волна по плейлисту</span></button>
+            <button type="button" data-pl-act="play-next"${hasTracks ? '' : ' disabled'}>${iconMarkup('next')}<span>Играть следующим</span></button>
+            <button type="button" data-pl-act="queue-end"${hasTracks ? '' : ' disabled'}>${iconMarkup('list-plus')}<span>Добавить в конец очереди</span></button>
+            <button type="button" data-pl-act="copy-to"${hasTracks ? '' : ' disabled'}>${iconMarkup('folder-plus')}<span>Добавить в плейлист / Любимое…</span></button>
+            <div class="menu-sep"></div>
+            <button type="button" data-pl-act="export-txt"${allTracks.length ? '' : ' disabled'}>${iconMarkup('download')}<span>Экспортировать в TXT</span></button>
+            <button type="button" data-pl-act="duplicate">${iconMarkup('copy')}<span>Дублировать плейлист</span></button>
+            <button type="button" class="danger-text" data-pl-act="delete">${iconMarkup('trash')}<span>Удалить плейлист</span></button>
+          </div>`,
         );
         panel.onclick = (e) => {
           const btn = e.target.closest('[data-pl-act]');
@@ -3344,6 +3502,7 @@ export function createMusicPlatformController({
         }
         if (canReorder && tracks.length > 1) {
           return rowHtml
+            .replace('draggable="true"', 'draggable="false"')
             .replace(
               `<span class="music-track-num">${i + 1}</span>`,
               `<span class="pl-drag-num"><span class="pl-drag-handle" title="Перетащить">⋮⋮</span><span class="pl-num-text">${i + 1}</span></span>`,
@@ -4055,7 +4214,12 @@ export function createMusicPlatformController({
     panel.popover = 'auto';
     panel.setAttribute('role', 'dialog');
     panel.innerHTML = html;
-    panel.setAttribute('aria-label', panel.querySelector('h2').textContent);
+    panel.setAttribute(
+      'aria-label',
+      panel.querySelector('h2')?.textContent?.trim() ||
+        anchor?.getAttribute('aria-label') ||
+        'Действия',
+    );
     (anchor.closest('dialog[open]') || document.body).append(panel);
     const position = () => {
       if (!anchor?.isConnected) return panel.hidePopover();
@@ -4082,7 +4246,8 @@ export function createMusicPlatformController({
       queueMicrotask(() => panel.remove());
       onClose?.();
     });
-    panel.querySelector('[data-dismiss]').onclick = () => panel.hidePopover();
+    const dismissBtn = panel.querySelector('[data-dismiss]');
+    if (dismissBtn) dismissBtn.onclick = () => panel.hidePopover();
     // A second click on the trigger should dismiss, without reopening on click.
     anchor.addEventListener(
       'pointerdown',

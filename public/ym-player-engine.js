@@ -113,6 +113,8 @@ export class MusicPlayer extends EventTarget {
     this.onPrefetch = typeof onPrefetch === 'function' ? onPrefetch : null;
 
     this.queue = [];
+    this.creditFetchedIds = new Set();
+    this.nativePreloadFails = new Map();
     this.index = -1;
     this.playing = false;
     this.loading = false;
@@ -549,6 +551,8 @@ export class MusicPlayer extends EventTarget {
     }
     this.sequence++;
     this.queue = [];
+    this.creditFetchedIds = new Set();
+    this.nativePreloadFails = new Map();
     this.originalOrder = [];
     this.index = -1;
     this.context = undefined;
@@ -574,13 +578,53 @@ export class MusicPlayer extends EventTarget {
     this.mediaState();
   }
 
+  async enrichCurrentCredits(track) {
+    const id = getTrackId(track);
+    if (
+      !id ||
+      !/^(?:dz|ym):\d+$/.test(id) ||
+      (Array.isArray(track?.contributors) && track.contributors.length > 1) ||
+      this.creditFetchedIds.has(id)
+    ) {
+      return;
+    }
+    this.creditFetchedIds.add(id);
+    try {
+      const resp = await fetch('/api/catalog/track/' + encodeURIComponent(id));
+      if (!resp.ok) {
+        this.creditFetchedIds.delete(id);
+        return;
+      }
+      const full = await resp.json();
+      if (!full || full.id !== id || !Array.isArray(full.contributors) || full.contributors.length <= 1) {
+        return;
+      }
+      track.contributors = full.contributors;
+      for (const item of this.queue) {
+        if (getTrackId(item) === id) item.contributors = full.contributors;
+      }
+      if (getTrackId(this.current) === id) {
+        this.current.contributors = full.contributors;
+        this.dispatchEvent(new Event('creditschange'));
+        this.mediaState();
+      }
+    } catch {
+      this.creditFetchedIds.delete(id);
+    }
+  }
+
   load(autoplay = true, position = 0, reusePrepared = false) {
     this.lastTransition = undefined;
     this.nativePendingFade = undefined;
     this.nativePreparingId = '';
+    this.nativePreloadFails?.clear?.();
     this.queueUndo = null;
     const track = this.current;
     if (!track) return;
+    void this.enrichCurrentCredits(track);
+    if (this.nativeAvailable) {
+      void this.nativeAudio?.setCrossfade?.(this.fadeSeconds).catch(() => {});
+    }
     const targetId = getTrackId(track);
     this.clearWaveLoadTimer();
     this.clearPrefetchTimer();
@@ -808,6 +852,19 @@ export class MusicPlayer extends EventTarget {
 
     this.dispatchEvent(new Event('bufferprogress'));
     this.tick();
+    if (snap.autoCrossfadedId) {
+      const nextIdx = this.followingIndex();
+      if (
+        nextIdx !== null &&
+        nextIdx !== this.index &&
+        getTrackId(this.queue[nextIdx]) === snap.autoCrossfadedId
+      ) {
+        this.nativePendingFade = undefined;
+        this.nativeCrossfadeTriggered = true;
+        this.commitCrossfade(nextIdx, this.fadeSeconds || 0.5);
+        return;
+      }
+    }
     this.updateNativeCrossfade();
 
     if (snap.ended && !this.nativeEndedHandled) {
@@ -829,21 +886,43 @@ export class MusicPlayer extends EventTarget {
     const dur = this.duration;
     if (!dur || !Number.isFinite(dur)) return;
     const remaining = dur - this.nativeTime;
-    const threshold = Math.max(18, this.fadeSeconds + 12);
+    const threshold = Math.max(25, this.fadeSeconds + 18);
 
     if (!this.fadeSeconds || remaining <= 0 || remaining > threshold) return;
     const seq = this.sequence;
-    if (this.nativePreloadedId !== nextId && this.nativePreparingId !== nextId) {
+    const failInfo = this.nativePreloadFails.get(nextId);
+    const canTryPreload =
+      !failInfo || (failInfo.count < 2 && performance.now() >= failInfo.retryAt);
+    if (this.nativePreloadedId !== nextId && this.nativePreparingId !== nextId && canTryPreload) {
       this.nativePreloadedId = '';
       this.nativePreparingId = nextId;
       void this.nativeAudio
         .preload(this.buildNativeRequest(nextTrack, 0, false, false))
         .then((result) => {
-          if (seq !== this.sequence || this.nativePreparingId !== nextId || !result?.ok) return;
-          this.nativePreloadedId = nextId;
-          this.updateNativeCrossfade();
+          if (seq !== this.sequence || this.nativePreparingId !== nextId) return;
+          if (result?.ok) {
+            this.nativePreloadedId = nextId;
+            this.nativePreloadFails.delete(nextId);
+            this.updateNativeCrossfade();
+          } else {
+            const prev = this.nativePreloadFails.get(nextId)?.count || 0;
+            this.nativePreloadFails.set(nextId, {
+              count: prev + 1,
+              retryAt: performance.now() + 3000,
+            });
+          }
         })
-        .catch(() => {});
+        .catch(() => {
+          if (seq !== this.sequence) return;
+          const prev = this.nativePreloadFails.get(nextId)?.count || 0;
+          this.nativePreloadFails.set(nextId, {
+            count: prev + 1,
+            retryAt: performance.now() + 3000,
+          });
+        })
+        .finally(() => {
+          if (this.nativePreparingId === nextId) this.nativePreparingId = '';
+        });
     }
     if (
       this.nativePreloadedId !== nextId ||
@@ -1498,12 +1577,9 @@ export class MusicPlayer extends EventTarget {
         ? this.audio.duration
         : this.duration;
     const remaining = duration - this.audio.currentTime;
-    const threshold = Math.max(18, this.fadeSeconds + 12);
+    const threshold = Math.max(25, this.fadeSeconds + 18);
 
-    if (
-      !this.prepared &&
-      (this.context || (Number.isFinite(remaining) && remaining <= threshold && remaining > 0))
-    ) {
+    if (!this.prepared && Number.isFinite(remaining) && remaining <= threshold && remaining > 0) {
       if (!this.spare) {
         this.spare = new Audio();
         this.spare.preload = 'auto';
@@ -1593,6 +1669,7 @@ export class MusicPlayer extends EventTarget {
       this.nativeBuffered = 0;
       this.nativePreparingId = '';
       this.nativePreloadedId = '';
+      this.nativePreloadFails?.clear?.();
       this.nativeCrossfadeTriggered = false;
       this.nativeEndedHandled = false;
     } else {
@@ -1602,6 +1679,7 @@ export class MusicPlayer extends EventTarget {
       this.fade = { duration };
       this.applyVolumes(1);
     }
+    void this.enrichCurrentCredits(this.current);
     this.lastTransition = {
       kind: 'crossfade',
       from: endedTrack,
