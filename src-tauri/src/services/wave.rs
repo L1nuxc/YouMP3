@@ -678,6 +678,31 @@ fn is_non_music_genre(genre: &str) -> bool {
     NON_MUSIC_GENRES.iter().any(|ng| g == *ng)
 }
 
+const SEO_FARM_ARTIST_KEYWORDS: &[&str] = &[
+    "relaxing",
+    "sleep music",
+    "study music",
+    "ambient music",
+    "piano masters",
+    "piano relax",
+    "lullaby",
+    "white noise",
+    "колыбельн",
+    "инструментальная мастер",
+    "инструментальная музыка",
+    "мелодии для",
+    "музыка для сна",
+    "музыка для релакс",
+    "музыка для учебы",
+    "музыка для учёбы",
+    "спокойная музыка",
+];
+
+fn is_seo_farm_artist(artist: &str) -> bool {
+    let lower = artist.to_lowercase();
+    SEO_FARM_ARTIST_KEYWORDS.iter().any(|kw| lower.contains(kw))
+}
+
 fn is_russian_track(track: &Track, catalog: &CatalogService) -> bool {
     let meta_genre = catalog
         .get_track_meta(&track.id)
@@ -1026,7 +1051,7 @@ fn score_mood(
     };
 
     if is_curated_mood && !vetoed {
-        s += 2.6;
+        s += 1.4;
     }
     s
 }
@@ -1605,7 +1630,10 @@ async fn fetch_yandex_curated_playlists(
                             && uid != "0"
                             && kind > 0
                             && (12..=300).contains(&count)
-                            && (likes >= min_likes || uid == "413364071" || uid == "103372440")
+                            && (likes >= min_likes
+                                || uid == "413364071"
+                                || uid == "103372440"
+                                || uid == "960114668")
                         {
                             Some((uid, kind, likes))
                         } else {
@@ -2622,7 +2650,9 @@ pub async fn generate_personal_wave(
         if track.duration_sec > 0.0 && (track.duration_sec < 45.0 || track.duration_sec > 900.0) {
             return;
         }
-        if is_noise_track(&track.title, allow_instrumental) {
+        if is_noise_track(&track.title, allow_instrumental)
+            || is_seo_farm_artist(&track.artist)
+        {
             return;
         }
         if has_disallowed_exotic_script(&track, &allowed_exotic_scripts) {
@@ -2729,9 +2759,9 @@ pub async fn generate_personal_wave(
         // --- Instrumental Mode: curated Yandex instrumental playlists + tracks only ---
         // Skip vocal artist radios, vocal tops, and vocal forgotten favorites!
         let queries = instrumental_queries_for_mood(&params.mood);
-        let cache_key = format!("v2:inst:{}", params.mood);
+        let cache_key = format!("v3:inst:{}", params.mood);
         let inst_tracks =
-            fetch_yandex_curated_playlists(catalog, db, &cache_key, queries, 20, true).await;
+            fetch_yandex_curated_playlists(catalog, db, &cache_key, queries, 200, true).await;
         let mut shuffled = inst_tracks;
         shuffled.shuffle(&mut rand::thread_rng());
         for t in shuffled {
@@ -2834,8 +2864,8 @@ pub async fn generate_personal_wave(
                 if curated_queries.is_empty() {
                     vec![]
                 } else {
-                    let ckey = format!("v2:pl:{}:{}", params.mood, params.language);
-                    fetch_yandex_curated_playlists(catalog, db, &ckey, curated_queries, 100, false)
+                    let ckey = format!("v3:pl:{}:{}", params.mood, params.language);
+                    fetch_yandex_curated_playlists(catalog, db, &ckey, curated_queries, 1000, false)
                         .await
                 }
             },
@@ -3124,7 +3154,7 @@ pub async fn generate_personal_wave(
                     &mut idx_by_isrc,
                     &mut idx_by_sig,
                     t,
-                    if params.mood != "any" { 2.4 } else { 1.4 },
+                    if params.mood != "any" { 1.55 } else { 1.2 },
                     "mood_curated",
                     &["yandex"],
                     reason.into(),
@@ -3199,6 +3229,17 @@ pub async fn generate_personal_wave(
             tracks.shuffle(&mut rand::thread_rng());
             let overlap_boost = (overlap as f64).min(4.0) * 0.65;
             for t in tracks.into_iter().take(8) {
+                    if params.language == "foreign"
+                        && !is_foreign_genre(
+                            &catalog
+                                .get_track_meta(&t.id)
+                                .map(|m| m.genre)
+                                .unwrap_or_default(),
+                        )
+                        && (has_cyrillic(&via_seed) || catalog.is_known_ru_artist(t.artist_id))
+                    {
+                        continue;
+                    }
                 push_candidate(
                     &mut raw_candidates,
                     &mut idx_by_id,

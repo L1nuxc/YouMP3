@@ -2868,7 +2868,19 @@ export function createMusicPlatformController({
           <div class="detail-meta">
             <span class="kind-badge" style="width:fit-content">Исполнитель</span>
             <h1>${esc(data.name)}</h1>
-            <div class="detail-sub" title="Количество подписчиков исполнителя в каталоге Deezer">${data.nb_fan ? `${Number(data.nb_fan).toLocaleString('ru-RU')} слушателей · каталог Deezer` : ''}</div>
+            <div class="detail-sub">${
+              data.nb_fan
+                ? `${Number(data.nb_fan).toLocaleString('ru-RU')} слушателей · ${
+                    Number(data.id) >= 20000000000000
+                      ? 'Apple Music'
+                      : Number(data.id) >= 10000000000000
+                        ? 'Яндекс Музыка'
+                        : 'Deezer'
+                  }`
+                : Number(data.id) >= 10000000000000
+                  ? 'Яндекс Музыка'
+                  : ''
+            }</div>
             <div class="detail-actions">
               <button type="button" class="music-btn-primary" id="detail-play-all">${iconMarkup('play')}Слушать</button>
               <button type="button" class="music-btn-secondary" id="detail-artist-wave">${iconMarkup('sparkles')}Волна по артисту</button>
