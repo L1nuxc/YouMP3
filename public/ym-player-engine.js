@@ -115,6 +115,8 @@ export class MusicPlayer extends EventTarget {
     this.queue = [];
     this.creditFetchedIds = new Set();
     this.nativePreloadFails = new Map();
+    this._volInFlight = false;
+    this._volPending = null;
     this.index = -1;
     this.playing = false;
     this.loading = false;
@@ -553,6 +555,8 @@ export class MusicPlayer extends EventTarget {
     this.queue = [];
     this.creditFetchedIds = new Set();
     this.nativePreloadFails = new Map();
+    this._volInFlight = false;
+    this._volPending = null;
     this.originalOrder = [];
     this.index = -1;
     this.context = undefined;
@@ -1991,12 +1995,30 @@ export class MusicPlayer extends EventTarget {
     const volume = Math.max(0, Math.min(1, Number(value) || 0));
     if (volume === this.masterVolume) return;
     this.masterVolume = volume;
-    if (this.nativeAvailable) {
-      void this.nativeAudio?.setVolume?.(this.masterVolume).catch(() => {});
+    if (this.nativeAvailable && this.nativeAudio?.setVolume) {
+      if (this._volInFlight) {
+        this._volPending = volume;
+      } else {
+        const flush = (v) => {
+          this._volInFlight = true;
+          Promise.resolve(this.nativeAudio.setVolume(v))
+            .catch(() => {})
+            .finally(() => {
+              const next = this._volPending;
+              this._volPending = null;
+              if (next !== null && next !== v) {
+                flush(next);
+              } else {
+                this._volInFlight = false;
+              }
+            });
+        };
+        flush(volume);
+      }
     }
     if (this.fade) this.updateCrossfade();
     else this.applyVolumes();
-    this.change();
+    this.dispatchEvent(new CustomEvent('change', { detail: { reason: 'volume' } }));
   }
 
   toggleRepeat() {

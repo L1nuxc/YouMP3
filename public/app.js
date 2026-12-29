@@ -242,7 +242,8 @@ function restorePlayback() {
 }
 
 let previousState;
-musicEngine.addEventListener('change', () => {
+musicEngine.addEventListener('change', (ev) => {
+  if (ev?.detail?.reason === 'volume') return;
   const { queue, index, shuffle, repeat, playing } = musicEngine;
   if (
     previousState?.queue === queue &&
@@ -268,11 +269,15 @@ musicEngine.isDownloaded = (id) =>
   jobs.some((j) => j.id === id && j.status === 'done' && !j.deletedAt && !j.missing);
 
 let savedVolume = localStorage.getItem('volume');
+let volumeSaveTimer = 0;
 musicEngine.addEventListener('change', () => {
   const volume = String(musicEngine.volume);
   if (volume === savedVolume) return;
-  localStorage.setItem('volume', volume);
   savedVolume = volume;
+  clearTimeout(volumeSaveTimer);
+  volumeSaveTimer = setTimeout(() => {
+    localStorage.setItem('volume', volume);
+  }, 180);
 });
 musicEngine.addEventListener('playererror', (ev) => {
   if (ev.detail) toast(String(ev.detail));

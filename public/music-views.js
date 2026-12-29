@@ -4725,6 +4725,7 @@ export function createMusicPlatformController({
   window.yoump3QuickSearch = () => quickSearch.open();
 
   engine.addEventListener('change', (ev) => {
+    if (ev?.detail?.reason === 'volume') return;
     syncPlayingRows(ev);
     syncWaveHeroUI();
     if (!engine.loading && creditQueue.size) void fillCredits();

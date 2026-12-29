@@ -167,7 +167,14 @@
           return invoke('native_audio_seek', { time: Number(time) || 0 });
         },
         setVolume: function (volume) {
-          return invoke('native_audio_set_volume', { volume: Number(volume) || 0 });
+          var v = Number(volume) || 0;
+          var ipc = window.__TAURI_INTERNALS__;
+          if (ipc && typeof ipc.invoke === 'function') {
+            return ipc.invoke('native_audio_set_volume', { volume: v }).catch(function () {
+              return invoke('native_audio_set_volume', { volume: v });
+            });
+          }
+          return invoke('native_audio_set_volume', { volume: v });
         },
         setCrossfade: function (seconds) {
           return invoke('native_audio_set_crossfade', { seconds: Number(seconds) || 0 });
@@ -194,7 +201,7 @@
     var el = target instanceof Element ? target : target && target.parentElement;
     if (!el) return false;
     var interactive = el.closest(
-      'button, a, input, textarea, select, option, label, [role="button"], [contenteditable="true"], .window-controls',
+      'button, a, input, textarea, select, option, label, [role="button"], [contenteditable="true"], .window-controls, .volume-group, .player-range, [data-no-drag]',
     );
     if (interactive) return false;
     while (el && el !== document.documentElement) {

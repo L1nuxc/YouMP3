@@ -451,6 +451,23 @@ export function createYaMusicPlayerUI({
     }
   }
 
+  let activeVolumeInput = null;
+  function updateVolumeControls() {
+    const muted = engine.volume === 0;
+    const label = muted ? 'Включить звук' : 'Выключить звук';
+    for (const root of [barEl, dialogEl]) {
+      for (const el of root.querySelectorAll('.mute-button')) {
+        el.setAttribute('aria-label', label);
+        el.dataset.tooltip = label;
+        replaceIcon(el, muted ? 'volume-x' : 'volume-2');
+      }
+      for (const el of root.querySelectorAll('[data-volume]')) {
+        if (el !== activeVolumeInput) el.value = String(engine.volume);
+        fillRange(el);
+      }
+    }
+  }
+
   function updatePlayerControls() {
     const t = engine.current;
     const pending = engine.loading && !engine.paused;
@@ -492,24 +509,12 @@ export function createYaMusicPlayerUI({
         );
         replaceIcon(el, engine.repeat === 'one' ? 'repeat-1' : 'repeat');
       }
-      for (const el of root.querySelectorAll('.mute-button')) {
-        const muted = engine.volume === 0;
-        const label = muted ? 'Включить звук' : 'Выключить звук';
-        el.setAttribute('aria-label', label);
-        el.dataset.tooltip = label;
-        replaceIcon(el, muted ? 'volume-x' : 'volume-2');
-      }
-      for (const el of root.querySelectorAll('[data-volume]')) {
-        el.value = String(engine.volume);
-        fillRange(el);
-      }
+      updateVolumeControls();
     }
 
     renderQueue();
     const eq = queuePanel.querySelector('.ym-eq');
     if (eq) eq.classList.toggle('is-paused', !(engine.playing || pending));
-    const expandedPlayer = dialogEl.querySelector('.expanded-player');
-    if (expandedPlayer) expandedPlayer.classList.toggle('is-paused', !(engine.playing || pending));
     updateLikes();
   }
 
@@ -2331,6 +2336,23 @@ export function createYaMusicPlayerUI({
   // Range inputs (seek + volume) inside player bar and full player dialog
   for (const root of [barEl, dialogEl]) {
     root.addEventListener(
+      'pointerdown',
+      (event) => {
+        const input = event.target;
+        if (input instanceof HTMLInputElement && input.matches('[data-volume]')) {
+          activeVolumeInput = input;
+        }
+      },
+      { signal },
+    );
+    const clearActiveVolume = () => {
+      activeVolumeInput = null;
+    };
+    root.addEventListener('pointerup', clearActiveVolume, { signal });
+    root.addEventListener('pointercancel', clearActiveVolume, { signal });
+    root.addEventListener('focusout', clearActiveVolume, { signal });
+
+    root.addEventListener(
       'input',
       (event) => {
         const input = event.target;
@@ -2580,7 +2602,17 @@ export function createYaMusicPlayerUI({
   }
 
   // Engine listeners
-  engine.addEventListener('change', updatePlayerControls, { signal });
+  engine.addEventListener(
+    'change',
+    (ev) => {
+      if (ev?.detail?.reason === 'volume') {
+        updateVolumeControls();
+        return;
+      }
+      updatePlayerControls();
+    },
+    { signal },
+  );
   engine.addEventListener('creditschange', updatePlayerCredits, { signal });
   engine.addEventListener('bufferprogress', updateBufferProgress, { signal });
   engine.addEventListener('timeupdate', updateProgress, { signal });

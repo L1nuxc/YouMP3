@@ -1608,17 +1608,6 @@ dialog[open] {
   animation: ym-heart-spring 340ms cubic-bezier(0.34, 1.56, 0.64, 1);
 }
 
-.expanded-cover-art {
-  transition:
-    transform 380ms cubic-bezier(0.22, 1, 0.36, 1),
-    box-shadow 380ms ease;
-}
-
-.expanded-player.is-paused .expanded-cover-art {
-  transform: scale(0.92);
-  box-shadow: 0 12px 34px rgba(0, 0, 0, 0.34);
-}
-
 @media (prefers-reduced-motion: reduce) {
   dialog[open],
   .music-popover:popover-open,
@@ -1626,7 +1615,6 @@ dialog[open] {
     animation: none !important;
   }
   .ym-wave-hero,
-  .expanded-cover-art,
   .settings-collapsible-title::before,
   #settings-page .settings-card .wave-source-row,
   dialog.external-import-dialog .ext-target-option {
