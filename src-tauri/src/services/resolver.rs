@@ -52,9 +52,9 @@ const FIRST_AUDIO_BYTE_TIMEOUT_MS: u64 = 2200;
 /// Short preference window for YouTube if SoundCloud finishes first while YouTube already got headers.
 const YT_HEADER_PREFERENCE_MS: u64 = 120;
 /// Max concurrent background pre-warm tasks (prevents HTTP 429 / IP bans).
-const MAX_CONCURRENT_PREWARMS: usize = 3;
+const MAX_CONCURRENT_PREWARMS: usize = 4;
 /// Parallel sliding-window Range chunk concurrency for bypassing zapret `wssize` single-conn throttle.
-const RANGE_WINDOW_CONCURRENCY: usize = 3;
+const RANGE_WINDOW_CONCURRENCY: usize = 2;
 
 const UNWANTED_KEYWORDS: &[&str] = &[
     "live",
@@ -82,7 +82,7 @@ static CLEAN_TITLE_BRACKETS: Lazy<Regex> = Lazy::new(|| {
 static CLEAN_TITLE_DASH: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?i)\s+-\s+(?:remaster|single|radio edit|explicit).*$").unwrap());
 static CONTENT_RANGE_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)bytes\s+(\d+)-(\d+)/(\d+)").unwrap());
+    Lazy::new(|| Regex::new(r"(?i)^bytes\s+(\d+)-(\d+)/(\d+)$").unwrap());
 static HOST_TOKEN_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^[a-zA-Z0-9-]+$").unwrap());
 static VISITOR_DATA_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r#""(?:VISITOR_DATA|visitorData)"\s*:\s*"([^"]+)""#).unwrap());
@@ -758,75 +758,54 @@ async fn fetch_range_chunk_bytes(
     is_youtube: bool,
     start: u64,
     end: u64,
+    total: u64,
 ) -> Result<Bytes> {
-    let range_str = format!("bytes={start}-{end}");
+    anyhow::ensure!(start <= end && end < total, "Invalid byte window");
     let expected = (end - start + 1) as usize;
-    let ua = if is_youtube {
-        Some(yt_ua_for_url(primary_url))
-    } else {
-        None
-    };
-    let urls: Vec<&str> = match fallback_url {
-        Some(fb) => vec![primary_url, fb],
-        None => vec![primary_url],
-    };
-
-    let mut last_err = anyhow!("Range chunk fetch failed");
-    for attempt in 0..2 {
-        let url = urls[attempt % urls.len()];
-        let res = tokio::time::timeout(Duration::from_secs(12), async {
-            let mut req = client.get(url).header("Range", &range_str);
-            if let Some(u) = ua {
-                req = req.header("User-Agent", u);
-            }
+    let mut buf = BytesMut::with_capacity(expected.min(512 * 1024));
+    for attempt in 0..3 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(100 << (attempt - 1))).await;
+        }
+        let url = if attempt == 1 { fallback_url.unwrap_or(primary_url) } else { primary_url };
+        let offset = start + buf.len() as u64;
+        let result = tokio::time::timeout(Duration::from_secs(12), async {
+            let mut req = client.get(url).header(header::RANGE, format!("bytes={offset}-{end}"));
+            if is_youtube { req = req.header(header::USER_AGENT, yt_ua_for_url(url)); }
             let resp = req.send().await?;
-            let st = resp.status();
-            let valid_range = resp.headers().get(header::CONTENT_RANGE)
-                .and_then(|v| v.to_str().ok()).and_then(|v| CONTENT_RANGE_RE.captures(v))
-                .is_some_and(|c| c[1].parse().ok() == Some(start) && c[2].parse().ok() == Some(end));
-            if st != StatusCode::PARTIAL_CONTENT || !valid_range {
-                return Err(anyhow!("Chunk HTTP {}", st.as_u16()));
-            }
-            let mut buf = BytesMut::with_capacity(expected.min(512 * 1024));
+            let valid = resp.status() == StatusCode::PARTIAL_CONTENT
+                && resp.headers().get(header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| valid_content_range(v, offset, end, total))
+                && resp.content_length().is_none_or(|len| len == end - offset + 1);
+            anyhow::ensure!(valid, "Unexpected range response");
             let mut stream = resp.bytes_stream();
             while let Some(chunk) = stream.next().await {
                 let c = chunk?;
-                if buf.len() + c.len() > expected { return Err(anyhow!("Oversized range")); }
+                anyhow::ensure!(buf.len() + c.len() <= expected, "Oversized range");
                 buf.extend_from_slice(&c);
             }
-            if buf.len() != expected {
-                return Err(anyhow!("Incomplete range chunk"));
-            }
-            Ok(buf.freeze())
-        })
-        .await;
-        match res {
-            Ok(Ok(b)) => return Ok(b),
-            Ok(Err(e)) => last_err = e,
-            Err(_) => last_err = anyhow!("Range chunk timeout"),
-        }
+            anyhow::ensure!(buf.len() == expected, "Incomplete range");
+            Ok::<_, anyhow::Error>(())
+        }).await;
+        if matches!(result, Ok(Ok(()))) { return Ok(buf.freeze()); }
+        if buf.len() == expected { buf.clear(); }
     }
-    Err(last_err)
+    Err(anyhow!("STREAM_INTERRUPTED: incomplete range {start}-{end}/{total}"))
 }
 
-/// Owned-argument wrapper so `FuturesOrdered::push_back` can push identically typed futures without boxing.
+pub(crate) fn valid_content_range(value: &str, start: u64, end: u64, total: u64) -> bool {
+    start <= end && end < total && CONTENT_RANGE_RE.captures(value.trim()).is_some_and(|c|
+        c[1].parse().ok() == Some(start) && c[2].parse().ok() == Some(end)
+            && c[3].parse().ok() == Some(total))
+}
+
 async fn fetch_range_chunk_owned(
-    client: Client,
-    primary_url: String,
-    fallback_url: Option<String>,
-    is_youtube: bool,
-    start: u64,
-    end: u64,
+    client: Client, primary_url: String, fallback_url: Option<String>,
+    is_youtube: bool, start: u64, end: u64, total: u64,
 ) -> Result<Bytes> {
-    fetch_range_chunk_bytes(
-        &client,
-        &primary_url,
-        fallback_url.as_deref(),
-        is_youtube,
-        start,
-        end,
-    )
-    .await
+    fetch_range_chunk_bytes(&client, &primary_url, fallback_url.as_deref(),
+        is_youtube, start, end, total).await
 }
 
 pub struct AudioResolver {
@@ -841,6 +820,8 @@ pub struct AudioResolver {
     pub no_redirect_client: Client,
     pub prewarm: Arc<PrewarmCache>,
     prewarm_sem: Arc<Semaphore>,
+    cache_sem: Semaphore,
+    queue_cache: tokio::sync::watch::Sender<HashSet<String>>,
     in_flight_prewarm: Arc<DashMap<String, Arc<Notify>>>,
     in_flight_cache: Arc<DashSet<String>>,
     slow_hosts: DashMap<String, i64>,
@@ -872,6 +853,8 @@ impl AudioResolver {
             no_redirect_client,
             prewarm: Arc::new(PrewarmCache::new(PREWARM_MAX_TRACKS)),
             prewarm_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_PREWARMS)),
+            cache_sem: Semaphore::new(2),
+            queue_cache: tokio::sync::watch::channel(HashSet::new()).0,
             in_flight_prewarm: Arc::new(DashMap::new()),
             in_flight_cache: Arc::new(DashSet::new()),
             slow_hosts: DashMap::new(),
@@ -910,12 +893,8 @@ impl AudioResolver {
                 .header("User-Agent", WEB_USER_AGENT)
                 .timeout(Duration::from_secs(4))
                 .send();
-            let deezer = client
-                .get("https://api.deezer.com/infos")
-                .timeout(Duration::from_secs(4))
-                .send();
             let yt_direct_sess = me.get_yt_session(true);
-            let _ = tokio::join!(sc_cid, yt_music, yt_main, sc_api, deezer, yt_direct_sess);
+            let _ = tokio::join!(sc_cid, yt_music, yt_main, sc_api, yt_direct_sess);
         });
     }
 
@@ -2112,7 +2091,7 @@ impl AudioResolver {
     }
 
     /// Pre-warm a track into the RAM ring buffer (`PrewarmCache`): resolves the fastest
-    /// working source and downloads the first **192 KB** (~6–8 s) of real audio bytes into RAM.
+    /// working source and downloads the first **256 KiB** (~6–8 s) of real audio bytes into RAM.
     async fn prewarm_single_track(self: &Arc<Self>, track: Track) {
         if self.stopped.load(Ordering::SeqCst)
             || self.db.get_audio_cache(&track.id).is_some()
@@ -2122,15 +2101,10 @@ impl AudioResolver {
         }
 
         let notify = Arc::new(Notify::new());
-        if self
-            .in_flight_prewarm
-            .insert(track.id.clone(), notify.clone())
-            .is_some()
-        {
-            // Already being prewarmed
-            return;
+        match self.in_flight_prewarm.entry(track.id.clone()) {
+            dashmap::mapref::entry::Entry::Occupied(_) => return,
+            dashmap::mapref::entry::Entry::Vacant(slot) => { slot.insert(notify.clone()); }
         }
-
         let _guard = scopeguard_cleanup(self.in_flight_prewarm.clone(), track.id.clone(), notify);
 
         let Ok(_permit) = self.prewarm_sem.acquire().await else {
@@ -2259,10 +2233,10 @@ impl AudioResolver {
                     .filter(|&n| n > 0)
                     .or(upstream.content_length)
                     .unwrap_or(mapping.byte_len.max(0) as u64);
-                let supports_range = upstream.status.as_u16() == 206
-                    || upstream.content_range.is_some()
-                    || is_googlevideo_url(&upstream.url)
-                    || mapping.content_type == "audio/mpeg";
+                let supports_range = upstream.status == StatusCode::PARTIAL_CONTENT;
+                if supports_range && !upstream.content_range.as_deref().is_some_and(|cr|
+                    valid_content_range(cr, 0, total_len.min(PREWARM_PREFIX_BYTES as u64).saturating_sub(1), total_len))
+                { return; }
                 let mut buf = BytesMut::with_capacity(PREWARM_PREFIX_BYTES);
                 buf.extend_from_slice(&upstream.first_chunk);
                 let mut hit_eof = false;
@@ -2294,8 +2268,8 @@ impl AudioResolver {
                 }
                 if !buf.is_empty() {
                     let prefix = buf.freeze();
-                    let is_complete = (total_len > 0 && prefix.len() as u64 >= total_len)
-                        || (hit_eof && upstream.status.as_u16() == 200);
+                    let is_complete = (total_len > 0 && prefix.len() as u64 == total_len)
+                        || (total_len == 0 && hit_eof && upstream.status.as_u16() == 200);
                     let ct = if upstream.content_type.is_empty() {
                         mapping.content_type.clone()
                     } else {
@@ -2323,14 +2297,15 @@ impl AudioResolver {
         }
     }
 
-    pub fn prepare_tracks(self: &Arc<Self>, tracks: Vec<Track>) {
+    pub fn prepare_tracks(self: &Arc<Self>, tracks: Vec<Track>, full_ids: Option<HashSet<String>>) {
+        if let Some(ids) = full_ids { self.queue_cache.send_replace(ids); }
         if self.stopped.load(Ordering::SeqCst) || tracks.is_empty() {
             return;
         }
         let batch: Vec<Track> = tracks
             .into_iter()
             .filter(|t| !t.id.is_empty() || t.deezer_id > 0)
-            .take(4)
+            .take(6)
             .map(|mut t| {
                 if t.id.is_empty() && t.deezer_id > 0 {
                     t.id = format!("dz:{}", t.deezer_id);
@@ -2344,14 +2319,22 @@ impl AudioResolver {
         let _ = self.db.upsert_tracks(&batch);
         for t in batch {
             if self.db.get_audio_cache(&t.id).is_some()
-                || self.prewarm.contains_valid(&t.id)
-                || self.in_flight_prewarm.contains_key(&t.id)
+                || self.in_flight_cache.contains(&t.id)
             {
                 continue;
             }
             let me = Arc::clone(self);
             tokio::spawn(async move {
-                me.prewarm_single_track(t).await;
+                me.prewarm_single_track(t.clone()).await;
+                if !me.queue_cache.borrow().contains(&t.id) { return; }
+                if let Some(entry) = me.prewarm.get(&t.id) {
+                    if entry.is_complete || entry.supports_range {
+                        let mut mapping = entry.mapping;
+                        mapping.content_type = entry.content_type;
+                        mapping.byte_len = entry.total_len as i64;
+                        me.spawn_background_cache(t, mapping);
+                    }
+                }
             });
         }
     }
@@ -2394,7 +2377,7 @@ impl AudioResolver {
         Ok(())
     }
 
-    /// Background full-track disk cacher using 3-way parallel `512 KB` sliding Range chunks
+    /// Background full-track disk cacher using 2-way parallel `512 KB` sliding Range chunks
     /// for `googlevideo.com` (bypasses `zapret` `wssize` per-connection bandwidth cap).
     fn spawn_background_cache(self: &Arc<Self>, track: Track, mapping: SourceMapping) {
         if mapping.stream_url.is_empty()
@@ -2417,14 +2400,23 @@ impl AudioResolver {
             let file_name = cache_file_name_for(&tid, &ct);
             let part_path = me.cache_dir.join(format!("{file_name}.{}.part", now_ms()));
             let total_len = mapping.byte_len as u64;
-            let res: Result<()> = async {
+            let mut queue = me.queue_cache.subscribe();
+            let obsolete = async {
+                loop {
+                    if !queue.borrow_and_update().contains(&tid) { break; }
+                    if queue.changed().await.is_err() { break; }
+                }
+            };
+            let fill = async {
+                let _permit = me.cache_sem.acquire().await?;
                 fs::create_dir_all(&me.cache_dir).await?;
                 let mut file = File::create(&part_path).await?;
                 let mut written = 0u64;
 
-                // Reuse RAM prewarm prefix if available to skip re-downloading 0..192 KB
+                // Reuse RAM prewarm prefix if available to skip re-downloading 0..256 KiB
                 if let Some(entry) = me.prewarm.get(&tid) {
-                    if !entry.prefix.is_empty() && entry.prefix.len() as u64 <= total_len {
+                    if entry.mapping.stream_url == mapping.stream_url && entry.total_len == total_len
+                        && !entry.prefix.is_empty() && entry.prefix.len() as u64 <= total_len {
                         file.write_all(&entry.prefix).await?;
                         written = entry.prefix.len() as u64;
                     }
@@ -2449,6 +2441,7 @@ impl AudioResolver {
                             is_yt,
                             start,
                             end,
+                            total_len,
                         ));
                     }
 
@@ -2470,6 +2463,7 @@ impl AudioResolver {
                                 is_yt,
                                 start,
                                 end,
+                                total_len,
                             ));
                         }
                     }
@@ -2484,8 +2478,12 @@ impl AudioResolver {
                     let _ = fs::remove_file(&part_path).await;
                 }
                 Ok(())
-            }
-            .await;
+            };
+            let res: Result<()> = tokio::select! {
+                biased;
+                _ = obsolete => Err(anyhow!("Queue changed")),
+                result = fill => result,
+            };
             if res.is_err() {
                 let _ = fs::remove_file(&part_path).await;
             }
@@ -2494,7 +2492,7 @@ impl AudioResolver {
     }
 
     /// **InFlightStream Multiplexer**: Serves immediately from `PrewarmCache` RAM prefix (<5 ms)
-    /// and seamlessly continues from byte offset `prefix.len()` (`192 KB+`) via parallel `512 KB`
+    /// and seamlessly continues from byte offset `prefix.len()` (`256 KiB+`) via parallel `512 KB`
     /// sliding Range chunks, while teeing complete streams into disk cache.
     fn serve_from_prewarm(
         self: &Arc<Self>,
@@ -2591,13 +2589,6 @@ impl AudioResolver {
         // Fast path 1: Entire requested range fits inside RAM prefix -> 0 network requests (<1 ms!)
         if req_end < prefix_len {
             let slice = entry.prefix.slice((req_start as usize)..=(req_end as usize));
-            // Also kick off background disk cache so next plays / seeks are local
-            if !entry.is_complete && effective_total <= MAX_CACHE_FILE_BYTES {
-                let mut m2 = entry.mapping.clone();
-                m2.content_type = ct.to_string();
-                m2.byte_len = effective_total as i64;
-                self.spawn_background_cache(track.clone(), m2);
-            }
             return Some(builder.body(Body::from(slice)).unwrap());
         }
 
@@ -2609,20 +2600,7 @@ impl AudioResolver {
             None
         };
         let cont_start = req_start.max(prefix_len);
-        let tee_to_cache = (!self.listener || range.is_some()) && req_start == 0
-            && req_end + 1 == effective_total
-            && effective_total <= MAX_CACHE_FILE_BYTES
-            && entry.mapping.provider != "soundcloud"
-            && self.db.get_audio_cache(&track.id).is_none()
-            && self.in_flight_cache.insert(track.id.clone());
-
-        if (!self.listener || range.is_some()) && !tee_to_cache && effective_total <= MAX_CACHE_FILE_BYTES {
-            let mut m2 = entry.mapping.clone();
-            m2.content_type = ct.to_string();
-            m2.byte_len = effective_total as i64;
-            self.spawn_background_cache(track.clone(), m2);
-        }
-
+        // Only the consumer of a complete response owns the cache writer.
         let stream = build_sliding_range_stream(
             Arc::clone(self),
             track.clone(),
@@ -2632,7 +2610,6 @@ impl AudioResolver {
             cont_start,
             req_end,
             effective_total,
-            tee_to_cache,
         );
         Some(builder.body(Body::from_stream(stream)).unwrap())
     }
@@ -2720,7 +2697,10 @@ impl AudioResolver {
     fn cache_full_response(self: &Arc<Self>, track: &Track, response: Response<Body>) -> Response<Body> {
         let expected = response.headers().get(header::CONTENT_LENGTH)
             .and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
-        if response.status() != StatusCode::OK || expected.is_some_and(|n| n > MAX_CACHE_FILE_BYTES)
+        let complete_range = response.status() == StatusCode::PARTIAL_CONTENT && expected.is_some_and(|len|
+            response.headers().get(header::CONTENT_RANGE).and_then(|v| v.to_str().ok())
+                .is_some_and(|v| valid_content_range(v, 0, len.saturating_sub(1), len)));
+        if (!complete_range && response.status() != StatusCode::OK) || expected.is_some_and(|n| n > MAX_CACHE_FILE_BYTES)
             || self.db.get_audio_cache(&track.id).is_some() || !self.in_flight_cache.insert(track.id.clone()) {
             return response;
         }
@@ -2772,8 +2752,9 @@ impl AudioResolver {
         track: &Track,
         refresh: bool,
     ) -> Result<Response<Body>, (StatusCode, String)> {
+        self.queue_cache.send_if_modified(|ids| ids.remove(&track.id));
         let response = self.open_stream(method, req_headers, track, refresh).await?;
-        if self.listener && *method == Method::GET && !req_headers.contains_key(header::RANGE) {
+        if *method == Method::GET {
             return Ok(self.cache_full_response(track, response));
         }
         Ok(response)
@@ -2952,6 +2933,15 @@ impl AudioResolver {
                     .or(upstream.content_length)
                     .unwrap_or(mapping.byte_len.max(0) as u64);
 
+                if up_status == StatusCode::PARTIAL_CONTENT {
+                    let bounds = range_hdr.and_then(|rh| range_header(rh, total_len));
+                    let (start, end) = bounds.map(|r| (r.start, r.end))
+                        .unwrap_or((0, total_len.saturating_sub(1)));
+                    if !upstream.content_range.as_deref().is_some_and(|cr| valid_content_range(cr, start, end, total_len))
+                        || upstream.content_length.is_some_and(|len| len != end - start + 1) {
+                        return Err((StatusCode::BAD_GATEWAY, "STREAM_INTERRUPTED: invalid range".into()));
+                    }
+                }
                 let resp_status = if range_hdr.is_some() && up_status.as_u16() == 206 {
                     StatusCode::PARTIAL_CONTENT
                 } else {
@@ -2971,13 +2961,6 @@ impl AudioResolver {
                 }
                 if *method == Method::HEAD {
                     return Ok(builder.body(Body::empty()).unwrap());
-                }
-
-                if (!self.listener || range_hdr.is_some()) && total_len > 0 && total_len <= MAX_CACHE_FILE_BYTES {
-                    let mut m2 = mapping.clone();
-                    m2.content_type = content_type.clone();
-                    m2.byte_len = total_len as i64;
-                    self.spawn_background_cache(track.clone(), m2);
                 }
 
                 // Yield the already-verified first chunk immediately, followed by remaining chunks
@@ -3014,7 +2997,6 @@ impl AudioResolver {
                         cont_start,
                         requested_end,
                         total_len,
-                        false,
                     );
                     return Ok(builder.body(Body::from_stream(stream)).unwrap());
                 }
@@ -3086,64 +3068,24 @@ fn prepend_first_chunk(
     first_stream.chain(tail)
 }
 
-async fn cleanup_partial_cache(
-    cf: Option<(File, PathBuf, String, u64)>,
-    resolver: &AudioResolver,
-    tid: &str,
-    tee: bool,
-) {
-    if let Some((f, part_path, _, _)) = cf {
-        drop(f);
-        let _ = fs::remove_file(&part_path).await;
-    }
-    if tee {
-        resolver.in_flight_cache.remove(tid);
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn build_sliding_range_stream(
     resolver: Arc<AudioResolver>,
-    track: Track,
+    _track: Track,
     mapping: SourceMapping,
-    content_type: String,
+    _content_type: String,
     initial_prefix: Option<Bytes>,
     cont_start: u64,
     req_end: u64,
     total_len: u64,
-    tee_to_cache: bool,
 ) -> impl futures_util::Stream<Item = std::result::Result<Bytes, std::io::Error>> {
-    let (tx, rx) = tokio::sync::mpsc::channel::<std::result::Result<Bytes, std::io::Error>>(6);
+    let (tx, rx) = tokio::sync::mpsc::channel(6);
     tokio::spawn(async move {
-        let mut cache_file: Option<(File, PathBuf, String, u64)> = None;
-        if tee_to_cache {
-            let file_name = cache_file_name_for(&track.id, &content_type);
-            let part_path = resolver
-                .cache_dir
-                .join(format!("{file_name}.{}.part", now_ms()));
-            if fs::create_dir_all(&resolver.cache_dir).await.is_ok() {
-                if let Ok(f) = File::create(&part_path).await {
-                    cache_file = Some((f, part_path, file_name, 0));
-                }
-            }
-        }
-
-        // 1) Immediately send RAM prefix (0..192 KB)
         if let Some(pref) = initial_prefix {
-            if !pref.is_empty() {
-                if let Some((ref mut f, _, _, ref mut w)) = cache_file {
-                    if f.write_all(&pref).await.is_ok() {
-                        *w += pref.len() as u64;
-                    }
-                }
-                if tx.send(Ok(pref)).await.is_err() {
-                    cleanup_partial_cache(cache_file, &resolver, &track.id, tee_to_cache).await;
-                    return;
-                }
-            }
+            if tx.send(Ok(pref)).await.is_err() { return; }
         }
 
-        // 2) Parallel sliding-window Range chunks (3 concurrent × 512 KB)
+        // 2) Parallel sliding-window Range chunks (2 concurrent × 512 KB)
         let fb_url = build_youtube_fallback_url(&mapping.stream_url);
         let is_yt = AudioResolver::is_youtube_provider(&mapping.provider);
         let chunk_client = resolver.media_client_for(&mapping.provider).clone();
@@ -3161,21 +3103,14 @@ fn build_sliding_range_stream(
                 is_yt,
                 start,
                 end,
+                total_len,
             ));
         }
 
         while let Some(chunk_res) = in_flight.next().await {
             match chunk_res {
                 Ok(chunk) => {
-                    if let Some((ref mut f, _, _, ref mut w)) = cache_file {
-                        if f.write_all(&chunk).await.is_ok() {
-                            *w += chunk.len() as u64;
-                        }
-                    }
-                    if tx.send(Ok(chunk)).await.is_err() {
-                        cleanup_partial_cache(cache_file, &resolver, &track.id, tee_to_cache).await;
-                        return;
-                    }
+                    if tx.send(Ok(chunk)).await.is_err() { return; }
                     if next_offset <= req_end {
                         let start = next_offset;
                         let end = (start + RANGE_CHUNK_BYTES - 1).min(req_end);
@@ -3187,32 +3122,17 @@ fn build_sliding_range_stream(
                             is_yt,
                             start,
                             end,
+                            total_len,
                         ));
                     }
                 }
                 Err(e) => {
                     let _ = tx.send(Err(std::io::Error::other(e.to_string()))).await;
-                    cleanup_partial_cache(cache_file, &resolver, &track.id, tee_to_cache).await;
                     return;
                 }
             }
         }
 
-        // 3) Commit full teed file to disk cache on clean completion
-        if let Some((mut f, part_path, file_name, written)) = cache_file {
-            let _ = f.flush().await;
-            drop(f);
-            if written == total_len && written > 0 {
-                let _ = resolver
-                    .commit_cache_file(&track, &part_path, &file_name, &content_type, written as i64)
-                    .await;
-            } else {
-                let _ = fs::remove_file(&part_path).await;
-            }
-            if tee_to_cache {
-                resolver.in_flight_cache.remove(&track.id);
-            }
-        }
     });
 
     futures_util::stream::unfold(rx, |mut rx| async move {
@@ -3263,6 +3183,31 @@ fn async_stream_hls(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn interrupted_range_resumes_at_first_missing_byte() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for (offset, payload) in [(2, "cd"), (4, "efgh")] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = vec![0; 4096];
+                let n = socket.read(&mut request).await.unwrap();
+                assert!(String::from_utf8_lossy(&request[..n]).to_lowercase()
+                    .contains(&format!("range: bytes={offset}-7")));
+                let reply = format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {offset}-7/8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}", 8-offset);
+                socket.write_all(reply.as_bytes()).await.unwrap();
+                socket.shutdown().await.unwrap();
+            }
+        });
+        let client = Client::builder().no_proxy().build().unwrap();
+        let body = fetch_range_chunk_bytes(&client, &url, None, false, 2, 7, 8).await.unwrap();
+        assert_eq!(&body[..], b"cdefgh");
+        server.await.unwrap();
+        assert!(!valid_content_range("bytes 2-7/9", 2, 7, 8));
+        assert!(!valid_content_range("bytes 1-7/8", 2, 7, 8));
+    }
 
     #[test]
     fn test_candidate_scoring_and_fallback_url() {

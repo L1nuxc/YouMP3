@@ -86,10 +86,25 @@ test('batch enqueue ignores duplicate selections and a no-op keeps Wave active',
   assert.equal(engine.context, 'wave');
   assert.equal(engine.queue, original);
   assert.equal(engine.enqueueTracks([song('E'), song('F'), song('E'), song('B')], true), 2);
-  assert.equal(engine.context, undefined);
+  assert.equal(engine.context, 'wave');
+  assert.equal(engine.queue[2].manualQueueEntry, true);
   assert.equal(ids(engine), 'ABEFCD');
   assert.equal(engine.undoQueueEdit(), true);
   assert.equal(ids(engine), 'ABCDE');
+});
+
+test('filter changes keep manual picks, current audio and the wave session', () => {
+  const engine = player();
+  engine.context = 'wave';
+  const current = engine.current;
+  assert.ok(engine.enqueueTrack(song('F'), true));
+  engine.resetWaveRecommendations();
+  assert.equal(ids(engine), 'ABF');
+  assert.equal(engine.current, current);
+  assert.equal(engine.audio.currentTime, 19);
+  assert.equal(engine.context, 'wave');
+  assert.equal(engine.appendWaveTracks([song('F'), song('G')]), 1);
+  assert.equal(ids(engine), 'ABFG');
 });
 
 test('batch enqueue under shuffle keeps the history and current track in original order', () => {

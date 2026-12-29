@@ -44,18 +44,24 @@ async fn parallel_ranges_fill_memory_and_cache_and_allow_seek() {
             ..Default::default()
         })
         .unwrap();
-    let len = PREWARM_PREFIX_BYTES + 3 * RANGE_CHUNK_BYTES as usize + 123;
+    // Two minutes of mono 48 kHz, 16-bit PCM. Break the transfer at the
+    // byte corresponding to 0:40, even while the next range is in flight.
+    const CUT: usize = 44 + 40 * 96_000;
+    let len = 44 + 120 * 96_000;
     let data = Bytes::from((0..len).map(|i| (i % 251) as u8).collect::<Vec<_>>());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
     let count = Arc::new(AtomicUsize::new(0));
     let calls = count.clone();
+    let resumes = Arc::new(AtomicUsize::new(0));
+    let resume_counter = resumes.clone();
     let body = data.clone();
     let app = Router::new().route(
         "/",
         get(move |headers: HeaderMap| {
             let data = body.clone();
             let calls = calls.clone();
+            let resumed = resume_counter.clone();
             async move {
                 let range = headers[header::RANGE]
                     .to_str()
@@ -69,19 +75,34 @@ async fn parallel_ranges_fill_memory_and_cache_and_allow_seek() {
                 );
                 assert!(end - start < RANGE_CHUNK_BYTES as usize);
                 calls.fetch_add(1, Ordering::SeqCst);
+                if start == CUT {
+                    resumed.fetch_add(1, Ordering::SeqCst);
+                }
                 if start == PREWARM_PREFIX_BYTES {
                     tokio::time::timeout(std::time::Duration::from_secs(3), async {
-                        while calls.load(Ordering::SeqCst) < 3 {
+                        while calls.load(Ordering::SeqCst) < 2 {
                             tokio::task::yield_now().await;
                         }
                     })
                     .await
-                    .expect("three parallel windows");
+                    .expect("two parallel windows");
                 }
+                let chunk = if start < CUT && CUT <= end {
+                    let prefix = data.slice(start..CUT);
+                    let stream = futures_util::stream::once(async move {
+                        Ok::<_, std::io::Error>(prefix)
+                    }).chain(futures_util::stream::once(async {
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset))
+                    }));
+                    axum::body::Body::from_stream(stream)
+                } else {
+                    axum::body::Body::from(data.slice(start..=end))
+                };
                 (
                     StatusCode::PARTIAL_CONTENT,
                     [(header::CONTENT_RANGE, format!("bytes {start}-{end}/{len}"))],
-                    data.slice(start..=end),
+                    chunk,
                 )
             }
         }),
@@ -93,7 +114,7 @@ async fn parallel_ranges_fill_memory_and_cache_and_allow_seek() {
             "track_id": track.id, "provider":"youtube", "stream_url":url
         }))
         .unwrap(),
-        content_type: "audio/mp4".into(),
+        content_type: "audio/wav".into(),
         total_len: len as u64,
         prefix: data.slice(..PREWARM_PREFIX_BYTES),
         is_complete: false,
@@ -119,7 +140,9 @@ async fn parallel_ranges_fill_memory_and_cache_and_allow_seek() {
     }
     shared.finish();
     assert_eq!(seek.await.unwrap().as_slice(), &data[len - 40..]);
-    assert_eq!(count.load(Ordering::SeqCst), 4);
+    let expected = (len - PREWARM_PREFIX_BYTES).div_ceil(RANGE_CHUNK_BYTES as usize);
+    assert_eq!(count.load(Ordering::SeqCst), expected + 1);
+    assert_eq!(resumes.load(Ordering::SeqCst), 1);
     assert_eq!(shared.buffered_fraction(), 1.);
     let mut cached = shared.reader();
     let mut times = Vec::new();

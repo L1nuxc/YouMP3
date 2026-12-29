@@ -4,10 +4,10 @@ use bytes::Bytes;
 use parking_lot::Mutex;
 use std::collections::VecDeque;
 
-/// Maximum number of pre-warmed tracks held in RAM (~32 × 192 KB ≈ 6 MB).
-pub const PREWARM_MAX_TRACKS: usize = 32;
-/// Initial audio prefix size pre-warmed into RAM (~6–8 seconds of audio).
-pub const PREWARM_PREFIX_BYTES: usize = 192 * 1024;
+/// Maximum number of pre-warmed tracks held in RAM (~48 × 256 KiB = 12 MiB).
+pub const PREWARM_MAX_TRACKS: usize = 48;
+/// Initial audio prefix size pre-warmed into RAM.
+pub const PREWARM_PREFIX_BYTES: usize = 256 * 1024;
 /// Sliding range-window chunk size for parallel continuation & cache fill.
 pub const RANGE_CHUNK_BYTES: u64 = 512 * 1024;
 
@@ -38,7 +38,7 @@ impl PrewarmEntry {
     }
 }
 
-/// Bounded LRU ring buffer in RAM storing `mapping` + first 192 KB of real audio bytes.
+/// Bounded LRU ring buffer in RAM storing `mapping` + first 256 KiB of real audio bytes.
 pub struct PrewarmCache {
     capacity: usize,
     entries: Mutex<VecDeque<PrewarmEntry>>,

@@ -785,23 +785,26 @@ export function createMusicPlatformController({
   }
 
   const prewarmSentAt = new Map();
-  async function prepareTracks(tracks) {
+  async function prepareTracks(tracks, { queue = false, native = false } = {}) {
     if (state.offlineMode) return;
     const now = Date.now();
     const remote = (tracks || [])
       .filter((t) => {
         if (!t || isTrackOffline(t) || !t.id) return false;
         const last = prewarmSentAt.get(t.id) || 0;
-        return now - last > 25_000;
+        return queue || now - last > 25_000;
       })
-      .slice(0, 4);
-    if (!remote.length) return;
+      .slice(0, 6);
+    if (!remote.length && !queue) return;
+    const fullIds = queue ? tracks.slice(native ? 1 : 0, 3).map((t) => t.id) : [];
+    // The native secondary deck requests +1 and fills its cache itself.
+    const batch = native ? remote.filter((t) => t.id !== tracks[0]?.id) : remote;
     for (const t of remote) prewarmSentAt.set(t.id, now);
     if (prewarmSentAt.size > 200) prewarmSentAt.clear();
     api('/api/music/prepare', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ tracks: remote }),
+      body: JSON.stringify({ tracks: batch, queue, fullIds }),
     }).catch(() => {});
   }
 
@@ -1451,8 +1454,29 @@ export function createMusicPlatformController({
     return dedupeCanonicalTracks(state.library.favorites, localFavs);
   }
 
+  function homeTasteKey() {
+    const lib = state.library;
+    return JSON.stringify([
+      state.mode, state.waveLanguage, state.waveCharacter, state.waveMood,
+      lib.favorites.map((t) => t.id), lib.followedArtists.map((a) => a.artist_id),
+      (lib.tasteArtists || []).map((a) => a.id), lib.dislikes.map((d) => d.item_key),
+      lib.savedAlbums.map((a) => a.album_id),
+      lib.playlists.map((p) => [p.id, p.updated_at, p.tracks?.length]),
+      lib.history.filter((t) => ['played', 'completed'].includes(t.outcome)).slice(0, 12).map((t) => t.id),
+    ]);
+  }
+
+  let homeKey;
   async function loadHomeFeed(genreId = state.homeGenre, force = false) {
     const gid = Number(genreId) || 0;
+    const key = homeTasteKey();
+    if (homeKey !== key) {
+      homeKey = key;
+      state.homeFeeds.clear();
+      state.homeMixKey = '';
+      state.homeMix = null;
+      homeMixRequest++;
+    }
     if (!force && state.homeFeeds.has(gid)) {
       const cached = state.homeFeeds.get(gid);
       registerTracks(cached.tracks || []);
@@ -1466,7 +1490,7 @@ export function createMusicPlatformController({
       const data = await api(`/api/catalog/home?genre=${gid}${force ? '&refresh=1' : ''}`, {
         signal: controller.signal,
       });
-      if (req !== homeFeedRequest || gid !== state.homeGenre) return null;
+      if (req !== homeFeedRequest || gid !== state.homeGenre || key !== homeTasteKey()) return null;
       state.homeFeeds.set(gid, data);
       registerTracks(data.tracks || []);
       return data;
@@ -1491,7 +1515,9 @@ export function createMusicPlatformController({
     for (const a of state.library.tasteArtists || []) push(a.id);
     for (const a of state.library.followedArtists) push(a.artist_id);
     for (const t of state.library.favorites) push(t.artist_id);
-    for (const t of state.library.history) push(t.artist_id);
+    for (const t of state.library.history) {
+      if (t.outcome === 'played' || t.outcome === 'completed') push(t.artist_id);
+    }
     return ids.slice(0, 3);
   }
 
@@ -1854,7 +1880,7 @@ export function createMusicPlatformController({
           state.waveLanguage = 'any';
           saveWaveSettings();
           syncWaveHeroUI();
-          void startPersonalWave();
+          changeWaveFilters();
         });
       }
       homeRoot.querySelector('#wave-tune-toggle')?.addEventListener('click', (e) => {
@@ -1885,7 +1911,7 @@ export function createMusicPlatformController({
           state.waveCharacter = b.dataset.waveChar;
           saveWaveSettings();
           syncWaveHeroUI();
-          void startPersonalWave();
+          changeWaveFilters();
         });
       }
       for (const b of homeRoot.querySelectorAll('[data-wave-mood-axis]')) {
@@ -1893,7 +1919,7 @@ export function createMusicPlatformController({
           state.waveMood = b.dataset.waveMoodAxis;
           saveWaveSettings();
           syncWaveHeroUI();
-          void startPersonalWave();
+          changeWaveFilters();
         });
       }
       for (const b of homeRoot.querySelectorAll('[data-wave-lang]')) {
@@ -1901,7 +1927,7 @@ export function createMusicPlatformController({
           state.waveLanguage = b.dataset.waveLang;
           saveWaveSettings();
           syncWaveHeroUI();
-          void startPersonalWave();
+          changeWaveFilters();
         });
       }
       homeRoot.querySelector('#wave-tuner-reset')?.addEventListener('click', () => {
@@ -1910,7 +1936,7 @@ export function createMusicPlatformController({
         state.waveLanguage = 'any';
         saveWaveSettings();
         syncWaveHeroUI();
-        void startPersonalWave();
+        changeWaveFilters();
       });
       homeRoot.querySelector('#home-refresh-btn')?.addEventListener('click', () => {
         void renderHomePage({ forceRefresh: true });
@@ -2945,17 +2971,12 @@ export function createMusicPlatformController({
             <span class="kind-badge" style="width:fit-content">Исполнитель</span>
             <h1>${esc(data.name)}</h1>
             <div class="detail-sub">${
-              data.nb_fan
-                ? `${Number(data.nb_fan).toLocaleString('ru-RU')} слушателей · ${
-                    Number(data.id) >= 20000000000000
-                      ? 'Apple Music'
-                      : Number(data.id) >= 10000000000000
-                        ? 'Яндекс Музыка'
-                        : 'Deezer'
-                  }`
-                : Number(data.id) >= 10000000000000
-                  ? 'Яндекс Музыка'
-                  : ''
+              Number(data.id) >= 20000000000000 ? 'Apple Music'
+                : Number(data.id) >= 10000000000000 ? 'Яндекс Музыка' : ''
+            }${
+              Number.isSafeInteger(data.monthly_listeners) && data.monthly_listeners > 0
+                ? ' · Слушателей за месяц — ' + data.monthly_listeners.toLocaleString('ru-RU')
+                : ''
             }</div>
             <div class="detail-actions">
               <button type="button" class="music-btn-primary" id="detail-play-all">${iconMarkup('play')}Слушать</button>
@@ -4810,15 +4831,25 @@ export function createMusicPlatformController({
     syncWaveHeroUI();
     syncDetailPlayButton();
   });
+  let waveRevision = 0;
+  function pruneWave(matches) {
+    waveRevision++;
+    state.waveLoading = false;
+    if (engine.context !== 'wave' || !engine.current) return;
+    const pending = engine.queue.slice(engine.index + 1).filter((t) => !matches(t));
+    engine.replaceAhead([engine.current, ...pending]);
+    void maybeRefillWave();
+  }
+
   async function dislikeTrack(track) {
     if (!track?.id) return;
     try {
-      if (track.artist_id > 0) state.waveSessionSkippedArtists.add(Number(track.artist_id));
       await api('/api/music/dislikes', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ kind: 'track', track }),
       });
+      pruneWave((t) => t.id === track.id);
       await refreshMusicLibrary();
       state.homeFeeds.clear();
       onToast?.(`«${track.title}» больше не будет предлагаться`);
@@ -4833,12 +4864,13 @@ export function createMusicPlatformController({
     const aid = Number(artist?.artist_id ?? artist?.id ?? 0);
     if (!aid) return;
     try {
-      state.waveSessionSkippedArtists.add(aid);
       await api('/api/music/dislikes', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ kind: 'artist', artist: { id: aid, name: artist.name || '' } }),
       });
+      state.waveSessionSkippedArtists.add(aid);
+      pruneWave((t) => Number(t.artist_id) === aid || t.contributors?.some((a) => Number(a.id) === aid));
       await refreshMusicLibrary();
       state.homeFeeds.clear();
       onToast?.(`Исполнитель «${artist.name || ''}» исключён из рекомендаций`);
@@ -4878,7 +4910,7 @@ export function createMusicPlatformController({
           const parsed = JSON.parse(rawSrc);
           const hadLegacy = Object.prototype.hasOwnProperty.call(parsed, 'playlists');
           const hadYandex = Object.prototype.hasOwnProperty.call(parsed, 'yandex');
-          enabled = ['yandex', 'ytmusic', 'deezer', 'musicmap'].filter((k) =>
+          enabled = ['yandex', 'ytmusic'].filter((k) =>
             k === 'yandex' && hadLegacy && !hadYandex ? true : parsed[k] !== false,
           );
         } else {
@@ -4888,7 +4920,7 @@ export function createMusicPlatformController({
             .filter(Boolean);
           const hadLegacy = tokens.includes('playlists');
           const hadYandex = tokens.includes('yandex');
-          enabled = tokens.filter((k) => ['yandex', 'ytmusic', 'deezer', 'musicmap'].includes(k));
+          enabled = tokens.filter((k) => ['yandex', 'ytmusic'].includes(k));
           if (hadLegacy && !hadYandex) enabled.unshift('yandex');
         }
         if (enabled.length) qs.set('sources', [...new Set(enabled)].join(','));
@@ -4943,7 +4975,9 @@ export function createMusicPlatformController({
       syncWaveHeroUI();
       return;
     }
-    if (state.waveLoading) return;
+    const revision = ++waveRevision;
+    const startingSequence = engine.sequence;
+    const startingMode = state.mode;
     state.waveLoading = true;
     state.waveSessionId = `w${Date.now().toString(36)}`;
     state.waveSeedPlaylistId = String(opts?.seedPlaylistId || '');
@@ -4956,7 +4990,8 @@ export function createMusicPlatformController({
     try {
       const exclude = [
         ...(engine.current?.id ? [engine.current.id] : []),
-        ...state.library.history.slice(0, 30).map((t) => t.id),
+        ...state.library.history.filter((t) => ['played', 'completed'].includes(t.outcome))
+          .slice(0, 30).map((t) => t.id),
       ];
       const data = await api(
         buildWaveUrl({
@@ -4965,6 +5000,8 @@ export function createMusicPlatformController({
           seedPlaylistId: state.waveSeedPlaylistId,
         }),
       );
+      if (revision !== waveRevision || state.offlineMode || startingMode !== state.mode ||
+          startingSequence !== engine.sequence) return;
       const tracks = data?.tracks || [];
       if (!tracks.length) {
         onToast?.('Не удалось подобрать треки для волны. Попробуйте изменить настройки.');
@@ -4975,19 +5012,34 @@ export function createMusicPlatformController({
       registerTracks(tracks);
       onPlayTrack?.(tracks[0], tracks, { context: 'wave' });
     } catch (err) {
-      onToast?.(err.message || 'Не удалось запустить Мою волну');
+      if (revision === waveRevision) onToast?.(err.message || 'Не удалось запустить Мою волну');
     } finally {
-      state.waveLoading = false;
+      if (revision === waveRevision) state.waveLoading = false;
       syncWaveHeroUI();
     }
   }
 
-  let waveRefilling = false;
-  async function maybeRefillWave() {
-    if (waveRefilling || engine.context !== 'wave' || state.offlineMode) return;
+  function changeWaveFilters() {
+    if (engine.context !== 'wave' || !engine.current || state.offlineMode) {
+      void startPersonalWave();
+      return;
+    }
+    // Preserve the audible track, the wave seed and any hand-picked insertions.
+    waveRevision++;
+    state.waveLoading = false;
+    engine.resetWaveRecommendations();
+    void maybeRefillWave(true);
+  }
+
+  let waveRefilling;
+  const waveKey = () => JSON.stringify([waveRevision, state.mode, state.waveSessionId, state.waveMood,
+    state.waveCharacter, state.waveLanguage, state.waveSeedArtistId, state.waveSeedPlaylistId]);
+  async function maybeRefillWave(filterChanged = false) {
+    const key = waveKey();
+    if (waveRefilling === key || state.waveLoading || engine.context !== 'wave' || state.offlineMode) return;
     const remaining = engine.queue.length - 1 - engine.index;
-    if (remaining > 4) return;
-    waveRefilling = true;
+    if (!filterChanged && remaining > 8) return;
+    waveRefilling = key;
     try {
       const exclude = engine.queue.slice(Math.max(0, engine.index - 40)).map((t) => t.id);
       const data = await api(
@@ -4997,18 +5049,21 @@ export function createMusicPlatformController({
           seedPlaylistId: state.waveSeedPlaylistId,
         }),
       );
-      if (engine.context === 'wave' && data?.tracks?.length) {
+      if (engine.context === 'wave' && !state.offlineMode && key === waveKey() && data?.tracks?.length) {
         registerTracks(data.tracks);
         engine.appendWaveTracks(data.tracks);
+      } else if (filterChanged && key === waveKey() && engine.context === 'wave') {
+        onToast?.('Нет подходящих треков. Попробуйте изменить настройки волны.');
       }
     } catch {
-      /* Retry silently on next track advance */
+      if (filterChanged && key === waveKey()) onToast?.('Не удалось обновить волну.');
     } finally {
-      waveRefilling = false;
+      if (waveRefilling === key) waveRefilling = undefined;
     }
   }
 
   let recordedSequence = -1;
+  let activeRun;
   engine.addEventListener('playing', () => {
     syncWaveHeroUI();
     syncDetailPlayButton();
@@ -5021,48 +5076,41 @@ export function createMusicPlatformController({
     }
     const cur = engine.current;
     if (cur && !historyPaused()) {
-      api('/api/music/history', {
+      const run = {
+        runId: engine.runId, track: cur, context: cur.manualQueueEntry ? 'manual' : engine.context || 'manual',
+        mood: state.waveMood || 'any',
+        sessionId: engine.context === 'wave' && !cur.manualQueueEntry ? state.waveSessionId : '',
+      };
+      const mode = state.mode;
+      const started = api('/api/music/history', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          track: cur,
-          outcome: 'started',
-          context: engine.context || 'manual',
-          mood: state.waveMood || 'any',
-          sessionId: state.waveSessionId || '',
+          ...run, outcome: 'started',
         }),
-      })
-        .then(() => refreshMusicLibrary())
-        .catch(() => {});
+      });
+      activeRun = { run, mode, started };
+      void started.then(() => { if (mode === state.mode) return refreshMusicLibrary(); }).catch(() => {});
     }
   });
   engine.addEventListener('reaction', (ev) => {
     const d = ev.detail;
-    if (!d?.track_id || historyPaused()) return;
-    const track = trackRegistry.get(d.track_id) || engine.current;
-    if (!track) return;
-    const outcome = d.action === 'complete' ? 'completed' : d.action;
-    if (isWaveActive() && track.artist_id > 0) {
-      if (outcome === 'early_skip') {
-        state.waveSessionSkippedArtists.add(Number(track.artist_id));
-      } else if (outcome === 'completed') {
-        state.waveSessionLikedArtists.add(Number(track.artist_id));
-      }
-    }
-    void api('/api/music/history', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        track,
-        updateOutcome: true,
-        outcome,
-        context: engine.context || 'manual',
-        mood: state.waveMood || 'any',
-        sessionId: state.waveSessionId || '',
-        durationPlayedSec: Number(d.listened_sec || 0),
-        trackDurationSec: Number(track.duration_sec || 0),
-        completionRatio: Number(d.listen_ratio || 0),
-      }),
+    if (!d?.run_id || !activeRun || historyPaused()) return;
+    const { run, started, mode } = activeRun;
+    if (run.runId !== d.run_id || run.track.id !== d.track_id || mode !== state.mode) return;
+    activeRun = undefined;
+    void started.then(() => {
+      if (historyPaused() || state.mode !== mode) return;
+      return api('/api/music/history', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...run, updateOutcome: true, outcome: d.action,
+          durationPlayedSec: Number(d.listened_sec || 0),
+          trackDurationSec: Number(run.track.duration_sec || 0),
+          completionRatio: Number(d.listen_ratio || 0),
+        }),
+      });
     }).catch(() => {});
   });
 

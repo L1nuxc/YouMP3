@@ -131,6 +131,20 @@ test('listener HTML audio promotes on successful play and releases the tail once
   ]);
 });
 
+test('native auto-fade between ticks promotes only the prepared successor once', (t) => {
+  const { player, events } = fixture(t);
+  player.nativeActive = player.nativeWantedPlay = true;
+  player.nativePreloadedId = 'B';
+  const snap = { trackId: 'B', autoCrossfadedId: 'B', time: 0.04, duration: 20, playing: true };
+  player.handleNativeState({ ...snap, trackId: 'C', autoCrossfadedId: 'C' });
+  assert.equal(player.current.id, 'A');
+  player.handleNativeState(snap);
+  player.handleNativeState(snap);
+  assert.equal(player.current.id, 'B');
+  assert.equal(player.time, 0.04);
+  assert.equal(events.filter(([name]) => name === 'trackchange').length, 1);
+});
+
 test('native promotion handles not-ready, early telemetry, late ACK and stale snapshots', async (t) => {
   const { player, events } = fixture(t);
   let ack;
@@ -164,4 +178,71 @@ test('native promotion handles not-ready, early telemetry, late ACK and stale sn
     ['ended', 'A'],
     ['trackchange', 'B'],
   ]);
+});
+
+test('native zero-fade preload follows queue edits and rejects stale replies', async (t) => {
+  const { player } = fixture(t);
+  player.nativeActive = player.nativeWantedPlay = true;
+  player.fadeSeconds = 0;
+  player.nativeDuration = 200;
+  const requests = [];
+  let release;
+  player.nativeAudio = {
+    preload: async (req) => {
+      requests.push(req);
+      if (req.trackId === 'B') await new Promise((resolve) => { release = resolve; });
+      return { ok: true };
+    },
+  };
+  player.updateNativeCrossfade();
+  player.queue.splice(1, 1);
+  player.queueChanged();
+  release();
+  await new Promise(setImmediate);
+  assert.deepEqual(requests.map((r) => r.trackId), ['B', '', 'C']);
+  assert.notEqual(requests[0].queueToken, requests[2].queueToken);
+  assert.equal(player.nativePreloadedId, 'C');
+  assert.equal(player.current.id, 'A');
+});
+
+test('interruption retries from a backwards seek and ignores stale errors', async (t) => {
+  const { player, events } = fixture(t);
+  player.nativeAvailable = player.nativeActive = player.nativeWantedPlay = true;
+  player.nativeDuration = 180;
+  const requests = [];
+  player.nativeAudio = {
+    seek: async () => {},
+    play: async (req) => { requests.push(req); return { ok: true }; },
+  };
+  player.handleNativeState({ trackId: 'A', time: 40, playing: true, duration: 180 });
+  player.seek(12);
+  const failure = { trackId: 'A', error: 'STREAM_INTERRUPTED', ended: true };
+  player.handleNativeState(failure);
+  player.handleNativeState(failure);
+  await new Promise(setImmediate);
+  assert.deepEqual(requests.map((r) => r.startSec), [12]);
+  player.handleNativeState(failure);
+  assert.equal(player.mode, 'unavailable');
+  assert.equal(player.time, 12);
+  assert.equal(player.current.id, 'A');
+  assert.deepEqual(events, []);
+});
+
+test('only actual listening completes a run and a seek to the end is neutral', (t) => {
+  const { player } = fixture(t);
+  const reactions = [];
+  player.addEventListener('reaction', ({ detail }) => reactions.push(detail));
+  player.runId = 'one';
+  player.listening.seconds = 2;
+  player.audio.currentTime = 20;
+  player.finish(true);
+  assert.deepEqual(reactions, []);
+  player.runId = 'two';
+  player.finished = false;
+  player.listening.seconds = 17;
+  player.tick();
+  assert.equal(reactions.length, 0);
+  player.finish(true);
+  player.finish(true);
+  assert.deepEqual(reactions.map((r) => [r.run_id, r.action]), [['two', 'completed']]);
 });

@@ -140,8 +140,8 @@ impl DeckBuffer {
         let dur = self.duration_sec();
         if let Some(ref s) = self.stream_ref {
             let frac = s.buffered_fraction();
-            if dur > 0.0 && frac > 0.0 {
-                return (dur * frac).max(self.time_sec());
+            if dur > 0.0 {
+                return dur * frac;
             }
         } else if dur > 0.0 {
             return dur;
@@ -400,6 +400,24 @@ impl NativeAudioEngine {
         m.secondary = Some(deck);
     }
 
+    pub fn discard_preload(&self) {
+        if let Some(deck) = self.mixer.lock().secondary.take() { deck.stop(); }
+    }
+
+    pub fn promote_ready(&self, id: &str, autoplay: bool) -> bool {
+        let mut m = self.mixer.lock();
+        if !m.secondary.as_ref().is_some_and(|deck| deck.track_id == id
+            && deck.ready.load(Ordering::Acquire) && deck.error.lock().is_none()
+            && !deck.pcm.lock().is_empty()) { return false; }
+        if let Some(old) = m.primary.take() { old.stop(); }
+        if let Some(old) = m.outgoing.take() { old.stop(); }
+        m.primary = m.secondary.take();
+        m.auto_crossfaded_id = None;
+        m.playing = autoplay;
+        *self.rhythm.lock() = RhythmState::default();
+        true
+    }
+
     pub fn start_crossfade(&self, duration_sec: f32) -> bool {
         let mut m = self.mixer.lock();
         if !m.playing || m.primary.is_none() || m.outgoing.is_some()
@@ -639,6 +657,7 @@ fn render_audio_callback_f32(mixer_arc: &Arc<Mutex<MixerState>>, out: &mut [f32]
     if m.crossfade_sec >= 0.15 && m.outgoing.is_none() {
         let should_auto = if let (Some(ref p), Some(ref s)) = (&m.primary, &m.secondary) {
             if p.decoder_eof.load(Ordering::Relaxed)
+                && p.error.lock().is_none()
                 && s.ready.load(Ordering::Acquire)
                 && s.error.lock().is_none()
             {
@@ -736,7 +755,7 @@ fn spawn_decode_thread(deck: Arc<DeckBuffer>, source: DeckSource) {
                     // Wait for the first 16 KB (or EOF) so Symphonia can probe immediately
                     if !stream.wait_initial(16 * 1024) {
                         if !deck.stop_flag.load(Ordering::Relaxed) {
-                            *deck.error.lock() = Some("Stream closed before audio data arrived".into());
+                            *deck.error.lock() = Some("STREAM_INTERRUPTED: no audio data".into());
                         }
                         deck.decoder_eof.store(true, Ordering::SeqCst);
                         return;
@@ -806,6 +825,8 @@ fn spawn_decode_thread(deck: Arc<DeckBuffer>, source: DeckSource) {
             let mut prev_l = 0.0f32;
             let mut prev_r = 0.0f32;
             let mut has_prev = false;
+            let mut first_packet = true;
+            let mut discard_frames = 0usize;
 
             loop {
                 if deck.stop_flag.load(Ordering::Relaxed) {
@@ -818,7 +839,7 @@ fn spawn_decode_thread(deck: Arc<DeckBuffer>, source: DeckSource) {
                     let secs = seek_sec.floor() as u64;
                     let frac = seek_sec - secs as f64;
                     let result = format.seek(
-                        SeekMode::Coarse,
+                        SeekMode::Accurate,
                         SeekTo::Time {
                             time: Time::new(secs, frac),
                             track_id: Some(track_id),
@@ -831,10 +852,18 @@ fn spawn_decode_thread(deck: Arc<DeckBuffer>, source: DeckSource) {
                             }
                         }
                     }
-                    if let Err(e) = result {
-                        *deck.error.lock() = Some(format!("Seek failed: {e}"));
-                        return;
-                    }
+                    discard_frames = match result {
+                        Ok(seeked) => codec_params.time_base.map_or(0, |base| {
+                            let delta = base.calc_time(seeked.required_ts.saturating_sub(seeked.actual_ts));
+                            ((delta.seconds as f64 + delta.frac) * dst_rate).round() as usize
+                        }),
+                        Err(SymphoniaError::SeekError(symphonia::core::errors::SeekErrorKind::Unseekable))
+                            if first_packet => (seek_sec * dst_rate).round() as usize,
+                        Err(e) => {
+                            *deck.error.lock() = Some(format!("Seek failed: {e}"));
+                            return;
+                        }
+                    };
                     decoder.reset();
                     src_pos = 0.0;
                     has_prev = false;
@@ -867,6 +896,11 @@ fn spawn_decode_thread(deck: Arc<DeckBuffer>, source: DeckSource) {
                     Err(SymphoniaError::IoError(e))
                         if e.kind() == std::io::ErrorKind::UnexpectedEof =>
                     {
+                        if deck.stream_ref.as_ref().is_some_and(|s| s.failed()) || discard_frames > 0
+                            || !deck.ready.load(Ordering::Acquire) {
+                            *deck.error.lock() = Some("STREAM_INTERRUPTED".into());
+                            return;
+                        }
                         deck.decoder_eof.store(true, Ordering::SeqCst);
                         // Wait in case user seeks back after EOF
                         while !deck.stop_flag.load(Ordering::Relaxed) {
@@ -886,10 +920,9 @@ fn spawn_decode_thread(deck: Arc<DeckBuffer>, source: DeckSource) {
                         continue;
                     }
                     Err(_) => {
-                        if !deck.ready.load(Ordering::Relaxed) {
-                            *deck.error.lock() = Some("Audio stream read error".into());
+                        if !deck.stop_flag.load(Ordering::Relaxed) {
+                            *deck.error.lock() = Some("STREAM_INTERRUPTED".into());
                         }
-                        deck.decoder_eof.store(true, Ordering::SeqCst);
                         return;
                     }
                 };
@@ -897,10 +930,14 @@ fn spawn_decode_thread(deck: Arc<DeckBuffer>, source: DeckSource) {
                 if packet.track_id() != track_id {
                     continue;
                 }
+                first_packet = false;
                 let decoded = match decoder.decode(&packet) {
                     Ok(d) => d,
                     Err(SymphoniaError::DecodeError(_)) => continue,
-                    Err(_) => break,
+                    Err(_) => {
+                        *deck.error.lock() = Some("Audio decode error".into());
+                        return;
+                    }
                 };
                 let spec = *decoded.spec();
                 let ch = spec.channels.count().max(1);
@@ -967,11 +1004,13 @@ fn spawn_decode_thread(deck: Arc<DeckBuffer>, source: DeckSource) {
                     has_prev = true;
                 }
 
-                if !out_chunk.is_empty() {
+                let skip = discard_frames.min(out_chunk.len() / 2);
+                discard_frames -= skip;
+                if skip * 2 < out_chunk.len() {
                     let pending = deck.seek_req.lock();
                     if pending.is_some() { continue; }
                     let mut q = deck.pcm.lock();
-                    q.extend(out_chunk.iter().copied());
+                    q.extend(out_chunk[skip * 2..].iter().copied());
                     if !deck.ready.load(Ordering::Relaxed) {
                         deck.ready.store(true, Ordering::SeqCst);
                     }

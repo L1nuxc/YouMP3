@@ -124,73 +124,6 @@ const INSTRUMENTAL_GENRES: &[&str] = &[
     "lounge",
 ];
 
-const CALM_TITLE_HINTS: &[&str] = &[
-    "acoustic",
-    "unplugged",
-    "piano",
-    "ballad",
-    "interlude",
-    "stripped",
-    "chill",
-    "ambient",
-    "акустика",
-    "акустическая",
-    "спокойн",
-    "тишин",
-    "колыбель",
-];
-
-const SAD_TITLE_HINTS: &[&str] = &[
-    "sad",
-    "lonely",
-    "tears",
-    "cry",
-    "rain",
-    "broken",
-    "miss",
-    "goodbye",
-    "empty",
-    "hurt",
-    "pain",
-    "sorry",
-    "melancholy",
-    "ballad",
-    "acoustic",
-    "heartbreak",
-    "alone",
-    "груст",
-    "тоск",
-    "боль",
-    "слёз",
-    "слез",
-    "один",
-    "дожд",
-    "прощай",
-    "пустот",
-    "холод",
-    "ночь",
-    "осень",
-    "разбит",
-    "потерял",
-];
-
-const WORK_TITLE_HINTS: &[&str] = &[
-    "ambient",
-    "lofi",
-    "lo-fi",
-    "instrumental",
-    "chill",
-    "study",
-    "focus",
-    "flow",
-    "theme",
-    "soundtrack",
-    "interlude",
-    "synth",
-    "deep",
-    "coding",
-];
-
 // --- Yandex & Deezer Genre Tables ---
 const CALM_GENRES: &[&str] = &[
     "ambient",
@@ -413,8 +346,8 @@ impl Default for WaveSources {
         Self {
             yandex: true,
             ytmusic: true,
-            deezer: true,
-            musicmap: true,
+            deezer: false,
+            musicmap: false,
         }
     }
 }
@@ -436,8 +369,8 @@ impl WaveSources {
                         v.get("yandex").and_then(|x| x.as_bool()).unwrap_or(true)
                     },
                     ytmusic: v.get("ytmusic").and_then(|x| x.as_bool()).unwrap_or(true),
-                    deezer: v.get("deezer").and_then(|x| x.as_bool()).unwrap_or(true),
-                    musicmap: v.get("musicmap").and_then(|x| x.as_bool()).unwrap_or(true),
+                    deezer: false,
+                    musicmap: false,
                 };
                 if !s.any_enabled() {
                     s.yandex = true;
@@ -460,8 +393,8 @@ impl WaveSources {
         let mut s = Self {
             yandex: has_yandex || (has_legacy && !has_yandex),
             ytmusic: set.contains("ytmusic"),
-            deezer: set.contains("deezer"),
-            musicmap: set.contains("musicmap"),
+            deezer: false,
+            musicmap: false,
         };
         if !s.any_enabled() {
             s.yandex = true;
@@ -617,7 +550,6 @@ struct Candidate {
     reason: String,
     is_familiar_artist: bool,
     is_heard_track: bool,
-    popularity: i64,
     genre: String,
     loudness_lufs: Option<f64>,
     has_lyrics: Option<bool>,
@@ -732,24 +664,104 @@ fn is_russian_track(track: &Track, catalog: &CatalogService) -> bool {
     if !meta_genre.is_empty() && is_ru_genre(&meta_genre) {
         return true;
     }
-    let artist_genres = catalog.get_artist_genres(track.artist_id);
-    if artist_genres.iter().any(|g| is_ru_genre(g)) {
-        return true;
-    }
-    if !meta_genre.is_empty()
-        && is_foreign_genre(&meta_genre)
-        && !has_cyrillic(&track.title)
-        && !has_cyrillic(&track.artist)
-    {
+
+    if is_foreign_genre(&meta_genre) {
         return false;
     }
-    has_cyrillic(&track.title)
-        || has_cyrillic(&track.artist)
-        || catalog.is_known_ru_artist(track.artist_id)
-        || track
-            .contributors
-            .iter()
-            .any(|c| has_cyrillic(&c.name) || catalog.is_known_ru_artist(c.id))
+    if has_cyrillic(&track.title) {
+        return true;
+    }
+    // Artist-level hints are a last resort for short titles such as a Latin alias.
+    track.title.split_whitespace().count() <= 1
+        && catalog.get_artist_genres(track.artist_id).iter().any(|g| is_ru_genre(g))
+}
+
+fn vocal_language(track: &Track, catalog: &CatalogService) -> Option<bool> {
+    if EXPLICIT_INST_RE.is_match(&track.title) { return None; }
+    let meta = catalog.get_track_meta(&track.id);
+    if let Some(code) = meta.as_ref().and_then(|m| m.language.as_deref()) {
+        return match code.split(['-', '_']).next()? {
+            "ru" | "rus" => Some(true),
+            "en" | "eng" | "es" | "de" | "fr" | "it" | "ja" | "ko" | "pl" | "pt"
+            | "uk" | "zh" | "tr" | "ar" | "hi" | "nl" | "sv" | "fi" => Some(false),
+            _ => None,
+        };
+    }
+    let title = track.title.to_lowercase();
+    let words: Vec<_> = title.split(|c: char| !c.is_alphabetic()).filter(|w| !w.is_empty()).collect();
+    let russian = words.iter().any(|w| matches!(*w, "я"|"мне"|"мы"|"тебя"|"ты"|"это"|"моя"|"моё"|"твой"|"меня"|"только"|"если"|"как"|"когда"));
+    let english = words.iter().any(|w| matches!(*w, "the"|"my"|"you"|"your"|"for"|"with"|"are"|"this"|"that"|"don't"|"love"|"me"|"and"|"what"|"when"|"from"));
+    if english && russian || words.iter().any(|w| w.contains(['і','ї','є','ґ','ў'])) { return None; }
+    let genre = meta.as_ref().map(|m| m.genre.as_str()).unwrap_or("");
+    if has_cyrillic(&title) && !english && (is_ru_genre(genre) || russian && words.len() >= 2) {
+        return Some(true);
+    }
+    if !has_cyrillic(&title) && !is_ru_genre(genre) && (is_foreign_genre(genre)
+        || english && words.len() >= 2) { return Some(false); }
+    None
+}
+
+// Compare completed and skipped tracks in the same context. A single skip carries no
+// group penalty. The latest observation for each track replaces previous reactions.
+#[derive(Default)]
+struct SessionTaste {
+    languages: HashMap<bool, [usize; 2]>,
+    familiarity: HashMap<(Option<bool>, bool), [usize; 2]>,
+    genres: HashMap<String, [usize; 2]>,
+}
+
+impl SessionTaste {
+    fn learn(rows: Vec<(Track, String, bool)>, catalog: &CatalogService) -> Self {
+        let mut taste = Self::default();
+        let mut seen = HashSet::new();
+        for (track, outcome, familiar) in rows {
+            if !seen.insert(track.id.clone()) { continue; }
+            let index = match outcome.as_str() {
+                "completed" | "played" => 1,
+                "early_skip" | "mid_skip" => 0,
+                _ => continue,
+            };
+            let lang = vocal_language(&track, catalog);
+            if let Some(language) = lang {
+                taste.languages.entry(language).or_default()[index] += 1;
+            }
+            taste.familiarity.entry((lang, familiar)).or_default()[index] += 1;
+            if let Some(meta) = catalog.get_track_meta(&track.id).filter(|m| !m.genre.is_empty()) {
+                taste.genres.entry(meta.genre).or_default()[index] += 1;
+            }
+            if seen.len() >= 12 { break; }
+        }
+        taste
+    }
+
+    fn preference(a: Option<&[usize; 2]>, b: Option<&[usize; 2]>) -> f64 {
+        let (Some([skip, good]), Some([other_skip, other_good])) = (a, b) else { return 0.0 };
+        if skip + good < 2 || other_skip + other_good < 2 { return 0.0; }
+        let rate = |s: usize, g: usize| (g + 1) as f64 / (s + g + 2) as f64;
+        3.0 * (rate(*skip, *good) - rate(*other_skip, *other_good))
+    }
+
+    fn adjustment(&self, c: &Candidate, catalog: &CatalogService, language: &str, character: &str) -> f64 {
+        let lang = vocal_language(&c.track, catalog);
+        let mut score = 0.0;
+        if let Some(counts) = self.genres.get(&c.genre) {
+            let [skips, good] = *counts;
+            if skips + good >= 2 {
+                score += 1.8 * (good as f64 - skips as f64) / (skips + good + 2) as f64;
+            }
+        }
+        if language == "any" {
+            if let Some(l) = lang {
+                score += Self::preference(self.languages.get(&l), self.languages.get(&!l));
+            }
+        }
+        if !matches!(character, "discovery" | "familiar") {
+            let familiar = c.is_familiar_artist;
+            score += Self::preference(self.familiarity.get(&(lang, familiar)),
+                self.familiarity.get(&(lang, !familiar)));
+        }
+        score.clamp(-2.5, 2.5)
+    }
 }
 
 fn is_instrumental_track(
@@ -837,12 +849,11 @@ fn collect_effective_genres(
     out
 }
 
-/// Real mood scoring using Yandex genres + r128 loudness (LUFS) + Deezer BPM/gain + title hints,
-/// with hard mismatch vetoes so wrong genres never leak into mood presets.
+/// Use genre, measured tempo and playlist context. Mastering levels are not tempo.
 fn score_mood(
     track: &Track,
     cand_genre: &str,
-    loudness_lufs: Option<f64>,
+    _loudness_lufs: Option<f64>,
     has_lyrics: Option<bool>,
     feat: Option<&TrackFeatures>,
     mood: &str,
@@ -852,9 +863,8 @@ fn score_mood(
     if mood == "any" {
         return 0.0;
     }
-    let title_lower = track.title.to_lowercase();
     let bpm = feat.map(|f| f.bpm).unwrap_or(0.0);
-    let gain = feat.map(|f| f.gain).unwrap_or(0.0);
+
     let genres = collect_effective_genres(track, cand_genre, feat, catalog);
 
     let mut vetoed = false;
@@ -880,34 +890,6 @@ fn score_mood(
                     sc -= 2.2;
                 }
             }
-            if let Some(lufs) = loudness_lufs {
-                if lufs <= -10.5 {
-                    sc += 2.0;
-                } else if lufs <= -8.5 {
-                    sc += 0.6;
-                } else if lufs > -6.2 {
-                    sc -= 7.5;
-                    vetoed = true;
-                } else if lufs > -7.2 {
-                    sc -= 1.8;
-                }
-            }
-            if gain != 0.0 {
-                if gain >= -7.5 {
-                    sc += 1.5;
-                } else if gain <= -12.0 {
-                    sc -= 7.5;
-                    vetoed = true;
-                } else if gain <= -10.5 {
-                    sc -= 1.6;
-                }
-            }
-            if CALM_TITLE_HINTS.iter().any(|h| title_lower.contains(h)) {
-                sc += 1.8;
-            }
-            if track.duration_sec >= 200.0 && track.duration_sec <= 420.0 {
-                sc += 0.35;
-            }
             sc
         }
         "sad" => {
@@ -931,33 +913,6 @@ fn score_mood(
                     sc -= 2.0;
                 }
             }
-            if let Some(lufs) = loudness_lufs {
-                if lufs <= -9.5 {
-                    sc += 2.0;
-                } else if lufs > -6.0 {
-                    sc -= 7.5;
-                    vetoed = true;
-                } else if lufs > -7.0 {
-                    sc -= 1.5;
-                }
-            }
-            if gain != 0.0 {
-                if gain >= -8.0 {
-                    sc += 1.2;
-                } else if gain <= -12.0 {
-                    sc -= 6.5;
-                    vetoed = true;
-                }
-            }
-            if SAD_TITLE_HINTS.iter().any(|h| title_lower.contains(h)) {
-                sc += 2.4;
-            }
-            if CALM_TITLE_HINTS.iter().any(|h| title_lower.contains(h)) {
-                sc += 0.8;
-            }
-            if track.duration_sec >= 180.0 && track.duration_sec <= 380.0 {
-                sc += 0.3;
-            }
             sc
         }
         "energetic" => {
@@ -978,29 +933,6 @@ fn score_mood(
                     sc -= 8.0;
                     vetoed = true;
                 }
-            }
-            if let Some(lufs) = loudness_lufs {
-                if lufs >= -8.0 {
-                    sc += 1.8;
-                } else if lufs < -12.5 {
-                    sc -= 7.5;
-                    vetoed = true;
-                } else if lufs < -10.8 {
-                    sc -= 2.0;
-                }
-            }
-            if gain != 0.0 {
-                if gain <= -9.2 {
-                    sc += 1.4;
-                } else if gain >= -5.2 {
-                    sc -= 7.5;
-                    vetoed = true;
-                }
-            }
-            if CALM_TITLE_HINTS.iter().any(|h| title_lower.contains(h))
-                || SAD_TITLE_HINTS.iter().any(|h| title_lower.contains(h))
-            {
-                sc -= 2.4;
             }
             sc
         }
@@ -1027,11 +959,8 @@ fn score_mood(
             } else if !track.is_explicit {
                 sc += 0.4;
             }
-            if has_lyrics == Some(false) || INSTRUMENTAL_RE.is_match(&track.title) {
+            if EXPLICIT_INST_RE.is_match(&track.title) && has_lyrics != Some(true) {
                 sc += 1.5;
-            }
-            if CALM_TITLE_HINTS.iter().any(|h| title_lower.contains(h)) {
-                sc += 0.9;
             }
             sc
         }
@@ -1051,20 +980,6 @@ fn score_mood(
                     sc -= 7.5;
                     vetoed = true;
                 }
-            }
-            if let Some(lufs) = loudness_lufs {
-                if (-12.5..=-6.5).contains(&lufs) {
-                    sc += 0.9;
-                }
-            }
-            if gain != 0.0 && (-10.8..=-5.0).contains(&gain) {
-                sc += 0.8;
-            }
-            if !track.is_explicit {
-                sc += 0.5;
-            }
-            if WORK_TITLE_HINTS.iter().any(|h| title_lower.contains(h)) {
-                sc += 1.6;
             }
             sc
         }
@@ -1582,7 +1497,7 @@ async fn fetch_yandex_track_similar(
 }
 
 /// Source 1c: Fetch curated Yandex Music playlists matching search queries (used for mood, language, instrumental).
-async fn fetch_yandex_curated_playlists(
+pub(crate) async fn fetch_yandex_curated_playlists(
     catalog: &CatalogService,
     db: &MusicDb,
     cache_key: &str,
@@ -1801,12 +1716,6 @@ async fn fetch_ytmusic_signals(
     }
     let cached_nbrs =
         db.get_cached_graph_neighbors_by_source(seed.id, "v2_ytmusic", GRAPH_CACHE_TTL_MS);
-    let radio_key = format!("v2:ytmusic:artist:{}", seed.id);
-    let cached_tracks = db.get_wave_radio_cache(&radio_key, RADIO_CACHE_TTL_MS);
-    if !cached_nbrs.is_empty() && cached_tracks.is_some() {
-        return (cached_nbrs, cached_tracks.unwrap_or_default());
-    }
-
     let client = catalog.http_client();
     let search_body = json!({
         "context": ytmusic_context(),
@@ -1822,13 +1731,13 @@ async fn fetch_ytmusic_signals(
         .send()
         .await
     else {
-        return (cached_nbrs, cached_tracks.unwrap_or_default());
+        return (cached_nbrs, vec![]);
     };
     if !resp.status().is_success() {
-        return (cached_nbrs, cached_tracks.unwrap_or_default());
+        return (cached_nbrs, vec![]);
     }
     let Ok(search_json) = resp.json::<Value>().await else {
-        return (cached_nbrs, cached_tracks.unwrap_or_default());
+        return (cached_nbrs, vec![]);
     };
 
     let want_key = artist_key(&seed.name);
@@ -1881,13 +1790,9 @@ async fn fetch_ytmusic_signals(
         }
     }
 
-    let need_tracks = cached_tracks.is_none();
     let need_nbrs = cached_nbrs.is_empty();
 
     let radio_fut = async {
-        if !need_tracks {
-            return cached_tracks.unwrap_or_default();
-        }
         let Some(vid) = video_id else {
             return vec![];
         };
@@ -1925,9 +1830,6 @@ async fn fetch_ytmusic_signals(
         .into_iter()
         .flatten()
         .collect();
-        if !mapped.is_empty() {
-            db.save_wave_radio_cache(&radio_key, "ytmusic", &mapped);
-        }
         mapped
     };
 
@@ -2107,7 +2009,7 @@ async fn fetch_musicmap_neighbors(
 }
 
 /// Select a diverse, non-repeating wave queue using stochastic Gumbel-top-k,
-/// strict language/instrumental enforcement across ALL passes, and explicit character budgets.
+/// with the same eligibility rules in both artist-spacing passes.
 #[allow(clippy::too_many_arguments)]
 fn select_diverse_wave(
     candidates: Vec<Candidate>,
@@ -2123,7 +2025,10 @@ fn select_diverse_wave(
     user_genres: &HashSet<String>,
     catalog: &CatalogService,
 ) -> Vec<(Track, String)> {
+    #[cfg(not(test))]
     let mut rng = rand::thread_rng();
+    #[cfg(test)]
+    let mut rng = <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(111);
 
     // Lower temperature when mood or instrumental preset is active so preset scoring dominates
     let temp = if mood != "any" || language == "instrumental" {
@@ -2139,28 +2044,12 @@ fn select_diverse_wave(
     struct Scored {
         cand: Candidate,
         score: f64,
-        is_familiar_slot: bool,
     }
 
     let mut scored: Vec<Scored> = candidates
         .into_iter()
-        .filter(|cand| {
-            // Strict language / instrumental gate BEFORE scoring so Pass 2 can NEVER leak wrong tracks
-            if language == "any" {
-                return true;
-            }
-            if language == "instrumental" {
-                let feat = features_map.get(&cand.track.id);
-                return is_instrumental_track(&cand.track, feat, instrumental_ids, catalog);
-            }
-            let is_ru = is_russian_track(&cand.track, catalog);
-            if language == "ru" {
-                is_ru
-            } else {
-                !is_ru
-            }
-        })
-        .map(|cand| {
+        .filter(|cand| candidate_matches_language(cand, language, features_map, instrumental_ids, catalog))
+        .filter_map(|cand| {
             let feat = features_map.get(&cand.track.id);
             let is_curated_mood = cand.source_kind == "mood_curated" || cand.source_kind == "instrumental";
             let m_score = score_mood(
@@ -2173,18 +2062,13 @@ fn select_diverse_wave(
                 is_curated_mood,
                 catalog,
             );
-            let l_score = score_language(&cand.track, language, feat, instrumental_ids, catalog);
+            if m_score <= -4.0 { return None; }
+            // Strict language has already been checked. Artist hints cannot overrule it.
+            let l_score = if language == "instrumental" {
+                score_language(&cand.track, language, feat, instrumental_ids, catalog)
+            } else { 0.0 };
 
             let consensus_bonus = (cand.sources.len().saturating_sub(1) as f64) * 1.45;
-
-            // Popularity / quality prior: recognizable tracks beat obscure zero-like uploads
-            let pop_prior = if cand.popularity > 0 {
-                ((1.0 + cand.popularity as f64).log10() * 0.45).clamp(0.0, 2.2)
-            } else if !cand.is_familiar_artist && cand.source_kind != "mood_curated" && cand.source_kind != "instrumental" {
-                -0.8
-            } else {
-                0.0
-            };
 
             // Genre coherence when mood == "any"
             let coherence_bonus = if mood == "any" && !user_genres.is_empty() {
@@ -2242,13 +2126,8 @@ fn select_diverse_wave(
             let u: f64 = rng.gen_range(0.001..0.999);
             let gumbel = -(-u.ln()).ln() * temp;
 
-            let is_familiar_slot = cand.is_familiar_artist
-                || cand.is_heard_track
-                || cand.source_kind == "forgotten";
-
             let total = cand.base_score
                 + consensus_bonus
-                + pop_prior
                 + coherence_bonus
                 + m_score
                 + l_score
@@ -2256,41 +2135,22 @@ fn select_diverse_wave(
                 + fatigue_pen
                 + session_adj
                 + gumbel;
-            Scored {
-                cand,
-                score: total,
-                is_familiar_slot,
-            }
+            Some(Scored { cand, score: total })
         })
         .collect();
 
     scored.sort_by(|a, b| b.score.total_cmp(&a.score));
 
-    let (min_artist_gap, max_per_artist, familiar_budget, discovery_budget) = match character {
-        "familiar" => (
-            3usize,
-            3usize,
-            ((target_len as f64) * 0.80).round() as usize,
-            target_len,
-        ),
-        "discovery" => (5usize, 2usize, 0usize, target_len),
-        _ => (
-            4usize,
-            2usize,
-            ((target_len as f64) * 0.45).round() as usize,
-            ((target_len as f64) * 0.55).ceil() as usize,
-        ),
+    let (min_artist_gap, max_per_artist) = match character {
+        "familiar" => (3usize, 3usize),
+        "discovery" => (5, 2),
+        _ => (4, 2),
     };
 
     let mut chosen: Vec<(Track, String)> = Vec::with_capacity(target_len);
     let mut artist_counts: HashMap<i64, usize> = HashMap::new();
     let mut artist_last_pos: HashMap<i64, usize> = HashMap::new();
     let mut used_idx: HashSet<usize> = HashSet::new();
-    let mut familiar_picked = 0usize;
-    let mut discovery_picked = 0usize;
-
-    // Pass 1: enforce artist gap, artist cap, AND character slot budgets.
-    // Pass 2: relax artist gap/cap/slot budgets, while STRICTLY preserving the language/instrumental filter above!
     for strict_pass in [true, false] {
         if chosen.len() >= target_len {
             break;
@@ -2307,14 +2167,6 @@ fn select_diverse_wave(
             for (i, item) in scored.iter().enumerate() {
                 if used_idx.contains(&i) {
                     continue;
-                }
-                if strict_pass {
-                    if item.is_familiar_slot && familiar_picked >= familiar_budget {
-                        continue;
-                    }
-                    if !item.is_familiar_slot && discovery_picked >= discovery_budget {
-                        continue;
-                    }
                 }
                 let aid = item.cand.track.artist_id;
                 if aid > 0 {
@@ -2335,11 +2187,6 @@ fn select_diverse_wave(
                 break;
             };
             used_idx.insert(i);
-            if scored[i].is_familiar_slot {
-                familiar_picked += 1;
-            } else {
-                discovery_picked += 1;
-            }
             let aid = scored[i].cand.track.artist_id;
             if aid > 0 {
                 *artist_counts.entry(aid).or_insert(0) += 1;
@@ -2359,11 +2206,22 @@ fn candidate_matches_language(
     instrumental_ids: &HashSet<String>,
     catalog: &CatalogService,
 ) -> bool {
+    let explicit = EXPLICIT_INST_RE.is_match(&c.track.title)
+        || c.track.title.to_lowercase().contains("piano solo");
+    let instrumental = instrumental_ids.contains(&c.track.id) || explicit
+        || catalog.get_track_meta(&c.track.id).is_some_and(|m|
+            m.language.as_deref() == Some("instrumental") || m.genre == "instrumental");
+    if matches!(language, "ru" | "foreign") && instrumental
+    {
+        return false;
+    }
     match language {
-        "ru" => is_russian_track(&c.track, catalog),
-        "foreign" => !is_russian_track(&c.track, catalog),
+        "ru" => vocal_language(&c.track, catalog) == Some(true),
+        "foreign" => vocal_language(&c.track, catalog) == Some(false),
         "instrumental" => {
-            is_instrumental_track(&c.track, features_map.get(&c.track.id), instrumental_ids, catalog)
+            instrumental || (c.has_lyrics != Some(true)
+                && features_map.get(&c.track.id).is_some_and(|f|
+                    f.tags.iter().any(|tag| tag.eq_ignore_ascii_case("instrumental"))))
         }
         _ => true,
     }
@@ -2409,18 +2267,12 @@ pub async fn generate_personal_wave(
         }
     }
 
-    let recently_served = catalog.get_recently_served_wave_ids();
+    let skipped = db.session_skips(&params.session_id, now_ms() - 30 * 60 * 1000);
     let mut hard_exclude: HashSet<String> = HashSet::new();
     for id in &params.exclude_ids {
         hard_exclude.insert(id.clone());
     }
     for id in &profile.disliked_track_ids {
-        hard_exclude.insert(id.clone());
-    }
-    for id in &profile.wave_skipped_track_ids {
-        hard_exclude.insert(id.clone());
-    }
-    for id in &recently_served {
         hard_exclude.insert(id.clone());
     }
 
@@ -2497,42 +2349,8 @@ pub async fn generate_personal_wave(
         }
     }
 
-    // Language-aware seed filtering/prioritization
-    let seed_pool: Vec<SeedArtist> = if params.seed_artist_id.is_some() {
-        base_seeds.clone()
-    } else if params.language == "ru" {
-        let ru_only: Vec<SeedArtist> = base_seeds
-            .iter()
-            .filter(|s| {
-                has_cyrillic(&s.name)
-                    || catalog.is_known_ru_artist(s.id)
-                    || catalog.get_artist_genres(s.id).iter().any(|g| is_ru_genre(g))
-            })
-            .cloned()
-            .collect();
-        if ru_only.len() >= 3 {
-            ru_only
-        } else {
-            base_seeds.clone()
-        }
-    } else if params.language == "foreign" {
-        let fg_only: Vec<SeedArtist> = base_seeds
-            .iter()
-            .filter(|s| {
-                !has_cyrillic(&s.name)
-                    && !catalog.is_known_ru_artist(s.id)
-                    && !catalog.get_artist_genres(s.id).iter().any(|g| is_ru_genre(g))
-            })
-            .cloned()
-            .collect();
-        if fg_only.len() >= 3 {
-            fg_only
-        } else {
-            base_seeds.clone()
-        }
-    } else {
-        base_seeds.clone()
-    };
+    // A bilingual artist can supply songs in either language. Filter individual recordings.
+    let seed_pool = base_seeds.clone();
 
     let is_personalized = !base_seeds.is_empty();
     let seed_id_set: HashSet<i64> = base_seeds.iter().map(|a| a.id).collect();
@@ -2596,10 +2414,10 @@ pub async fn generate_personal_wave(
                     {
                         continue;
                     }
-                    if params.language == "ru" && !is_russian_track(&t, catalog) {
+                    if params.language == "ru" && vocal_language(&t, catalog) != Some(true) {
                         continue;
                     }
-                    if params.language == "foreign" && is_russian_track(&t, catalog) {
+                    if params.language == "foreign" && vocal_language(&t, catalog) != Some(false) {
                         continue;
                     }
                     cold.push(SeedArtist {
@@ -2682,28 +2500,28 @@ pub async fn generate_personal_wave(
         if hard_exclude.contains(&track.id)
             || disliked_tracks.contains(track.id.as_str())
             || disliked_artists.contains(&track.artist_id)
+            || track.contributors.iter().any(|a| disliked_artists.contains(&a.id))
         {
             return;
         }
-        if wave_cooldown_set.contains(track.id.as_str())
+        if skipped.contains(&track.id) || wave_cooldown_set.contains(track.id.as_str())
             || recent_history_set.contains(track.id.as_str())
         {
             return;
         }
         let meta = catalog.get_track_meta(&track.id);
-        let (genre, popularity, loudness_lufs, has_lyrics) = if let Some(ref m) = meta {
+        let (genre, loudness_lufs, has_lyrics) = if let Some(ref m) = meta {
             if !m.available || is_non_music_genre(&m.genre) {
                 return;
             }
-            (m.genre.clone(), m.likes_count * 10, m.loudness_lufs, m.has_lyrics)
+            (m.genre.clone(), m.loudness_lufs, m.has_lyrics)
         } else {
-            (String::new(), 0, None, None)
+            (String::new(), None, None)
         };
 
         let is_heard =
             heard_set.contains(track.id.as_str()) || liked_set.contains(track.id.as_str());
-        if params.character == "discovery"
-            && (is_heard || top_seed_set.contains(&track.artist_id))
+        if params.character == "discovery" && is_heard
         {
             return;
         }
@@ -2734,9 +2552,6 @@ pub async fn generate_personal_wave(
             }
             if base_score > ex.base_score {
                 ex.base_score = base_score;
-            }
-            if ex.popularity == 0 && popularity > 0 {
-                ex.popularity = popularity;
             }
             if ex.genre.is_empty() && !genre.is_empty() {
                 ex.genre = genre;
@@ -2769,7 +2584,6 @@ pub async fn generate_personal_wave(
             reason,
             is_familiar_artist,
             is_heard_track: is_heard,
-            popularity,
             genre,
             loudness_lufs,
             has_lyrics,
@@ -2811,15 +2625,16 @@ pub async fn generate_personal_wave(
             vec![]
         };
 
-        // Pick up to 4 liked/recent `ym:` tracks for high-precision `/tracks/{id}/similar`
+        // Distinct anchors only. A favorite can also be in recent history.
+        let mut seen_seeds = HashSet::new();
         let ym_similar_track_ids: Vec<i64> = if src.yandex {
             profile
                 .liked_track_ids
                 .iter()
                 .chain(profile.recent_track_ids.iter())
                 .filter_map(|id| id.strip_prefix("ym:")?.parse::<i64>().ok())
-                .filter(|&n| n > 0)
-                .take(5)
+                .filter(|&n| n > 0 && seen_seeds.insert(n))
+                .take(10)
                 .collect()
         } else {
             vec![]
@@ -2878,9 +2693,14 @@ pub async fn generate_personal_wave(
                     fetch_yandex_artist_signals(catalog, db, s.id, *ym_raw).await;
                 (s.clone(), nbrs, pops)
             })),
-            futures_util::future::join_all(ym_similar_track_ids.iter().map(|&tid| async move {
-                fetch_yandex_track_similar(catalog, db, tid).await
-            })),
+            async {
+                let mut results = Vec::new();
+                for batch in ym_similar_track_ids.chunks(4) {
+                    results.extend(futures_util::future::join_all(batch.iter()
+                        .map(|&tid| fetch_yandex_track_similar(catalog, db, tid))).await);
+                }
+                results
+            },
             async {
                 if curated_queries.is_empty() {
                     vec![]
@@ -3015,19 +2835,7 @@ pub async fn generate_personal_wave(
                 })
                 .collect();
 
-        let two_hop_anchors: Vec<(i64, String)> = if params.character == "discovery" && src.yandex {
-            ranked_neighbors
-                .iter()
-                .filter(|n| decode_ym_id(n.artist_id).is_some())
-                .take(2)
-                .map(|n| (n.artist_id, n.name.clone()))
-                .collect()
-        } else {
-            vec![]
-        };
-
-        let (neighbor_tops, two_hop_briefs) = tokio::join!(
-            futures_util::future::join_all(chosen_neighbors.iter().map(
+        let neighbor_tops = futures_util::future::join_all(chosen_neighbors.iter().map(
                 |(aid, aname, overlap, srcs, via)| async move {
                     if let Some(ym_raw) = decode_ym_id(*aid) {
                         let (_, pops) = fetch_yandex_artist_signals(catalog, db, *aid, ym_raw).await;
@@ -3042,50 +2850,7 @@ pub async fn generate_personal_wave(
                         (*aid, aname.clone(), *overlap, srcs.clone(), via.clone(), tracks)
                     }
                 }
-            )),
-            futures_util::future::join_all(two_hop_anchors.iter().map(|(aid, aname)| async move {
-                let Some(ym_raw) = decode_ym_id(*aid) else {
-                    return (aname.clone(), vec![]);
-                };
-                let (nbrs, _) = fetch_yandex_artist_signals(catalog, db, *aid, ym_raw).await;
-                (aname.clone(), nbrs)
-            }))
-        );
-
-        let mut hop2_pick: Vec<(i64, String)> = Vec::new();
-        let chosen_1hop_set: HashSet<i64> = chosen_neighbors.iter().map(|(id, ..)| *id).collect();
-        for (via_name, nbrs) in two_hop_briefs {
-            // Take top-weighted 2-hop neighbors (never randomly shuffled obscure ones!)
-            let mut sorted_nbrs = nbrs;
-            sorted_nbrs.sort_by(|a, b| b.weight.total_cmp(&a.weight));
-            for n in sorted_nbrs {
-                if decode_ym_id(n.artist_id).is_some()
-                    && !familiar_artist_ids.contains(&n.artist_id)
-                    && !chosen_1hop_set.contains(&n.artist_id)
-                    && !disliked_artists.contains(&n.artist_id)
-                    && !hop2_pick.iter().any(|(id, _)| *id == n.artist_id)
-                {
-                    hop2_pick.push((n.artist_id, via_name.clone()));
-                    if hop2_pick.len() >= 3 {
-                        break;
-                    }
-                }
-            }
-            if hop2_pick.len() >= 3 {
-                break;
-            }
-        }
-
-        let hop2_tops = futures_util::future::join_all(hop2_pick.into_iter().map(
-            |(aid, via_name)| async move {
-                let Some(ym_raw) = decode_ym_id(aid) else {
-                    return (via_name, vec![]);
-                };
-                let (_, pops) = fetch_yandex_artist_signals(catalog, db, aid, ym_raw).await;
-                (via_name, pops)
-            },
-        ))
-        .await;
+            )).await;
 
         // 1. Forgotten favorites (skipped in discovery)
         if params.character != "discovery" {
@@ -3250,17 +3015,6 @@ pub async fn generate_personal_wave(
             tracks.shuffle(&mut rand::thread_rng());
             let overlap_boost = (overlap as f64).min(4.0) * 0.65;
             for t in tracks.into_iter().take(8) {
-                    if params.language == "foreign"
-                        && !is_foreign_genre(
-                            &catalog
-                                .get_track_meta(&t.id)
-                                .map(|m| m.genre)
-                                .unwrap_or_default(),
-                        )
-                        && (has_cyrillic(&via_seed) || catalog.is_known_ru_artist(t.artist_id))
-                    {
-                        continue;
-                    }
                 push_candidate(
                     &mut raw_candidates,
                     &mut idx_by_id,
@@ -3275,34 +3029,11 @@ pub async fn generate_personal_wave(
             }
         }
 
-        // 8. 2-hop Discovery Neighbors
-        for (via_name, list) in hop2_tops {
-            let reason = if via_name.is_empty() {
-                "Свежее открытие".to_string()
-            } else {
-                format!("Открытие через {via_name}")
-            };
-            let mut tracks = list;
-            tracks.shuffle(&mut rand::thread_rng());
-            for t in tracks.into_iter().take(6) {
-                push_candidate(
-                    &mut raw_candidates,
-                    &mut idx_by_id,
-                    &mut idx_by_isrc,
-                    &mut idx_by_sig,
-                    t,
-                    2.0,
-                    "related_2hop",
-                    &["yandex"],
-                    reason.clone(),
-                );
-            }
-        }
     }
 
-    // --- Stage 3: Audio Feature Enrichment (BPM / Gain from Deezer) when mood != "any" ---
+    // Use locally available analysis only.
     let candidate_ids: Vec<String> = raw_candidates.iter().map(|c| c.track.id.clone()).collect();
-    let instrumental_ids = if allow_instrumental {
+    let instrumental_ids = if params.language != "any" {
         db.get_instrumental_track_ids(&candidate_ids)
     } else {
         HashSet::new()
@@ -3312,44 +3043,6 @@ pub async fn generate_personal_wave(
     if params.mood != "any" && !raw_candidates.is_empty() {
         features_map = db.get_track_features_batch(&candidate_ids);
 
-        let to_enrich: Vec<Track> = raw_candidates
-            .iter()
-            .filter(|c| c.track.deezer_id > 0 && !features_map.contains_key(&c.track.id))
-            .take(40)
-            .map(|c| c.track.clone())
-            .collect();
-
-        if !to_enrich.is_empty() {
-            let enriched = futures_util::future::join_all(to_enrich.into_iter().map(|t| async move {
-                let raw = catalog
-                    .fetch_deezer(format!("/track/{}", t.deezer_id))
-                    .await
-                    .ok()?;
-                let bpm = raw.get("bpm").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                let gain = raw.get("gain").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                let rank = raw.get("rank").and_then(|v| v.as_i64()).unwrap_or(0);
-                let release_year = raw
-                    .get("release_date")
-                    .and_then(|v| v.as_str())
-                    .and_then(|s| s.get(0..4))
-                    .and_then(|y| y.parse::<i64>().ok())
-                    .unwrap_or(0);
-                Some(TrackFeatures {
-                    track_id: t.id,
-                    bpm,
-                    gain,
-                    release_year,
-                    rank,
-                    tags: vec![],
-                })
-            }))
-            .await;
-
-            for feat in enriched.into_iter().flatten() {
-                db.save_track_features(&feat);
-                features_map.insert(feat.track_id.clone(), feat);
-            }
-        }
     }
 
     // --- Replenishment pass if strict language/instrumental pool < 16 ---
@@ -3360,7 +3053,7 @@ pub async fn generate_personal_wave(
         })
         .count();
 
-    if strict_count < 16 {
+    if strict_count < 16 && params.sources.yandex {
         if allow_instrumental {
             let extra = fetch_yandex_curated_playlists(
                 catalog,
@@ -3384,37 +3077,17 @@ pub async fn generate_personal_wave(
                     "Инструментальная музыка".into(),
                 );
             }
-        } else if let Ok(chart) = catalog.fetch_yandex("/landing3/chart").await {
-            if let Some(arr) = chart
-                .pointer("/result/chart/tracks")
-                .and_then(|v| v.as_array())
-            {
-                let mut tracks: Vec<Track> = arr
-                    .iter()
-                    .map(|item| catalog.normalize_yandex_track(item.get("track").unwrap_or(item)))
-                    .collect();
-                tracks.shuffle(&mut rand::thread_rng());
-                for t in tracks {
-                    push_candidate(
-                        &mut raw_candidates,
-                        &mut idx_by_id,
-                        &mut idx_by_isrc,
-                        &mut idx_by_sig,
-                        t,
-                        1.1,
-                        "mood_curated",
-                        &["yandex"],
-                        "Популярное сейчас".into(),
-                    );
-                }
-            }
         }
     }
 
+    let taste = SessionTaste::learn(db.wave_reactions(&params.session_id, now_ms() - 30 * 60 * 1000), catalog);
+    for candidate in &mut raw_candidates {
+        candidate.base_score += taste.adjustment(candidate, catalog, &params.language, &params.character);
+    }
     // --- Stage 4: Diverse Stochastic Selection (STRICT language/instrumental across all passes) ---
     let selected = select_diverse_wave(
         raw_candidates,
-        24,
+        12,
         &params.character,
         &params.mood,
         &params.language,
@@ -3427,10 +3100,7 @@ pub async fn generate_personal_wave(
         catalog,
     );
 
-    let selected_tracks: Vec<Track> = selected.iter().map(|(t, _)| t.clone()).collect();
-    let served_ids: Vec<String> = selected_tracks.iter().map(|t| t.id.clone()).collect();
-    catalog.remember_served_wave_ids(&served_ids);
-    db.record_wave_served(&selected_tracks, &params.mood, &params.session_id);
+    // The client sends queue exclusions. Only real playback enters listening history.
 
     let tracks_json: Vec<Value> = selected
         .into_iter()
@@ -3592,6 +3262,50 @@ pub async fn get_artist_suggestions(
 mod tests {
     use super::*;
 
+    // Offline selector replay. No user DB, cloud or external requests.
+    #[test]
+    fn replay_wave_profiles() {
+        let catalog = CatalogService::new(reqwest::Client::new());
+        for (profile, character, mood, language, genre) in [
+            ("rap", "any", "any", "ru", "rusrap"),
+            ("indie", "any", "calm", "any", "indie"),
+            ("mixed", "any", "any", "any", "rock"),
+            ("discovery", "discovery", "any", "any", "rock"),
+            ("familiar", "familiar", "any", "any", "rock"),
+            ("foreign", "any", "any", "foreign", "pop"),
+            ("instrumental", "any", "any", "instrumental", "classical"),
+        ] {
+            let pool = (1..=48).map(|i| {
+                let name = format!("Artist {}", i % 16);
+                // The artificial titles have no semantic language evidence.
+                catalog.normalize_yandex_track(&json!({"id":i, "language": match i % 4 {
+                    0 => "ru", 1 => "instrumental", _ => "en"
+                }}));
+                let title = match i % 4 {
+                    0 => format!("Запись {i}"),
+                    1 => format!("Song {i} (Instrumental)"),
+                    _ => format!("Track {i}"),
+                };
+                Candidate {
+                    track: mk_track(&format!("ym:{i}"), encode_ym_id(100+i%16), &name, &title),
+                    base_score: if i % 5 == 0 { 4.0 } else { 3.0 },
+                    source_kind: "yandex", sources: HashSet::from(["yandex"]),
+                    reason: "fixture".into(), is_familiar_artist: i%16 < 8,
+                    is_heard_track: i%16 < 4 && i < 32,
+                    genre: genre.into(), loudness_lufs: None, has_lyrics: None,
+                }
+            }).collect();
+            let result = select_diverse_wave(pool, 12, character, mood, language,
+                &HashMap::new(), &HashSet::new(), &HashMap::new(), &HashSet::new(),
+                &HashSet::new(), &HashSet::from([genre.into()]), &catalog);
+            assert!(!result.is_empty(), "empty replay for {profile}");
+            if matches!(language, "ru" | "foreign") {
+                assert!(result.iter().all(|(track, _)| !track.title.contains("(Instrumental)")));
+            }
+            println!("REPLAY {profile} {character} {mood} {language} {genre} {:?}", result.iter().map(|(track,_)| &track.id).collect::<Vec<_>>());
+        }
+    }
+
     fn mk_track(id: &str, artist_id: i64, artist: &str, title: &str) -> Track {
         Track {
             id: id.into(),
@@ -3612,17 +3326,53 @@ mod tests {
     #[test]
     fn test_wave_sources_csv_json_and_legacy_migration() {
         let s = WaveSources::from_query_or_pref(Some("ytmusic,deezer"), None);
-        assert!(!s.yandex && s.ytmusic && s.deezer && !s.musicmap);
+        assert_eq!(s.active_names(), vec!["ytmusic"]);
 
         let migrated = WaveSources::from_query_or_pref(None, Some("deezer,ytmusic,playlists,musicmap"));
-        assert!(migrated.yandex && migrated.ytmusic && migrated.deezer && migrated.musicmap);
+        assert_eq!(migrated.active_names(), vec!["yandex", "ytmusic"]);
 
         let json_pref =
             WaveSources::from_query_or_pref(None, Some(r#"{"yandex":true,"ytmusic":false,"deezer":false,"musicmap":true}"#));
-        assert!(json_pref.yandex && !json_pref.ytmusic && !json_pref.deezer && json_pref.musicmap);
+        assert_eq!(json_pref.active_names(), vec!["yandex"]);
 
         let fallback = WaveSources::from_query_or_pref(Some("none"), None);
         assert!(fallback.yandex);
+    }
+
+    #[test]
+    fn session_preferences_reverse_without_penalizing_one_skip() {
+        let catalog = CatalogService::new(reqwest::Client::new());
+        let reactions = |reverse: bool| (0..8).map(|i| {
+            let ru = i % 2 == 0;
+            let t = catalog.normalize_yandex_track(&json!({
+                "id": i + 1, "title":"Same title", "language": if ru {"ru"} else {"en"}
+            }));
+            let outcome = if ru != reverse { "completed" } else { "early_skip" };
+            (t, outcome.to_owned(), i % 4 < 2)
+        }).collect::<Vec<_>>();
+        for reverse in [false, true] {
+            let taste = SessionTaste::learn(reactions(reverse), &catalog);
+            let score = SessionTaste::preference(taste.languages.get(&true), taste.languages.get(&false));
+            assert!(if reverse { score < -1.0 } else { score > 1.0 });
+            let familiar = taste.familiarity.get(&(Some(true), true));
+            let new = taste.familiarity.get(&(Some(true), false));
+            assert_eq!(SessionTaste::preference(familiar, new), 0.0);
+        }
+        assert_eq!(SessionTaste::preference(Some(&[1, 0]), Some(&[0, 4])), 0.0);
+        assert_eq!(vocal_language(&mk_track("ym:111", 42, "Artist", "1234"), &catalog), None);
+        let mixed = catalog.normalize_yandex_track(&json!({"id":101,"title":"Ты и я","language":"mixed"}));
+        assert_eq!(vocal_language(&mixed, &catalog), None);
+    }
+
+    #[test]
+    fn mastering_and_title_do_not_define_mood() {
+        let catalog = CatalogService::new(reqwest::Client::new());
+        let a = mk_track("ym:1", 1, "Artist", "Sad Rain");
+        let b = mk_track("ym:2", 1, "Artist", "Dance");
+        for mood in ["sad", "energetic", "calm", "focus", "work"] {
+            assert_eq!(score_mood(&a, "pop", Some(-17.0), None, None, mood, false, &catalog),
+                score_mood(&b, "pop", Some(-4.0), None, None, mood, false, &catalog));
+        }
     }
 
     #[test]
@@ -3679,7 +3429,6 @@ mod tests {
             reason: "Inst".into(),
             is_familiar_artist: false,
             is_heard_track: false,
-            popularity: 1000,
             genre: "classical".into(),
             loudness_lufs: Some(-14.0),
             has_lyrics: Some(false),
@@ -3692,7 +3441,6 @@ mod tests {
             reason: "Inst".into(),
             is_familiar_artist: false,
             is_heard_track: false,
-            popularity: 1000,
             genre: "classical".into(),
             loudness_lufs: Some(-13.5),
             has_lyrics: Some(false),
@@ -3706,7 +3454,6 @@ mod tests {
                 reason: "Vocal".into(),
                 is_familiar_artist: true,
                 is_heard_track: false,
-                popularity: 50000,
                 genre: "pop".into(),
                 loudness_lufs: Some(-6.0),
                 has_lyrics: Some(true),
@@ -3785,7 +3532,7 @@ mod tests {
     }
 
     #[test]
-    fn test_character_slot_budgets() {
+    fn test_character_preference_without_slots() {
         let catalog = CatalogService::new(reqwest::Client::new());
         let mut src = HashSet::new();
         src.insert("yandex");
@@ -3800,7 +3547,6 @@ mod tests {
                 reason: "Fam".into(),
                 is_familiar_artist: true,
                 is_heard_track: i <= 10,
-                popularity: 10000,
                 genre: "pop".into(),
                 loudness_lufs: Some(-8.0),
                 has_lyrics: Some(true),
@@ -3815,7 +3561,6 @@ mod tests {
                 reason: "New".into(),
                 is_familiar_artist: false,
                 is_heard_track: false,
-                popularity: 10000,
                 genre: "pop".into(),
                 loudness_lufs: Some(-8.0),
                 has_lyrics: Some(true),

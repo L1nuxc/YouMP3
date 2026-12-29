@@ -212,7 +212,7 @@ const musicEngine = new MusicPlayer({
   audioEl: audio,
   volume: Number.isFinite(savedVol) && savedVol >= 0 && savedVol <= 1 ? savedVol : 0.8,
   crossfade: savedCrossfade,
-  onPrefetch: (tracks) => musicPlatform?.prepareTracks(tracks),
+  onPrefetch: (tracks, native) => musicPlatform?.prepareTracks(tracks, { queue: true, native }),
 });
 
 let awaitingSession = true;
@@ -817,7 +817,7 @@ $('#settings-import-external')?.addEventListener('click', () => {
   musicPlatform.openExternalImport();
 });
 
-const ALL_WAVE_SOURCES = ['yandex', 'ytmusic', 'deezer', 'musicmap'];
+const ALL_WAVE_SOURCES = ['yandex', 'ytmusic'];
 function loadWaveSourcesSet() {
   const raw = (localStorage.getItem('wave-sources') || '').trim();
   if (!raw) return new Set(ALL_WAVE_SOURCES);

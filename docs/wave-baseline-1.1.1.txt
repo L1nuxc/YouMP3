@@ -1,0 +1,7 @@
+REPLAY rap any any ru rusrap ["ym:20", "ym:24", "ym:28", "ym:48", "ym:4", "ym:40", "ym:44", "ym:32", "ym:12", "ym:36", "ym:8", "ym:16"]
+REPLAY indie any calm any indie ["ym:30", "ym:26", "ym:40", "ym:6", "ym:28", "ym:10", "ym:24", "ym:20", "ym:44", "ym:38", "ym:34", "ym:36"]
+REPLAY mixed any any any rock ["ym:30", "ym:26", "ym:6", "ym:24", "ym:28", "ym:10", "ym:38", "ym:40", "ym:44", "ym:34", "ym:20", "ym:32"]
+REPLAY discovery discovery any any rock ["ym:30", "ym:26", "ym:24", "ym:28", "ym:15", "ym:14", "ym:10", "ym:40", "ym:44", "ym:45", "ym:11", "ym:31"]
+REPLAY familiar familiar any any rock ["ym:6", "ym:18", "ym:30", "ym:20", "ym:38", "ym:34", "ym:36", "ym:32", "ym:2", "ym:4", "ym:16", "ym:26"]
+REPLAY foreign any any foreign pop ["ym:34", "ym:39", "ym:10", "ym:30", "ym:38", "ym:18", "ym:42", "ym:14", "ym:6", "ym:15", "ym:25", "ym:45"]
+REPLAY instrumental any any instrumental classical ["ym:21", "ym:25", "ym:45", "ym:33", "ym:5", "ym:41", "ym:29", "ym:17", "ym:37", "ym:13", "ym:9", "ym:1"]

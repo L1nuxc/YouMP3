@@ -17,7 +17,8 @@ use std::time::Duration;
 use tokio::sync::Semaphore;
 use unicode_normalization::UnicodeNormalization;
 
-const DEEZER_API_BASE: &str = "https://api.deezer.com";
+// Legacy records are served by SQLite. Keep the compatibility adapter offline.
+const DEEZER_API_BASE: Option<&str> = None;
 const YANDEX_API_BASE: &str = "https://api.music.yandex.net";
 const ITUNES_API_BASE: &str = "https://itunes.apple.com";
 const CACHE_TTL_MS: i64 = 5 * 60 * 1000;
@@ -64,6 +65,7 @@ pub fn decode_itunes_id(id: i64) -> Option<i64> {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TrackMeta {
+    pub language: Option<String>,
     pub genre: String,
     pub likes_count: i64,
     pub loudness_lufs: Option<f64>,
@@ -750,7 +752,13 @@ fn extract_albums_from_tracks(tracks: &[Track]) -> Vec<CatalogAlbum> {
             release_date: String::new(),
             nb_tracks: 0,
             record_type: "album".to_string(),
-            link: format!("https://www.deezer.com/album/{}", t.album_id),
+            link: if let Some(id) = decode_ym_id(t.album_id) {
+                format!("https://music.yandex.ru/album/{id}")
+            } else if let Some(id) = decode_itunes_id(t.album_id) {
+                format!("https://music.apple.com/album/{id}")
+            } else {
+                String::new()
+            },
         });
         if albums.len() >= 12 {
             break;
@@ -779,7 +787,6 @@ pub struct CatalogService {
     pub track_meta: DashMap<String, TrackMeta>,
     pub artist_genres: DashMap<i64, Vec<String>>,
     pub artist_likes: DashMap<i64, i64>,
-    ym_id_by_key: DashMap<String, i64>,
     curated_cache: Mutex<HashMap<String, (CatalogPlaylist, Vec<Track>, i64)>>,
     recent_wave_served: Mutex<Vec<(String, i64)>>,
 }
@@ -796,7 +803,6 @@ impl CatalogService {
             track_meta: DashMap::new(),
             artist_genres: DashMap::new(),
             artist_likes: DashMap::new(),
-            ym_id_by_key: DashMap::new(),
             curated_cache: Mutex::new(HashMap::new()),
             recent_wave_served: Mutex::new(Vec::new()),
         })
@@ -865,28 +871,12 @@ impl CatalogService {
             .pointer("/counts/directAlbums")
             .and_then(|v| v.as_i64())
             .unwrap_or(0);
-        let tracks_cnt = raw
-            .pointer("/counts/tracks")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
         let likes_cnt = raw
             .get("likesCount")
             .and_then(|v| v.as_i64())
             .unwrap_or(0);
-        let nb_fan = if likes_cnt > 0 {
-            likes_cnt
-        } else {
-            tracks_cnt * 400
-        };
-        if raw_id > 0 && !name.is_empty() {
-            if self.ym_id_by_key.len() > 8000 {
-                self.ym_id_by_key.clear();
-            }
-            let k = artist_key(&name);
-            if !k.is_empty() {
-                self.ym_id_by_key.entry(k).or_insert(raw_id);
-            }
-        }
+        // Likes and catalogue size provide no monthly listener measurement.
+        let nb_fan = 0;
         if id > 0 && likes_cnt > 0 {
             if self.artist_likes.len() > 8000 {
                 self.artist_likes.clear();
@@ -1004,12 +994,6 @@ impl CatalogService {
                         id: enc_id,
                         name: name.to_string(),
                     });
-                    if a_raw > 0 {
-                        let k = artist_key(name);
-                        if !k.is_empty() {
-                            self.ym_id_by_key.entry(k).or_insert(a_raw);
-                        }
-                    }
                 }
             }
         }
@@ -1097,6 +1081,8 @@ impl CatalogService {
             self.track_meta.insert(
                 id.clone(),
                 TrackMeta {
+                    language: raw.get("language").or_else(|| raw.pointer("/lyricsInfo/language"))
+                        .and_then(Value::as_str).map(|s| s.to_ascii_lowercase()),
                     genre: genre.clone(),
                     likes_count,
                     loudness_lufs,
@@ -1171,8 +1157,9 @@ impl CatalogService {
             self.track_meta.insert(
                 id.clone(),
                 TrackMeta {
+                    language: None,
                     genre,
-                    likes_count: 500,
+                    likes_count: 0,
                     loudness_lufs: None,
                     has_lyrics: None,
                     release_year,
@@ -1340,16 +1327,12 @@ impl CatalogService {
         cache.insert(url, (data, now_ms() + CACHE_TTL_MS));
     }
 
-    /// Resolve any artist name to its Yandex Music raw artist ID (cached in memory).
+    /// Only return an unambiguous exact match from the current search.
     pub async fn resolve_ym_artist_id(&self, name: &str) -> Option<(i64, String, Vec<String>)> {
         let trimmed = name.trim();
         let target_key = artist_key(trimmed);
         if target_key.is_empty() {
             return None;
-        }
-        if let Some(raw_id) = self.ym_id_by_key.get(&target_key).map(|v| *v) {
-            let genres = self.get_artist_genres(encode_ym_id(raw_id));
-            return Some((raw_id, trimmed.to_string(), genres));
         }
         let data = self
             .fetch_yandex(format!(
@@ -1359,16 +1342,11 @@ impl CatalogService {
             .await
             .ok()?;
         let arr = data.pointer("/result/artists/results")?.as_array()?;
-        for item in arr {
-            let a = self.normalize_yandex_artist(item);
-            if artist_key(&a.name) == target_key {
-                if let Some(raw_id) = decode_ym_id(a.id) {
-                    let genres = self.get_artist_genres(a.id);
-                    return Some((raw_id, a.name, genres));
-                }
-            }
-        }
-        None
+        let mut matches = arr.iter().map(|item| self.normalize_yandex_artist(item))
+            .filter(|a| artist_key(&a.name) == target_key);
+        let artist = matches.next()?;
+        if matches.any(|a| a.id != artist.id) { return None; }
+        Some((decode_ym_id(artist.id)?, artist.name, self.get_artist_genres(artist.id)))
     }
 
     pub fn remember_served_wave_ids(&self, ids: &[String]) {
@@ -1670,7 +1648,13 @@ impl CatalogService {
 
     pub async fn fetch_deezer(&self, endpoint: impl Into<String>) -> Result<Value> {
         let ep = endpoint.into();
-        let url = format!("{DEEZER_API_BASE}{ep}");
+        let Some(base) = DEEZER_API_BASE else {
+            if ep.starts_with("/search/") || ep.contains("/related?") || ep.contains("/top?") {
+                return Ok(json!({ "data": [], "total": 0 }));
+            }
+            return Err(anyhow!("Доступны только данные из локальной медиатеки"));
+        };
+        let url = format!("{base}{ep}");
         {
             let mut cache = self.cache.lock();
             if let Some((val, exp)) = cache.get(&url) {
@@ -2086,7 +2070,7 @@ impl CatalogService {
                     arr.iter()
                         .map(|r| self.normalize_yandex_artist(r))
                         .filter(|a| {
-                            !a.name.is_empty() && !(a.nb_album == 0 && a.nb_fan < 200)
+                            !a.name.is_empty()
                         })
                         .collect()
                 })
@@ -2124,7 +2108,7 @@ impl CatalogService {
             async {
                 if want_t {
                     self.fetch_itunes(format!(
-                        "/search?term={encoded}&country=RU&entity=song&limit=12"
+                        "/search?term={encoded}&country=KZ&entity=song&limit=12"
                     ))
                     .await
                     .ok()
@@ -2135,7 +2119,7 @@ impl CatalogService {
             async {
                 if want_al {
                     self.fetch_itunes(format!(
-                        "/search?term={encoded}&country=US&entity=album&limit=10"
+                        "/search?term={encoded}&country=KZ&entity=album&limit=10"
                     ))
                     .await
                     .ok()
@@ -2284,19 +2268,18 @@ impl CatalogService {
             Self::score_artist(b, &forms, query_is_ru)
                 .total_cmp(&Self::score_artist(a, &forms, query_is_ru))
         });
-        // Deduplicate artists by artist_key keeping highest scored
-        let mut seen_ak = HashSet::new();
-        artists.retain(|a| {
-            let k = artist_key(&a.name);
-            k.is_empty() || seen_ak.insert(k)
-        });
+        // artist_map already deduplicates by provider ID. Keep namesakes visible
+        // and only boost an unambiguous exact match, before truncating results.
+        let matched_artist_id = {
+            let mut matches = artists.iter().filter(|a| {
+                forms.iter().any(|f| !f.key.is_empty() && artist_key(&a.name) == f.key)
+            });
+            match (matches.next(), matches.next()) {
+                (Some(artist), None) => artist.id,
+                _ => 0,
+            }
+        };
         artists.truncate(14);
-
-        let matched_artist_id = artists
-            .iter()
-            .find(|a| forms.iter().any(|f| !f.key.is_empty() && artist_key(&a.name) == f.key))
-            .map(|a| a.id)
-            .unwrap_or(0);
 
         let mut tracks: Vec<Track> = track_map.into_values().collect();
         tracks.sort_by(|a, b| {
@@ -2331,8 +2314,8 @@ impl CatalogService {
         // Deduplicate albums by artist_key + norm title
         let mut seen_al_sig = HashSet::new();
         albums.retain(|al| {
-            let sig = format!("{}|{}", artist_key(&al.artist), norm_text(&al.title));
-            sig.len() <= 2 || seen_al_sig.insert(sig)
+            let sig = (al.artist_id, norm_text(&al.title));
+            al.artist_id <= 0 || sig.1.is_empty() || seen_al_sig.insert(sig)
         });
         albums.truncate(20);
 
@@ -2959,7 +2942,10 @@ impl CatalogService {
                 artist_names.insert(ra.id, ra.name.clone());
             }
         }
-        for (id, list) in top_entries {
+        for (id, mut list) in top_entries {
+            list.retain(|t| !disliked_tracks.contains(t.id.as_str())
+                && !disliked_artists.contains(&t.artist_id)
+                && !t.contributors.iter().any(|a| disliked_artists.contains(&a.id)));
             for t in &list {
                 if t.artist_id > 0 && !t.artist.is_empty() {
                     artist_names
@@ -2998,21 +2984,20 @@ impl CatalogService {
         );
 
         let mut ru_playlists = Vec::new();
+        let mut shelf_tracks = HashSet::new();
         for bp in &blueprints {
-            let ex = if bp.exclude_liked {
-                Some(&liked_ids)
-            } else {
-                None
-            };
-            if let Some((pl, _)) = self.build_curated_from_pool(
+            let mut excluded = shelf_tracks.clone();
+            if bp.exclude_liked { excluded.extend(liked_ids.iter().cloned()); }
+            if let Some((pl, tracks)) = self.build_curated_from_pool(
                 &bp.id,
                 &bp.title,
                 &bp.description,
                 &bp.creator,
                 &bp.artist_ids,
-                ex,
+                Some(&excluded),
                 &top_pool,
             ) {
+                shelf_tracks.extend(tracks.into_iter().map(|t| t.id));
                 ru_playlists.push(pl);
             }
         }
@@ -3067,6 +3052,32 @@ impl CatalogService {
             "artists": artist_out,
             "albums": ru_albums,
         }))
+    }
+
+    pub fn editorial_feed(&self, gid: i64, profile: &UserProfile, tracks: Vec<Track>) -> Value {
+        let mut seen = HashSet::new();
+        let eligible: Vec<_> = tracks.into_iter().filter(|track| {
+            !track.id.is_empty() && !track.title.is_empty()
+                && !profile.disliked_track_ids.contains(&track.id)
+                && !profile.disliked_artist_ids.contains(&track.artist_id)
+                && !track.contributors.iter().any(|a| profile.disliked_artist_ids.contains(&a.id))
+                && seen.insert(if track.isrc.is_empty() { track.id.clone() } else { track.isrc.clone() })
+        }).take(24).collect();
+        let albums = extract_albums_from_tracks(&eligible);
+        let mut artists = Vec::new();
+        let mut artist_ids = HashSet::new();
+        for t in &eligible {
+            if t.artist_id > 0 && artist_ids.insert(t.artist_id) {
+                artists.push(json!({"id":t.artist_id,"name":t.artist,"picture_url":""}));
+            }
+        }
+        json!({"genreId":gid, "genres":Self::order_genres(&[]), "preferredGenreIds":[],
+            "personalized":false, "tracks":eligible, "albums":albums, "artists":artists,
+            "playlists":[], "forgottenFavorites":profile.forgotten_favorites.iter().take(10).collect::<Vec<_>>()})
+    }
+
+    pub fn home_genre_name(id: i64) -> Option<&'static str> {
+        HOME_GENRES.iter().find(|(gid, _)| *gid == id && id != 0).map(|(_, name)| *name)
     }
 
     pub async fn get_catalog_playlist(
@@ -3404,7 +3415,15 @@ impl CatalogService {
         let artist_raw = brief
             .pointer("/result/artist")
             .ok_or_else(|| anyhow!("Yandex artist missing"))?;
-        let artist = self.normalize_yandex_artist(artist_raw);
+        let normalized = self.normalize_yandex_artist(artist_raw);
+        if decode_ym_id(normalized.id) != Some(ym_id) {
+            return Err(anyhow!("Yandex artist ID mismatch"));
+        }
+        let mut artist = json!(normalized);
+        if let Some(count) = brief.pointer("/result/stats/lastMonthListeners")
+            .and_then(Value::as_u64).filter(|n| *n > 0) {
+            artist["monthly_listeners"] = json!(count);
+        }
 
         let mut combined_tracks: Vec<Track> = Vec::new();
         if let Some(arr) = brief
@@ -3445,36 +3464,7 @@ impl CatalogService {
             }
         }
 
-        // Supplement missing official major-label albums from iTunes by exact artist_key
-        if !artist.name.is_empty() && !has_cyrillic(&artist.name) {
-            if let Ok(it_res) = self
-                .fetch_itunes(format!(
-                    "/search?term={}&country=US&entity=album&attribute=artistTerm&limit=15",
-                    urlencoding::encode(&artist.name)
-                ))
-                .await
-            {
-                let want_key = artist_key(&artist.name);
-                let mut existing_sigs: HashSet<String> =
-                    albums.iter().map(|a| norm_text(&a.title)).collect();
-                if let Some(arr) = it_res.get("results").and_then(|v| v.as_array()) {
-                    for r in arr {
-                        if r.get("wrapperType").and_then(|w| w.as_str()) != Some("collection") {
-                            continue;
-                        }
-                        let al = Self::normalize_itunes_album(r);
-                        let sig = norm_text(&al.title);
-                        if artist_key(&al.artist) == want_key
-                            && !sig.is_empty()
-                            && al.nb_tracks >= 4
-                            && existing_sigs.insert(sig)
-                        {
-                            albums.push(al);
-                        }
-                    }
-                }
-            }
-        }
+        // Keep external releases separate until a cross-service identity is confirmed.
         albums.sort_by(|a, b| b.release_date.cmp(&a.release_date));
 
         let related: Vec<CatalogArtist> = brief
@@ -3895,6 +3885,37 @@ mod tests {
         assert_eq!(meta.loudness_lufs, Some(-9.54));
         assert_eq!(meta.has_lyrics, Some(true));
         assert!(catalog.is_known_ru_artist(t.artist_id), "rusrap artist auto-marked RU");
+    }
+
+    #[test]
+    fn editorial_home_filters_dislikes_and_duplicate_masters() {
+        let catalog = CatalogService::new(reqwest::Client::new());
+        let profile = UserProfile {
+            disliked_track_ids: vec!["ym:1".into()],
+            disliked_artist_ids: vec![5],
+            ..Default::default()
+        };
+        let tracks = (1..=5).map(|id| Track {
+            id: format!("ym:{id}"), title: format!("Title {id}"), artist_id: id,
+            isrc: if id == 2 || id == 3 { "same".into() } else { String::new() },
+            contributors: if id == 4 { vec![Contributor { id: 5, name: "Guest".into() }] } else { vec![] },
+            ..Default::default()
+        }).collect();
+        let feed = catalog.editorial_feed(0, &profile, tracks);
+        assert_eq!(feed["tracks"].as_array().unwrap().len(), 1);
+        assert_eq!(feed["tracks"][0]["id"], "ym:2");
+        assert_eq!(feed["personalized"], false);
+    }
+
+    #[test]
+    fn likes_and_track_counts_are_not_listener_counts() {
+        let catalog = CatalogService::new(reqwest::Client::new());
+        for likes in [0, 500] {
+            let artist = catalog.normalize_yandex_artist(&json!({
+                "id":12, "name":"Solo", "counts":{"tracks":200}, "likesCount":likes
+            }));
+            assert_eq!(artist.nb_fan, 0);
+        }
     }
 
     #[test]

@@ -218,6 +218,10 @@ impl SharedAudioStream {
         cv.notify_all();
     }
 
+    pub fn failed(&self) -> bool {
+        self.inner.0.lock().failed
+    }
+
     pub fn is_cancelled(&self) -> bool {
         self.inner.0.lock().cancelled
     }
@@ -283,7 +287,7 @@ impl Read for StreamingMediaSource {
             if n > 0 {
                 self.pos += n;
                 // Proactively trigger next priority Range chunk if reading inside sparse range ahead of sequential download
-                if self.pos >= g.data.len() && !g.eof && !g.has_byte(self.pos + 64 * 1024) {
+                if self.pos > g.data.len() && !g.eof && !g.has_byte(self.pos + 64 * 1024) {
                     g.request_priority_range(self.pos as u64);
                 }
                 return Ok(n);
@@ -299,8 +303,8 @@ impl Read for StreamingMediaSource {
             if g.eof {
                 return Ok(0);
             }
-            // Trigger priority Range request for unbuffered position
-            g.request_priority_range(self.pos as u64);
+            // Sequential reads wait for the feeder. Only sparse seeks need another request.
+            if self.pos > g.data.len() { g.request_priority_range(self.pos as u64); }
             cv.wait(&mut g);
         }
     }

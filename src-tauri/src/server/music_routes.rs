@@ -373,7 +373,7 @@ pub fn build_user_profile(db: &MusicDb) -> UserProfile {
     let mut recent_played_14d: HashSet<String> = HashSet::new();
     let cutoff_14d = now - 14 * 24 * 60 * 60 * 1000;
     for (i, h) in history.iter().enumerate() {
-        if h.played_at >= cutoff_14d {
+        if matches!(h.outcome.as_str(), "played" | "completed") && h.played_at >= cutoff_14d {
             recent_played_14d.insert(h.track.id.clone());
         }
         let aid = h.track.artist_id;
@@ -383,8 +383,7 @@ pub fn build_user_profile(db: &MusicDb) -> UserProfile {
         let age_days = ((now - h.played_at).max(0) as f64) / 86_400_000.0;
         let decay = (0.5_f64).powf(age_days / 21.0).max(0.25);
         match h.outcome.as_str() {
-            "early_skip" => add_artist(aid, &h.track.artist, -4.0 * decay),
-            "mid_skip" => add_artist(aid, &h.track.artist, -1.5 * decay),
+            "early_skip" | "mid_skip" => continue,
             "completed" => {
                 let c = completed_counts.entry(h.track.id.clone()).or_insert(0);
                 *c += 1;
@@ -430,7 +429,6 @@ pub fn build_user_profile(db: &MusicDb) -> UserProfile {
 
     // Wave Memory cooldowns & artist fatigue
     let wave_recent_track_ids = db.get_wave_recent_track_ids(now - 14 * 86_400_000, 400);
-    let wave_skipped_track_ids = db.get_wave_skipped_track_ids(now - 60 * 86_400_000, 300);
     let wave_recent_artist_counts = db.get_wave_recent_artist_counts(now - 2 * 86_400_000);
     let all_heard_track_ids = db.get_all_heard_track_ids(2500);
 
@@ -438,12 +436,12 @@ pub fn build_user_profile(db: &MusicDb) -> UserProfile {
         seed_artists,
         seed_album_ids: album_ids,
         liked_track_ids: favorites.into_iter().map(|t| t.id).collect(),
-        recent_track_ids: history.into_iter().take(60).map(|h| h.track.id).collect(),
+        recent_track_ids: history.into_iter().filter(|h| matches!(h.outcome.as_str(), "played" | "completed"))
+            .take(60).map(|h| h.track.id).collect(),
         disliked_track_ids,
         disliked_artist_ids,
         taste_artist_ids,
         wave_recent_track_ids,
-        wave_skipped_track_ids,
         wave_recent_artist_counts,
         all_heard_track_ids,
         forgotten_favorites,
@@ -516,6 +514,19 @@ pub async fn catalog_home(
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(0);
     let refresh = params.get("refresh").map(|s| s.as_str()) == Some("1");
+    // Editorial browsing uses the chosen genre, without resolving retired provider IDs.
+    if let Some(name) = crate::services::catalog::CatalogService::home_genre_name(gid) {
+        let tracks = wave::fetch_yandex_curated_playlists(
+            &state.catalog, &profile.db, &format!("home:genre:{gid}"), &[name], 0, false,
+        ).await;
+        return Json(state.catalog.editorial_feed(gid, &up, tracks)).into_response();
+    }
+    if up.seed_artists.is_empty() {
+        let chart = state.catalog.get_charts(&up).await.unwrap_or_default();
+        let tracks = chart.get("tracks").and_then(Value::as_array).into_iter().flatten()
+            .filter_map(|t| serde_json::from_value(t.clone()).ok()).collect();
+        return Json(state.catalog.editorial_feed(0, &up, tracks)).into_response();
+    }
     match state.catalog.get_home_feed(gid, &up, refresh).await {
         Ok(v) => Json(v).into_response(),
         Err(e) => json_err(StatusCode::BAD_GATEWAY, e.to_string()),
@@ -695,7 +706,27 @@ pub async fn catalog_artist(
 ) -> Response {
     match state.catalog.get_artist(&id).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(StatusCode::BAD_GATEWAY, e.to_string()),
+        Err(e) => {
+            // Legacy subscriptions retain their original IDs. Never redirect by name.
+            if let Some(aid) = id.parse::<i64>().ok().filter(|n| *n > 0) {
+                let db = &state.listener.db;
+                let followed = db.get_followed_artists().into_iter().find(|a| a.artist_id == aid);
+                let tracks = db.local_artist_tracks(aid);
+                let albums: Vec<_> = db.get_saved_albums().into_iter()
+                    .filter(|album| album.artist_id == aid).collect();
+                let name = followed.as_ref().map(|a| &a.name)
+                    .or_else(|| tracks.first().map(|t| &t.artist))
+                    .or_else(|| albums.first().map(|a| &a.artist));
+                if let Some(name) = name {
+                    return Json(json!({
+                        "artist": { "id": aid, "name": name,
+                            "picture_url": followed.as_ref().map(|a| &a.picture_url) },
+                        "topTracks": tracks, "albums": albums, "related": [], "offline": true
+                    })).into_response();
+                }
+            }
+            json_err(StatusCode::BAD_GATEWAY, e.to_string())
+        }
     }
 }
 
@@ -753,7 +784,11 @@ pub async fn music_prepare(
         return json_err(StatusCode::BAD_REQUEST, "Ожидается массив tracks");
     };
     let tracks: Vec<Track> = arr.iter().filter_map(|v| track_from_json(v, None)).collect();
-    profile.resolver.prepare_tracks(tracks);
+    let full_ids = val.get("queue").and_then(Value::as_bool).unwrap_or(false).then(|| {
+        val.get("fullIds").and_then(Value::as_array).into_iter().flatten()
+            .take(3).filter_map(Value::as_str).map(str::to_owned).collect()
+    });
+    profile.resolver.prepare_tracks(tracks, full_ids);
     (StatusCode::ACCEPTED, Json(json!({ "ok": true }))).into_response()
 }
 
@@ -1677,6 +1712,7 @@ pub async fn music_history_post(
         return json_err(StatusCode::BAD_REQUEST, "Укажите трек");
     }
     let meta = PlayMeta {
+        run_id: val.get("runId").and_then(Value::as_str).map(str::to_owned),
         duration_played_sec: val
             .get("durationPlayedSec")
             .and_then(|v| v.as_f64())

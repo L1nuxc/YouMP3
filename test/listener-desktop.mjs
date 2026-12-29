@@ -17,9 +17,11 @@ const { chromium } = require(
 const exe = path.resolve(process.argv[2] || 'src-tauri/target/debug/yoump3.exe');
 const root = await mkdtemp(path.resolve('src-tauri/target/listener-check-'));
 const profile = path.join(root, 'profile');
-const ids = [randomUUID(), randomUUID()];
+const extended = process.argv.includes('--extended');
+const verifyUpdate = process.argv.includes('--verify-update');
+const ids = Array.from({ length: extended ? 8 : 2 }, () => randomUUID());
 for (const id of ids) {
-  const size = 8 * 48000 * 2;
+  const size = (extended && id === ids.at(-1) ? 120 : 8) * 48000 * 2;
   const wav = Buffer.alloc(size + 44);
   wav.write('RIFF');
   wav.writeUInt32LE(size + 36, 4);
@@ -80,6 +82,7 @@ try {
         .flatMap((c) => c.pages())
         .find((p) => p.url().startsWith('http://127.0.0.1:')),
     'main window',
+    120000,
   );
   page.on('pageerror', (e) => console.error('WebView error', e.message));
   page.setDefaultTimeout(30000);
@@ -100,9 +103,45 @@ try {
     });
     assert.equal(result.status, 403);
   }
-  const updater = await page.evaluate(() => window.desktop.updateState());
-  assert.equal(updater.version, JSON.parse(await readFile('package.json', 'utf8')).version);
+  let updater = await page.evaluate(() => window.desktop.updateState());
+  const expectedVersion = JSON.parse(await readFile('package.json', 'utf8')).version;
+  if (verifyUpdate) {
+    // Test an older installed build end to end. Tauri checks the signature on
+    // download. Keep the installation itself entirely under the user's control.
+    assert.notEqual(updater.version, expectedVersion);
+    await page.evaluate(() => window.desktop.checkUpdate());
+    await page.waitForFunction(async () =>
+      ['available', 'downloading', 'ready'].includes((await window.desktop.updateState()).status));
+    updater = await page.evaluate(() => window.desktop.updateState());
+    assert.equal(updater.next, expectedVersion);
+    if (updater.status === 'available') await page.evaluate(() => window.desktop.downloadUpdate());
+    await page.waitForFunction(async () => (await window.desktop.updateState()).status === 'ready',
+      undefined, {timeout: 180000});
+    console.log('Verified signed update', await page.evaluate(() => window.desktop.updateState()));
+  } else {
+    assert.equal(updater.version, expectedVersion);
+    assert.equal(await page.locator('.version-badge').first().textContent(), 'v' + expectedVersion);
+  }
   console.log('Updater', updater.status, updater.version);
+  if (process.argv.includes('--catalog')) {
+    for (const id of [41075, 218099, 359577, 161243, 41191, 3749834, 36825, 12048, 37027, 611169]) {
+      const expected = 10_000_000_000_000 + id;
+      const result = await page.evaluate(async (id) => {
+        const response = await fetch('/api/catalog/artist/' + id);
+        const profile = await response.json();
+        return {
+          id: profile.artist?.id, name: profile.artist?.name, status: response.status,
+          tracks: profile.topTracks?.length, albums: profile.albums?.length,
+          monthly: profile.artist?.monthly_listeners,
+        };
+      }, expected);
+      console.log('Catalog', JSON.stringify(result));
+      assert.equal(result.status, 200);
+      assert.equal(result.id, expected);
+      assert.ok(result.tracks > 0 && result.albums > 0);
+      assert.ok(result.monthly === undefined || Number.isSafeInteger(result.monthly) && result.monthly > 0);
+    }
+  }
   const caps = await page.evaluate(() => window.desktop.nativeAudio.capabilities());
   console.log('Native capabilities', caps);
   assert.equal(caps.available, true);
@@ -155,7 +194,7 @@ try {
       }),
     );
     player.play(tracks[0], tracks);
-  }, ids);
+  }, ids.slice(0, 2));
   await page.waitForFunction(
     () => checkPlayer.nativeActive && checkPlayer.time > 0 && checkPlayer.nativeBuffered >= 7.99,
   );
@@ -178,6 +217,72 @@ try {
     () => !document.querySelector('.mix-outgoing') && checkPlayer.time > 2.1,
   );
   assert.equal(await page.evaluate(() => window.changes.length), 2);
+  if (extended) {
+    await page.evaluate((ids) => {
+      checkPlayer.stop();
+      checkPlayer.setCrossfade(0);
+      window.fixtureTracks = ids.map((id, i) => ({
+        id, title: 'PCM ' + i, artist: 'Listener', duration_sec: i === 7 ? 120 : 8,
+        stream_url: '/api/stream/' + id,
+      }));
+      checkPlayer.play(fixtureTracks[7], [fixtureTracks[7], fixtureTracks[0]]);
+    }, ids);
+    await page.waitForFunction(() => checkPlayer.nativeActive && checkPlayer.time > 0.1);
+    await page.evaluate(() => checkPlayer.seek(97));
+    await page.waitForFunction(() => checkPlayer.nativeSeekTarget === undefined &&
+      checkPlayer.nativeTime >= 97 && checkPlayer.nativeTime < 101);
+    await page.evaluate(() => checkPlayer.seek(0));
+    await page.waitForFunction(() => checkPlayer.nativeTime > 0 && checkPlayer.nativeTime < 3);
+    let previous = 0;
+    let maxBuffered = 0;
+    const deadline = Date.now() + 155000;
+    while (Date.now() < deadline) {
+      const state = await page.evaluate(() => ({
+        id: checkPlayer.current?.id, time: checkPlayer.nativeTime,
+        buffer: checkPlayer.nativeBuffered, native: checkPlayer.nativeActive,
+      }));
+      if (state.id === ids[0]) break;
+      assert.equal(state.id, ids[7]);
+      assert.ok(state.native && state.time >= previous - 0.2, JSON.stringify(state));
+      if (previous < 40 && state.time >= 40) console.log('Passed 0:40', state);
+      previous = state.time;
+      maxBuffered = Math.max(maxBuffered, state.buffer);
+      await delay(250);
+    }
+    assert.ok(previous > 118 && maxBuffered >= 119.99, JSON.stringify({previous, maxBuffered}));
+    assert.equal(await page.evaluate(() => checkPlayer.current.id), ids[0]);
+    console.log('120s PCM, forward/back seek, natural end and 100% buffer', previous, maxBuffered);
+    for (const fade of [0, 2]) {
+      for (const mode of ['wave', 'playlist', 'album', 'favorites']) {
+        await page.evaluate(({mode, fade}) => {
+          checkPlayer.setCrossfade(fade);
+          const queue = fixtureTracks.slice(0, 6);
+          checkPlayer.play(queue[0], queue, mode === 'wave' ? 'wave' : undefined);
+          if (mode === 'playlist') checkPlayer.toggleShuffle();
+          if (mode === 'album') checkPlayer.enqueueTrack(fixtureTracks[6], true);
+        }, {mode, fade});
+        for (let i = 0; i < 5; i++) {
+          await delay(1200);
+          const expected = await page.evaluate(() => {
+            const id = checkPlayer.queue[checkPlayer.index + 1].id;
+            checkPlayer.next();
+            return id;
+          });
+          await page.waitForFunction((id) => checkPlayer.nativeActive &&
+            !checkPlayer.nativePendingStart && checkPlayer.current.id === id &&
+            checkPlayer.nativeTime > 0 && checkPlayer.nativeTime < 2, expected);
+        }
+        console.log('Five transitions passed', mode, fade);
+        await page.evaluate(() => { if (checkPlayer.shuffle) checkPlayer.toggleShuffle(); });
+      }
+    }
+    await page.evaluate(() => {
+      checkPlayer.stop();
+      checkPlayer.setCrossfade(2);
+      checkPlayer.queue = fixtureTracks.slice(0, 2);
+      window.changes = window.changes.slice(0, 2);
+    });
+  }
   await page.evaluate(() => {
     checkPlayer.stop();
     checkPlayer.nativeAvailable = false;
@@ -234,6 +339,10 @@ try {
       [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool ShowWindowAsync(System.IntPtr hwnd, int cmd);
     '
     $hwnd = [IntPtr]${hwnd}
+    $deadline = [DateTime]::UtcNow.AddSeconds(5)
+    while (-not [ListenerTest.Window]::IsIconic($hwnd) -and [DateTime]::UtcNow -lt $deadline) {
+      Start-Sleep -Milliseconds 100
+    }
     if ([ListenerTest.Window]::IsIconic($hwnd)) {
       [void][ListenerTest.Window]::ShowWindowAsync($hwnd, 9)
       'minimized'
@@ -250,6 +359,10 @@ try {
   await until(() => child.exitCode === 0, 'clean exit', 10000);
   console.log('Clean exit');
 } catch (error) {
+  if (!page && browser) {
+    console.error('WebView targets', browser.contexts().flatMap(c => c.pages())
+      .map(p => p.url().split('?')[0].slice(0, 90)));
+  }
   if (page && !page.isClosed()) {
     console.error(
       await page

@@ -406,8 +406,6 @@ pub struct UserProfile {
     #[serde(default)]
     pub wave_recent_track_ids: Vec<String>,
     #[serde(default)]
-    pub wave_skipped_track_ids: Vec<String>,
-    #[serde(default)]
     pub wave_recent_artist_counts: HashMap<i64, i64>,
     #[serde(default)]
     pub all_heard_track_ids: Vec<String>,

@@ -242,6 +242,8 @@ pub async fn window_control(
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NativePlayRequest {
+    #[serde(default)]
+    pub queue_token: String,
     pub track_id: String,
     pub stream_url: String,
     #[serde(default)]
@@ -366,10 +368,11 @@ async fn resolve_deck_source(
                     .await
                     {
                         if r.status() == reqwest::StatusCode::PARTIAL_CONTENT
-                            || r.status() == reqwest::StatusCode::OK
+                            && r.headers().get("content-range").and_then(|v| v.to_str().ok())
+                                .is_some_and(|v| crate::services::resolver::valid_content_range(v, offset, end, total))
                         {
                             if let Ok(bytes) = r.bytes().await {
-                                if !range_shared.is_cancelled() {
+                                if !range_shared.is_cancelled() && bytes.len() as u64 == end - offset + 1 {
                                     range_shared.push_range(offset as usize, &bytes);
                                 }
                             }
@@ -425,19 +428,30 @@ pub async fn native_audio_play(
     if !state.audio.is_available() {
         return Ok(serde_json::json!({ "ok": false, "fallback": true }));
     }
-    let ticket = state.requests.lock().reset();
-    let result = resolve_deck_source(&state, &req).await;
+    let (ticket, promoted) = {
+        let mut requests = state.requests.lock();
+        let reuse = req.start_sec == 0.0 && !req.queue_token.is_empty()
+            && requests.next.as_ref().is_some_and(|n| n.track_id == req.track_id
+                && n.queue_token == req.queue_token && n.start_sec == 0.0
+                && n.job_id == req.job_id && n.stream_url == req.stream_url)
+            && state.audio.promote_ready(&req.track_id, req.autoplay);
+        if !reuse { state.audio.stop(); }
+        (requests.reset(), reuse)
+    };
+    let result = if promoted { Ok(None) } else { resolve_deck_source(&state, &req).await };
     let requests = state.requests.lock();
     if ticket != requests.play { return Ok(serde_json::json!({"ok":false,"cancelled":true})); }
     match result {
-        Ok(Some(source)) => {
-            state.audio.play(
+        Ok(source) if promoted || source.is_some() => {
+            if let Some(source) = source {
+                state.audio.play(
                 req.track_id.clone(),
                 source,
                 req.duration_sec,
                 req.start_sec,
                 req.autoplay,
-            );
+                );
+            }
             state.smtc.update_metadata(
                 &req.title,
                 &req.artist,
@@ -454,7 +468,7 @@ pub async fn native_audio_play(
                 .update_playback(req.autoplay, req.start_sec, true);
             Ok(serde_json::json!({ "ok": true, "fallback": false }))
         }
-        Ok(None) => Ok(serde_json::json!({ "ok": false, "fallback": true })),
+        Ok(_) => Ok(serde_json::json!({ "ok": false, "fallback": true })),
         Err(e) => Err(e),
     }
 }
@@ -473,6 +487,8 @@ pub async fn native_audio_preload(
         let mut requests = state.requests.lock();
         requests.preload += 1;
         requests.next = None;
+        state.audio.discard_preload();
+        if req.track_id.is_empty() { return Ok(serde_json::json!({"ok":true})); }
         requests.preload
     };
     let result = resolve_deck_source(&state, &req).await;

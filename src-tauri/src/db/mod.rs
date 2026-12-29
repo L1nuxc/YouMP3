@@ -170,6 +170,7 @@ fn upsert_track_conn(conn: &Connection, track: &Track) -> Result<String> {
 
 #[derive(Debug, Clone, Default)]
 pub struct PlayMeta {
+    pub run_id: Option<String>,
     pub duration_played_sec: f64,
     pub track_duration_sec: f64,
     pub completion_ratio: Option<f64>,
@@ -457,6 +458,21 @@ impl MusicDb {
             )?;
         }
 
+        // Leave legacy rows unkeyed. A run belongs to one profile database.
+        for (table, column) in [("play_history", "run_id"), ("play_history", "session_id"),
+            ("wave_history", "run_id")] {
+            let present: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+                params![table, column], |row| row.get(0))?;
+            if !present {
+                conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT NOT NULL DEFAULT ''"))?;
+            }
+        }
+        conn.execute_batch("
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_play_run ON play_history(run_id) WHERE run_id <> '';
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_wave_run ON wave_history(run_id) WHERE run_id <> '';
+        ")?;
+
         Ok(Self {
             db_path,
             conn: Mutex::new(conn),
@@ -569,6 +585,21 @@ impl MusicDb {
         stmt.query_map([], hydrate_track)
             .map(|rows| rows.flatten().collect())
             .unwrap_or_default()
+    }
+
+    pub fn local_artist_tracks(&self, artist_id: i64) -> Vec<Track> {
+        let conn = self.conn.lock();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT t.*, ac.track_id IS NOT NULL AS is_cached FROM tracks t
+             LEFT JOIN audio_cache ac ON ac.track_id=t.id
+             WHERE t.artist_id=?1 AND (t.is_favorite=1 OR ac.track_id IS NOT NULL
+               OR t.id IN (SELECT track_id FROM saved_tracks)
+               OR t.id IN (SELECT track_id FROM playlist_tracks)
+               OR t.album_id IN (SELECT album_id FROM saved_albums))
+             ORDER BY t.is_favorite DESC, t.last_played_at DESC, t.id LIMIT 200"
+        ) else { return Vec::new(); };
+        stmt.query_map([artist_id], hydrate_track)
+            .map(|rows| rows.flatten().collect()).unwrap_or_default()
     }
 
     pub fn get_saved_tracks(&self) -> Vec<Track> {
@@ -1314,105 +1345,57 @@ impl MusicDb {
         } else {
             return Err(anyhow!("Track is required"));
         };
+        let run = meta.run_id.as_deref().filter(|id| !id.is_empty())
+            .map(str::to_owned).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let session = meta.session_id.as_deref().unwrap_or("");
+        if tx.query_row("SELECT EXISTS(SELECT 1 FROM play_history WHERE run_id=?1)",
+            params![run], |r| r.get::<_, bool>(0))? {
+            drop(tx);
+            return Ok(Self::get_track_conn(&conn, &tid));
+        }
         tx.execute(
             "UPDATE tracks SET last_played_at = ?1, play_count = play_count + 1 WHERE id = ?2",
             params![now, tid],
         )?;
         tx.execute(
-            "INSERT INTO play_history (track_id, played_at, duration_played_sec, track_duration_sec, completion_ratio, outcome, context) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![tid, now, dur_played, track_dur, ratio, outcome, context],
+            "INSERT INTO play_history (track_id, played_at, duration_played_sec, track_duration_sec, completion_ratio, outcome, context, run_id, session_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![tid, now, dur_played, track_dur, ratio, outcome, context, run, session],
         )?;
         if context == "wave" || context == "wave-offline" {
             let mood = meta.mood.as_deref().unwrap_or("mix");
-            let session_id = meta.session_id.as_deref().unwrap_or("");
-            let _ = tx.execute(
-                "INSERT INTO wave_history (track_id, artist_id, mood, session_id, played_at, outcome) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![tid, aid, mood, session_id, now, outcome],
-            );
+            tx.execute(
+                "INSERT INTO wave_history (track_id, artist_id, mood, session_id, played_at, outcome, run_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![tid, aid, mood, session, now, outcome, run],
+            )?;
         }
         tx.commit()?;
         Ok(Self::get_track_conn(&conn, &tid))
     }
 
     pub fn record_play_outcome(
-        &self,
-        track: Option<&Track>,
-        track_id: Option<&str>,
-        meta: &PlayMeta,
+        &self, track: Option<&Track>, track_id: Option<&str>, meta: &PlayMeta,
     ) -> Result<Option<Track>> {
-        let now = now_ms();
-        let fallback_dur = track.map(|t| t.duration_sec).unwrap_or(0.0);
-        let (dur_played, track_dur, ratio, outcome) = Self::sanitize_play_meta(meta, fallback_dur);
-        let context = match meta.context.as_deref() {
-            Some(c) if !c.trim().is_empty() => c.trim().to_string(),
-            _ => "manual".to_string(),
-        };
-        let conn = self.conn.lock();
-        let (tid, aid) = if let Some(t) = track {
-            if t.id.is_empty() && t.deezer_id <= 0 {
-                return Ok(None);
-            }
-            (upsert_track_conn(&conn, t)?, t.artist_id)
-        } else if let Some(id) = track_id {
-            if id.is_empty() {
-                return Ok(None);
-            }
-            let aid: i64 = conn
-                .query_row(
-                    "SELECT COALESCE(artist_id, 0) FROM tracks WHERE id = ?1",
-                    params![id],
-                    |r| r.get(0),
-                )
-                .optional()?
-                .unwrap_or(0);
-            (id.to_string(), aid)
-        } else {
-            return Ok(None);
-        };
-        // Update newest wave_history row for this track if played recently in wave
-        if let Ok(Some((wid, w_at))) = conn
-            .query_row(
-                "SELECT id, played_at FROM wave_history WHERE track_id = ?1 ORDER BY id DESC LIMIT 1",
-                params![tid],
-                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
-            )
-            .optional()
-        {
-            if now - w_at < 30 * 60 * 1000 {
-                let _ = conn.execute(
-                    "UPDATE wave_history SET outcome = ?1 WHERE id = ?2",
-                    params![outcome, wid],
-                );
-            }
-        } else if context == "wave" || context == "wave-offline" {
-            let mood = meta.mood.as_deref().unwrap_or("mix");
-            let session_id = meta.session_id.as_deref().unwrap_or("");
-            let _ = conn.execute(
-                "INSERT INTO wave_history (track_id, artist_id, mood, session_id, played_at, outcome) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![tid, aid, mood, session_id, now, outcome],
-            );
+        let run = meta.run_id.as_deref().filter(|id| !id.is_empty())
+            .ok_or_else(|| anyhow!("Missing runId"))?;
+        let tid = track.map(|t| t.id.as_str()).or(track_id).ok_or_else(|| anyhow!("Missing track"))?;
+        let context = meta.context.as_deref().unwrap_or("manual");
+        let session = meta.session_id.as_deref().unwrap_or("");
+        let (seconds, duration, ratio, outcome) =
+            Self::sanitize_play_meta(meta, track.map_or(0.0, |t| t.duration_sec));
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let changed = tx.execute(
+            "UPDATE play_history SET duration_played_sec=?1, track_duration_sec=?2,
+                completion_ratio=?3, outcome=?4
+             WHERE run_id=?5 AND track_id=?6 AND context=?7 AND session_id=?8 AND outcome='started'",
+            params![seconds, duration, ratio, outcome, run, tid, context, session])?;
+        if changed != 0 && matches!(context, "wave" | "wave-offline") {
+            tx.execute("UPDATE wave_history SET outcome=?1
+                WHERE run_id=?2 AND track_id=?3 AND session_id=?4 AND outcome='started'",
+                params![outcome, run, tid, session])?;
         }
-        let latest: Option<(i64, i64, String)> = conn
-            .query_row(
-                "SELECT id, played_at, outcome FROM play_history WHERE track_id = ?1 ORDER BY id DESC LIMIT 1",
-                params![tid],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, Option<String>>(2)?.unwrap_or_else(|| "started".into()))),
-            )
-            .optional()?;
-        if let Some((hid, played_at, prev_outcome)) = latest {
-            if now - played_at < 30 * 60 * 1000 && prev_outcome == "started" {
-                conn.execute(
-                    "UPDATE play_history SET duration_played_sec = ?1, track_duration_sec = ?2, completion_ratio = ?3, outcome = ?4 WHERE id = ?5",
-                    params![dur_played, track_dur, ratio, outcome, hid],
-                )?;
-                return Ok(Self::get_track_conn(&conn, &tid));
-            }
-        }
-        conn.execute(
-            "INSERT INTO play_history (track_id, played_at, duration_played_sec, track_duration_sec, completion_ratio, outcome, context) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![tid, now, dur_played, track_dur, ratio, outcome, context],
-        )?;
-        Ok(Self::get_track_conn(&conn, &tid))
+        tx.commit()?;
+        Ok(Self::get_track_conn(&conn, tid))
     }
 
     pub fn get_history(&self, limit: i64) -> Vec<HistoryEntry> {
@@ -2265,7 +2248,7 @@ impl MusicDb {
     pub fn get_wave_recent_track_ids(&self, since_ms: i64, limit: i64) -> Vec<String> {
         let conn = self.conn.lock();
         let Ok(mut stmt) = conn.prepare(
-            "SELECT DISTINCT track_id FROM wave_history WHERE played_at >= ?1 ORDER BY played_at DESC LIMIT ?2",
+            "SELECT DISTINCT track_id FROM wave_history WHERE outcome IN ('played','completed') AND played_at >= ?1 ORDER BY played_at DESC LIMIT ?2",
         ) else {
             return vec![];
         };
@@ -2274,20 +2257,41 @@ impl MusicDb {
             .unwrap_or_default()
     }
 
-    pub fn get_wave_skipped_track_ids(&self, since_ms: i64, limit: i64) -> Vec<String> {
+    pub fn wave_reactions(&self, session: &str, since_ms: i64) -> Vec<(Track, String, bool)> {
+        if session.is_empty() { return vec![]; }
+        let conn = self.conn.lock();
+        let Ok(mut stmt) = conn.prepare(
+            r#"SELECT t.*, p.outcome AS reaction,
+                 (EXISTS (SELECT 1 FROM followed_artists f WHERE f.artist_id=t.artist_id)
+                  OR EXISTS (SELECT 1 FROM play_history old JOIN tracks prior ON old.track_id=prior.id
+                    WHERE old.id<p.id AND prior.artist_id=t.artist_id
+                      AND old.outcome IN ('played','completed'))) AS familiar
+               FROM play_history p JOIN tracks t ON p.track_id=t.id
+               WHERE p.session_id=?1 AND p.played_at>=?2 AND p.context='wave'
+                 AND p.outcome IN ('played','completed','early_skip','mid_skip')
+               ORDER BY p.id DESC LIMIT 32"#,
+        ) else { return vec![]; };
+        stmt.query_map(params![session, since_ms], |r| {
+            Ok((hydrate_track(r)?, r.get("reaction")?, r.get("familiar")?))
+        }).map(|it| it.flatten().collect()).unwrap_or_default()
+    }
+
+    pub fn session_skips(&self, session: &str, since_ms: i64) -> HashSet<String> {
+        if session.is_empty() { return HashSet::new(); }
         let conn = self.conn.lock();
         let Ok(mut stmt) = conn.prepare(
             r#"
-            SELECT DISTINCT track_id FROM (
-              SELECT track_id, played_at FROM wave_history WHERE outcome IN ('early_skip', 'dislike') AND played_at >= ?1
-              UNION ALL
-              SELECT track_id, played_at FROM play_history WHERE outcome = 'early_skip' AND played_at >= ?1
-            ) ORDER BY played_at DESC LIMIT ?2
+            SELECT DISTINCT p.track_id FROM play_history p
+            WHERE p.session_id=?1 AND p.context='wave' AND p.played_at>=?2
+              AND p.outcome IN ('early_skip','mid_skip')
+              AND NOT EXISTS (SELECT 1 FROM play_history newer WHERE newer.id>p.id
+                AND newer.track_id=p.track_id AND (newer.context='manual'
+                  OR newer.outcome IN ('played','completed')))
             "#,
         ) else {
-            return vec![];
+            return HashSet::new();
         };
-        stmt.query_map(params![since_ms, limit.clamp(1, 500)], |r| r.get::<_, String>(0))
+        stmt.query_map(params![session, since_ms], |r| r.get::<_, String>(0))
             .map(|it| it.flatten().collect())
             .unwrap_or_default()
     }
@@ -2296,7 +2300,7 @@ impl MusicDb {
         let conn = self.conn.lock();
         let mut out = HashMap::new();
         let Ok(mut stmt) = conn.prepare(
-            "SELECT artist_id, COUNT(*) FROM wave_history WHERE artist_id > 0 AND played_at >= ?1 GROUP BY artist_id",
+            "SELECT artist_id, COUNT(*) FROM wave_history WHERE outcome IN ('played','completed') AND artist_id > 0 AND played_at >= ?1 GROUP BY artist_id",
         ) else {
             return out;
         };
@@ -2315,13 +2319,11 @@ impl MusicDb {
         let Ok(mut stmt) = conn.prepare(
             r#"
             SELECT DISTINCT track_id FROM (
-              SELECT id AS track_id FROM tracks WHERE is_favorite = 1 OR play_count > 0
+              SELECT id AS track_id FROM tracks WHERE is_favorite = 1
               UNION
-              SELECT track_id FROM play_history
+              SELECT track_id FROM play_history WHERE outcome IN ('played','completed','mid_skip')
               UNION
               SELECT track_id FROM playlist_tracks
-              UNION
-              SELECT track_id FROM wave_history
             ) LIMIT ?1
             "#,
         ) else {
@@ -2636,6 +2638,60 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
+    fn run_outcomes_do_not_cross_contexts_or_profiles() {
+        let dir = tempdir().unwrap();
+        let db = MusicDb::open(dir.path(), "listener").unwrap();
+        let other_dir = tempdir().unwrap();
+        let other = MusicDb::open(other_dir.path(), "listener").unwrap();
+        let t = Track { id: "ym:1".into(), title: "Test".into(), artist: "A".into(),
+            source: "yandex".into(), artist_id: 7, ..Default::default() };
+        let mut wave = PlayMeta { run_id: Some("first".into()), session_id: Some("s".into()),
+            context: Some("wave".into()), ..Default::default() };
+        let manual = PlayMeta { run_id: Some("second".into()), ..Default::default() };
+        db.upsert_track(&t).unwrap();
+        db.record_wave_served(std::slice::from_ref(&t), "any", "s");
+        assert!(db.get_all_heard_track_ids(50).is_empty());
+        assert!(db.get_wave_recent_track_ids(0, 50).is_empty());
+        assert!(db.get_wave_recent_artist_counts(0).is_empty());
+        db.record_play(Some(&t), None, &wave).unwrap();
+        db.record_play(Some(&t), None, &manual).unwrap();
+        db.record_play(Some(&t), None, &wave).unwrap();
+        other.record_play(Some(&t), None, &wave).unwrap();
+        wave.outcome = Some("early_skip".into());
+        wave.session_id = Some("wrong".into());
+        db.record_play_outcome(Some(&t), None, &wave).unwrap();
+        assert!(db.get_history(10).iter().all(|h| h.outcome == "started"));
+        wave.session_id = Some("s".into());
+        db.record_play_outcome(Some(&t), None, &wave).unwrap();
+        wave.outcome = Some("completed".into());
+        db.record_play_outcome(Some(&t), None, &wave).unwrap();
+        drop(db);
+        let db = MusicDb::open(dir.path(), "listener").unwrap();
+        let history = db.get_history(10);
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].outcome, "started");
+        assert_eq!(history[1].outcome, "early_skip");
+        assert_eq!(other.get_history(10)[0].outcome, "started");
+        assert!(db.session_skips("s", 0).is_empty(), "a later manual play overrides a skip");
+        assert_eq!(db.conn.lock().query_row("SELECT outcome FROM wave_history WHERE run_id='first'", [],
+            |r| r.get::<_, String>(0)).unwrap(), "early_skip");
+        wave.run_id = Some("third".into());
+        wave.outcome = Some("started".into());
+        db.record_play(Some(&t), None, &wave).unwrap();
+        wave.outcome = Some("mid_skip".into());
+        db.record_play_outcome(Some(&t), None, &wave).unwrap();
+        assert!(db.session_skips("s", 0).contains(&t.id));
+        assert!(db.session_skips("another", 0).is_empty());
+        assert!(db.session_skips("s", now_ms() + 1).is_empty());
+        assert_eq!(db.wave_reactions("s", 0).first().unwrap().1, "mid_skip");
+        assert!(db.wave_reactions("another", 0).is_empty());
+        assert!(other.wave_reactions("s", 0).is_empty());
+        drop(db);
+        let reopened = MusicDb::open(dir.path(), "listener").unwrap();
+        assert_eq!(reopened.wave_reactions("s", 0).first().unwrap().1, "mid_skip");
+    }
+
+    #[test]
     fn test_db_schema_and_crud() {
         let dir = tempdir().unwrap();
         let db = MusicDb::open(dir.path(), "listener").unwrap();
@@ -2652,6 +2708,8 @@ mod tests {
         assert_eq!(saved.id, "dz:123");
         db.set_favorite("dz:123", true);
         assert_eq!(db.get_favorites().len(), 1);
+        assert_eq!(db.local_artist_tracks(42)[0].id, "dz:123");
+        assert!(db.local_artist_tracks(43).is_empty());
         let pl = db
             .create_playlist(None, "My Mix", "desc", "", &[t], &[])
             .unwrap();
