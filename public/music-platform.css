@@ -1773,32 +1773,31 @@ body.is-reordering-playlist {
   user-select: none;
   cursor: grabbing;
 }
-#playlist-tracks-box .music-track-row.is-moving {
-  opacity: 0.58;
-  background: rgba(255, 255, 255, 0.08);
-  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.42);
-  position: relative;
-  z-index: 4;
+#playlist-tracks-box.is-reordering {
+  user-select: none;
 }
-#playlist-tracks-box .music-track-row[data-move-edge] {
-  position: relative;
+#playlist-tracks-box .music-track-row.is-shifting {
+  transition: transform 190ms cubic-bezier(0.2, 0.9, 0.2, 1);
+  will-change: transform;
 }
-#playlist-tracks-box .music-track-row[data-move-edge]::after {
-  content: '';
-  position: absolute;
-  left: 10px;
-  right: 10px;
-  top: -1px;
-  height: 2px;
-  border-radius: 999px;
-  background: #f4f4f3;
-  box-shadow: 0 0 10px rgba(255, 255, 255, 0.65);
+#playlist-tracks-box .music-track-row.is-dragging {
+  z-index: 25;
+  cursor: grabbing;
+  background: rgba(46, 48, 54, 0.96);
+  box-shadow:
+    0 14px 32px rgba(0, 0, 0, 0.5),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.14);
+  will-change: transform;
+}
+#playlist-tracks-box .music-track-row.is-dragging .music-track-actions {
+  opacity: 0;
   pointer-events: none;
-  z-index: 5;
 }
-#playlist-tracks-box .music-track-row[data-move-edge='after']::after {
-  top: auto;
-  bottom: -1px;
+#playlist-tracks-box .music-track-row.is-settling {
+  transition:
+    transform 150ms cubic-bezier(0.2, 0.9, 0.2, 1),
+    box-shadow 150ms ease,
+    background-color 150ms ease;
 }
 .pl-drag-handle {
   cursor: grab;
@@ -3759,8 +3758,9 @@ label.lib-tool-btn:hover {
   box-sizing: border-box;
 }
 .playlist-more-menu {
-  width: min(280px, calc(100vw - 24px));
-  padding: 8px;
+  width: min(272px, calc(100vw - 24px));
+  padding: 6px;
+  border-radius: 16px;
 }
 .playlist-more-menu .action-list {
   display: flex;
@@ -3770,18 +3770,28 @@ label.lib-tool-btn:hover {
 .playlist-more-menu .action-list button {
   display: flex;
   align-items: center;
-  gap: 10px;
+  justify-content: flex-start !important;
+  gap: 11px;
   width: 100%;
-  min-height: 36px;
-  padding: 8px 11px;
+  min-height: 38px;
+  padding: 9px 12px;
   border: 0;
   border-radius: 10px;
   background: transparent;
   color: #f4f4f3;
   font-size: 13px;
   font-weight: 500;
+  letter-spacing: -0.005em;
   text-align: left;
   cursor: pointer;
+  transition:
+    background 140ms ease,
+    color 140ms ease;
+}
+.playlist-more-menu .action-list button > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .playlist-more-menu .action-list button:hover:not(:disabled) {
   background: rgba(255, 255, 255, 0.09);
@@ -3798,11 +3808,15 @@ label.lib-tool-btn:hover {
 }
 .playlist-more-menu .action-list .menu-sep {
   height: 1px;
-  margin: 5px 6px;
+  margin: 5px 8px;
   background: rgba(255, 255, 255, 0.08);
 }
 .playlist-more-menu .action-list button.danger-text {
   color: #ff8a98;
+}
+.playlist-more-menu .action-list button.danger-text:hover:not(:disabled) {
+  background: rgba(255, 92, 114, 0.14);
+  color: #ff9aa6;
 }
 .playlist-copy-panel {
   width: min(320px, calc(100vw - 24px));
