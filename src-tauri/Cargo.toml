@@ -1,6 +1,6 @@
 [package]
 name = "yoump3"
-version = "1.1.0"
+version = "1.1.1"
 description = "YouMP3"
 authors = ["YouMP3"]
 license = "AGPL-3.0"
