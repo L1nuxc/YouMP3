@@ -113,6 +113,8 @@ export function createMusicPlatformController({
     wavePersonalized: false,
     waveSeedPlaylistId: '',
     waveSeedPlaylistTitle: '',
+    waveSeedArtistId: 0,
+    waveSeedArtistName: '',
     waveSessionLikedArtists: new Set(),
     waveSessionSkippedArtists: new Set(),
     waveLoading: false,
@@ -4620,16 +4622,22 @@ export function createMusicPlatformController({
         let enabled = [];
         if (rawSrc.startsWith('{')) {
           const parsed = JSON.parse(rawSrc);
-          enabled = ['deezer', 'ytmusic', 'playlists', 'musicmap'].filter(
-            (k) => parsed[k] !== false,
+          const hadLegacy = Object.prototype.hasOwnProperty.call(parsed, 'playlists');
+          const hadYandex = Object.prototype.hasOwnProperty.call(parsed, 'yandex');
+          enabled = ['yandex', 'ytmusic', 'deezer', 'musicmap'].filter((k) =>
+            k === 'yandex' && hadLegacy && !hadYandex ? true : parsed[k] !== false,
           );
         } else {
-          enabled = rawSrc
+          const tokens = rawSrc
             .split(',')
             .map((s) => s.trim().toLowerCase())
-            .filter((k) => ['deezer', 'ytmusic', 'playlists', 'musicmap'].includes(k));
+            .filter(Boolean);
+          const hadLegacy = tokens.includes('playlists');
+          const hadYandex = tokens.includes('yandex');
+          enabled = tokens.filter((k) => ['yandex', 'ytmusic', 'deezer', 'musicmap'].includes(k));
+          if (hadLegacy && !hadYandex) enabled.unshift('yandex');
         }
-        if (enabled.length) qs.set('sources', enabled.join(','));
+        if (enabled.length) qs.set('sources', [...new Set(enabled)].join(','));
       }
     } catch {}
     if (state.waveSessionId) qs.set('session', state.waveSessionId);
@@ -4686,6 +4694,8 @@ export function createMusicPlatformController({
     state.waveSessionId = `w${Date.now().toString(36)}`;
     state.waveSeedPlaylistId = String(opts?.seedPlaylistId || '');
     state.waveSeedPlaylistTitle = String(opts?.seedPlaylistTitle || '');
+    state.waveSeedArtistId = Number(opts?.seedArtistId || 0);
+    state.waveSeedArtistName = String(opts?.seedArtistName || '');
     state.waveSessionLikedArtists.clear();
     state.waveSessionSkippedArtists.clear();
     syncWaveHeroUI();
@@ -4697,7 +4707,7 @@ export function createMusicPlatformController({
       const data = await api(
         buildWaveUrl({
           exclude: [...new Set(exclude)].slice(0, 35),
-          seedArtistId: Number(opts?.seedArtistId || 0),
+          seedArtistId: state.waveSeedArtistId,
           seedPlaylistId: state.waveSeedPlaylistId,
         }),
       );
@@ -4729,6 +4739,7 @@ export function createMusicPlatformController({
       const data = await api(
         buildWaveUrl({
           exclude,
+          seedArtistId: state.waveSeedArtistId,
           seedPlaylistId: state.waveSeedPlaylistId,
         }),
       );

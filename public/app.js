@@ -812,14 +812,20 @@ $('#settings-import-external')?.addEventListener('click', () => {
   musicPlatform.openExternalImport();
 });
 
-const ALL_WAVE_SOURCES = ['deezer', 'ytmusic', 'playlists', 'musicmap'];
+const ALL_WAVE_SOURCES = ['yandex', 'ytmusic', 'deezer', 'musicmap'];
 function loadWaveSourcesSet() {
   const raw = (localStorage.getItem('wave-sources') || '').trim();
   if (!raw) return new Set(ALL_WAVE_SOURCES);
-  const list = raw
+  const tokens = raw
     .split(',')
     .map((s) => s.trim().toLowerCase())
-    .filter((s) => ALL_WAVE_SOURCES.includes(s));
+    .filter(Boolean);
+  const hadLegacyPlaylists = tokens.includes('playlists');
+  const hadYandex = tokens.includes('yandex');
+  const list = tokens.filter((s) => ALL_WAVE_SOURCES.includes(s));
+  if (hadLegacyPlaylists && !hadYandex) {
+    list.unshift('yandex');
+  }
   return new Set(list.length ? list : ALL_WAVE_SOURCES);
 }
 const activeWaveSources = loadWaveSourcesSet();
