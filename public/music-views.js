@@ -86,7 +86,7 @@ export function createMusicPlatformController({
   onLyricsOffsetsSynced,
 }) {
   const state = {
-    mode: localStorage.getItem('app-mode') || 'listener',
+    mode: 'listener',
     searchSource: 'catalog', // 'catalog' | 'youtube' | 'soundcloud'
     catalogType: 'all', // 'all' | 'tracks' | 'artists' | 'albums'
     query: '',
@@ -1418,7 +1418,7 @@ export function createMusicPlatformController({
   }
 
   function getAllFavoriteTracks() {
-    const localFavs = (state.mode === 'studio' ? [] : getLocalJobs())
+    const localFavs = getLocalJobs()
       .filter((j) => j.status === 'done' && !j.deletedAt && j.favorite)
       .map(jobToMusicTrack);
     return dedupeCanonicalTracks(state.library.favorites, localFavs);
@@ -3487,7 +3487,7 @@ export function createMusicPlatformController({
 
   // --- Redesigned Listener Library View ---
   function getMergedAllTracks() {
-    const localTracks = (state.mode === 'studio' ? [] : getLocalJobs())
+    const localTracks = getLocalJobs()
       .filter((j) => j.status === 'done' && !j.deletedAt)
       .map(jobToMusicTrack);
     return dedupeCanonicalTracks(state.library.savedTracks, localTracks);
@@ -3521,7 +3521,7 @@ export function createMusicPlatformController({
           event.currentTarget,
           'playlist-name-panel history-confirm',
           `<header><h2>Очистить историю?</h2><button class="music-row-btn" data-dismiss aria-label="Закрыть">${iconMarkup('close')}</button></header>
-          <p>Удалятся все записи о прослушивании в режиме «${mode === 'studio' ? 'Студия' : 'Слушатель'}». Треки, плейлисты и история поиска останутся.</p>
+          <p>Удалятся все записи о прослушивании. Треки, плейлисты и история поиска останутся.</p>
           <button type="button" class="music-btn-primary" data-confirm>Очистить историю</button>`,
         );
         panel.querySelector('[data-confirm]').onclick = async (e) => {
@@ -3991,7 +3991,7 @@ export function createMusicPlatformController({
         event.currentTarget,
         'playlist-name-panel history-confirm',
         `<header><h2>Очистить историю?</h2><button class="music-row-btn" data-dismiss aria-label="Закрыть">${iconMarkup('close')}</button></header>
-        <p>Удалятся все записи о прослушивании в режиме «${mode === 'studio' ? 'Студия' : 'Слушатель'}».</p>
+        <p>Удалятся все записи о прослушивании.</p>
         <button type="button" class="music-btn-primary" data-confirm>Очистить историю</button>`,
       );
       panel.querySelector('[data-confirm]').onclick = async (e) => {
@@ -4324,115 +4324,6 @@ export function createMusicPlatformController({
     }
   }
 
-  function openModePicker() {
-    const modeButton = document.querySelector('#mode-toggle-pill');
-    const panel = showPanel(
-      modeButton,
-      'mode-picker-dialog',
-      '<header><h2>Выберите режим</h2><button type="button" class="music-row-btn" data-dismiss aria-label="Закрыть">' +
-        iconMarkup('close') +
-        '</button></header>' +
-        '<div class="mode-cards">' +
-        [
-          [
-            'listener',
-            'headphones',
-            'Слушатель',
-            'Ищите песни и альбомы, слушайте онлайн, читайте тексты и собирайте плейлисты. Скачивать треки заранее не нужно.',
-          ],
-          [
-            'studio',
-            'sliders-horizontal',
-            'Студия',
-            'Загружайте аудио с YouTube и SoundCloud или с компьютера. Выбирайте формат, обрезайте треки, определяйте темп и тональность.',
-          ],
-        ]
-          .map(
-            ([id, icon, label, description]) =>
-              '<button type="button" class="mode-card" data-pick-mode="' +
-              id +
-              '" aria-pressed="' +
-              (state.mode === id) +
-              '"><span class="mode-card-icon">' +
-              iconMarkup(icon) +
-              '</span><span><strong>' +
-              label +
-              '</strong><span>' +
-              description +
-              '</span></span>' +
-              (state.mode === id ? iconMarkup('check') : '') +
-              '</button>',
-          )
-          .join('') +
-        '</div><p>У каждого режима своя библиотека. При смене режима музыка остановится.</p>',
-      () => {
-        localStorage.setItem('mode-chosen', 'true');
-        localStorage.setItem('app-mode', state.mode);
-      },
-    );
-    for (const btn of panel.querySelectorAll('[data-pick-mode]')) {
-      btn.onclick = () => {
-        panel.hidePopover();
-        setMode(btn.dataset.pickMode);
-      };
-    }
-    panel.querySelector('[aria-pressed=true]').focus({ preventScroll: true });
-  }
-
-  function setMode(nextMode) {
-    const clean = nextMode === 'studio' ? 'studio' : 'listener';
-    const changed = state.mode !== clean;
-    state.mode = clean;
-    document.body.dataset.mode = clean;
-    localStorage.setItem('app-mode', clean);
-    localStorage.setItem('mode-chosen', 'true');
-    localStorage.setItem('intro-complete', 'true');
-    document.querySelector('.intro-dialog')?.close?.();
-    if (!changed) return;
-    for (const batch of albumBatches.values()) batch.stop = true;
-    albumBatches.clear();
-    if (state.mode === 'listener') document.body.classList.remove('inspector-drawer');
-    ++libraryRequest;
-    clearTimeout(searchTimer);
-    searchAbort?.abort();
-    visibleRows.disconnect();
-    creditQueue.clear();
-    checked.clear();
-    trackRegistry.clear();
-    for (const key of Object.keys(state.library)) state.library[key] = [];
-    state.homeMix = null;
-    state.homeMixKey = '';
-    state.favoritesQuery = '';
-    state.favoritesOfflineOnly = false;
-    state.detail = null;
-    detailStack.length = 0;
-    state.activePlaylistId = '';
-    state.libraryTab = 'tracks';
-    state.libraryQuery = '';
-    state.offlineOnly = false;
-    state.query = '';
-    document
-      .querySelector('.source-switcher-panel:popover-open, .history-confirm:popover-open')
-      ?.hidePopover();
-    catalogRoot?.querySelector('#device-matches')?.remove();
-    state.searchData = null;
-    if (detailRoot) detailRoot.replaceChildren();
-    listenerLibraryRoot.querySelector('#listener-library-search').value = '';
-    const offline = listenerLibraryRoot.querySelector('#listener-offline-toggle');
-    offline?.classList.remove('active');
-    offline?.setAttribute('aria-pressed', 'false');
-    catalogRoot.querySelector('#catalog-search-input').value = '';
-    catalogRoot.querySelector('#catalog-search-clear').hidden = true;
-    if (state.searchSource !== 'catalog') {
-      catalogRoot.querySelector('#discover-query').value = '';
-      catalogRoot.querySelector('[data-search-source=catalog]').click();
-    }
-    onSidebarPlaylistsChanged?.([], '');
-    onModeChanged?.(clean);
-    void renderCatalogSearch();
-    void refreshMusicLibrary();
-  }
-
   async function openSourceSwitcher(track, anchor) {
     if (!track || track.source === 'local' || !anchor?.isConnected) return;
     const mode = state.mode;
@@ -4547,28 +4438,6 @@ export function createMusicPlatformController({
       void runCatalogSearch('');
       input?.focus();
     });
-
-    for (const btn of root.querySelectorAll('[data-search-source]')) {
-      btn.addEventListener('click', () => {
-        const next = btn.dataset.searchSource;
-        if (next === 'catalog' && state.searchSource !== next) onCloseRawSource?.();
-        state.searchSource = next;
-        const srcGroup = root.querySelector('.source-switcher');
-        if (srcGroup) selectPillButton(srcGroup, 'data-search-source', next);
-        const isCat = next === 'catalog';
-        const rawQuery = root.querySelector('#discover-query');
-        const query = root.querySelector('#raw-search-box').hidden ? input.value : rawQuery.value;
-        input.value = query;
-        clearBtn.hidden = !query;
-        root.querySelector('.catalog-input-wrap').hidden = !isCat;
-        clearTimeout(searchTimer);
-        root.querySelector('#catalog-mode-box').hidden = !isCat;
-        root.querySelector('#raw-search-box').hidden = isCat;
-        if (!isCat) onSwitchRawSource?.(next, input?.value || '');
-        else if (query !== state.query) void runCatalogSearch(query, { record: false });
-        else void renderCatalogSearch();
-      });
-    }
 
     for (const btn of root.querySelectorAll('[data-catalog-type]')) {
       btn.addEventListener('click', () => {
@@ -4960,8 +4829,6 @@ export function createMusicPlatformController({
     openPlaylist,
     openCatalogPlaylist,
     promptNewPlaylist,
-    openModePicker,
-    setMode,
     openSourceSwitcher,
     toggleLike,
     dislikeTrack,

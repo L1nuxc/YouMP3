@@ -22,7 +22,6 @@
     ],
     "resources": {
       "../public/**/*": "public/",
-      "../src/description-music.mjs": "src/description-music.mjs",
       "../tools/yt-dlp.exe": "tools/yt-dlp.exe",
       "../tools/ffmpeg.exe": "tools/ffmpeg.exe",
       "../LICENSE": "LICENSE",

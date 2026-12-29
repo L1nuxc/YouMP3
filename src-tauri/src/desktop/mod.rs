@@ -288,11 +288,7 @@ async fn resolve_deck_source(
     }
 
     // 2) Disk-cached catalog track -> instant 0ms local file open
-    let profile = if req.mode.as_deref() == Some("studio") {
-        &state.app_state.studio
-    } else {
-        &state.app_state.listener
-    };
+    let profile = &state.app_state.listener;
     if let Some(cached_path) = profile.resolver.cached_file_path(&req.track_id) {
         let ext = cached_path
             .extension()

@@ -47,13 +47,19 @@ pub struct BackupAlbum {
     pub tracks: Option<Vec<BackupAlbumTrackRef>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ModeCollection {
+    #[serde(default)]
     pub tracks: Vec<Track>,
+    #[serde(default)]
     pub favorites: Vec<String>,
+    #[serde(default)]
     pub saved: Vec<String>,
+    #[serde(default)]
     pub playlists: Vec<BackupPlaylist>,
+    #[serde(default)]
     pub artists: Vec<FollowedArtist>,
+    #[serde(default)]
     pub albums: Vec<BackupAlbum>,
 }
 
@@ -61,6 +67,7 @@ pub struct ModeCollection {
 pub struct CollectionsSnapshot {
     pub version: u32,
     pub listener: ModeCollection,
+    #[serde(default)]
     pub studio: ModeCollection,
 }
 
@@ -143,11 +150,11 @@ fn export_mode(db: &MusicDb) -> ModeCollection {
     }
 }
 
-pub fn export_collections(listener: &MusicDb, studio: &MusicDb) -> Result<CollectionsSnapshot> {
+pub fn export_collections(listener: &MusicDb) -> Result<CollectionsSnapshot> {
     let snap = CollectionsSnapshot {
         version: 1,
         listener: export_mode(listener),
-        studio: export_mode(studio),
+        studio: ModeCollection::default(),
     };
     validate_collections(Some(&snap))?;
     Ok(snap)
@@ -182,7 +189,7 @@ pub fn validate_collections(snapshot: Option<&CollectionsSnapshot>) -> Result<()
                     && track_ids.insert(t.id.as_str())
                     && matches!(
                         t.source.as_str(),
-                        "local" | "deezer" | "youtube" | "soundcloud"
+                        "local" | "deezer" | "yandex" | "itunes" | "youtube" | "soundcloud"
                     )
                     && t.title.len() <= 16384
                     && t.artist.len() <= 16384
@@ -266,7 +273,6 @@ pub fn validate_collections(snapshot: Option<&CollectionsSnapshot>) -> Result<()
 pub fn import_collections<F>(
     snapshot: Option<&CollectionsSnapshot>,
     listener: &MusicDb,
-    studio: &MusicDb,
     available: F,
 ) -> Result<usize>
 where
@@ -276,8 +282,6 @@ where
         return Ok(0);
     };
     validate_collections(Some(snap))?;
-    let mut count = 0;
-    count += listener.merge_collections(&snap.listener, |id| available(id, "listener"))?;
-    count += studio.merge_collections(&snap.studio, |id| available(id, "studio"))?;
+    let count = listener.merge_collections(&snap.listener, |id| available(id, "listener"))?;
     Ok(count)
 }

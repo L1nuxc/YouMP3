@@ -1,6 +1,4 @@
 use crate::models::Job;
-use crate::services::analyzer::{analyze_audio_file, compute_waveform_native};
-use crate::utils::description_music::description_music;
 use crate::utils::media::safe_name;
 use crate::utils::options::{conversion_args, encode_args};
 use crate::AppState;
@@ -8,7 +6,7 @@ use anyhow::{anyhow, Result};
 use futures_util::StreamExt;
 use once_cell::sync::Lazy;
 use regex::Regex;
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::Ordering;
@@ -194,70 +192,6 @@ pub fn parse_duration_from_probe(probe: &str) -> Option<f64> {
     }
 }
 
-pub async fn compute_waveform(ffmpeg: &Path, file: &Path, duration: f64) -> Result<Value> {
-    // Primary path: 100% pure-Rust Symphonia decoding on a BELOW_NORMAL priority thread (no ffmpeg.exe!)
-    if let Ok(val) = compute_waveform_native(file, duration).await {
-        return Ok(val);
-    }
-
-    // Fallback for exotic codecs unsupported by Symphonia
-    if !duration.is_finite() || duration <= 0.0 {
-        return Err(anyhow!("Некорректная длительность аудио."));
-    }
-    let mut cmd = Command::new(ffmpeg);
-    #[cfg(windows)]
-    {
-        cmd.creation_flags(0x08000000);
-    }
-    cmd.args([
-        "-nostdin",
-        "-v",
-        "error",
-        "-protocol_whitelist",
-        "file,pipe",
-        "-i",
-    ])
-    .arg(file)
-    .args(["-vn", "-ac", "1", "-ar", "4000", "-f", "f32le", "pipe:1"])
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
-
-    let out = tokio::time::timeout(Duration::from_secs(60), cmd.output())
-        .await
-        .map_err(|_| anyhow!("Не удалось построить волну за 60 секунд."))??;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        return Err(anyhow!(if err.trim().is_empty() {
-            "Не удалось прочитать аудио.".to_string()
-        } else {
-            err.to_string()
-        }));
-    }
-
-    let mut peaks = vec![0.0f64; 900];
-    let total_samples = duration * 4000.0;
-    for (idx, chunk) in out.stdout.chunks_exact(4).enumerate() {
-        let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]).abs() as f64;
-        if v.is_finite() {
-            let bin = (((idx as f64) / total_samples) * 900.0).floor() as usize;
-            let clamped = bin.min(899);
-            if v > peaks[clamped] {
-                peaks[clamped] = v;
-            }
-        }
-    }
-    let max_val = peaks
-        .iter()
-        .copied()
-        .fold(0.0f64, f64::max)
-        .max(1e-12);
-    let normalized: Vec<f64> = peaks
-        .into_iter()
-        .map(|v| (((v / max_val).sqrt()) * 1000.0).round() / 1000.0)
-        .collect();
-    Ok(json!({ "duration": duration, "peaks": normalized }))
-}
-
 async fn clean_job_temp_files(dir: &Path) {
     if let Ok(mut rd) = fs::read_dir(dir).await {
         while let Ok(Some(entry)) = rd.next_entry().await {
@@ -381,70 +315,6 @@ async fn process_single_job(state: &Arc<AppState>, job_id: &str) {
             return Ok(());
         }
 
-        if job.kind.as_deref() == Some("trim") {
-            let parent_id = job.parent_id.clone().unwrap_or_default();
-            let parent = state.jobs.read().get(&parent_id).cloned();
-            let Some(parent) = parent else {
-                return Err(anyhow!("Исходник недоступен."));
-            };
-            if parent.status != "done"
-                || parent.deleted_at.is_some()
-                || parent.editing.unwrap_or(false)
-            {
-                return Err(anyhow!("Исходник недоступен."));
-            }
-            let out_file = format!("audio.{}", job.format);
-            job.status = "converting".into();
-            job.file = Some(out_file.clone());
-            if parent.cover.unwrap_or(false)
-                && job.settings.as_ref().map(|s| s.cover).unwrap_or(true)
-            {
-                let _ = fs::copy(
-                    state.downloads_dir.join(&parent.id).join("cover.jpg"),
-                    dir.join("cover.jpg"),
-                )
-                .await;
-                job.cover = Some(true);
-            }
-            {
-                let mut map = state.jobs.write();
-                map.insert(job.id.clone(), job.clone());
-            }
-            state.invalidate_jobs_cache();
-            let cover_path = if job.cover.unwrap_or(false) {
-                Some(dir.join("cover.jpg"))
-            } else {
-                None
-            };
-            let args = encode_args(
-                &job,
-                cover_path.as_deref(),
-                &state
-                    .downloads_dir
-                    .join(&parent.id)
-                    .join(parent.file.as_deref().unwrap_or("")),
-                &dir.join(&out_file),
-            );
-            run_command_capture(&state.ffmpeg, &args, 1800, Some(&job.id), Some(state), |_| {})
-                .await?;
-            let meta = fs::metadata(dir.join(&out_file)).await?;
-            job.size = Some(meta.len());
-            job.progress = 100.0;
-            if state
-                .jobs
-                .read()
-                .get(&job.id)
-                .map(|j| j.status == "canceled")
-                .unwrap_or(false)
-            {
-                return Ok(());
-            }
-            export_job_file(state, &mut job).await;
-            job.status = "done".into();
-            state.jobs.write().insert(job.id.clone(), job);
-            return Ok(());
-        }
-
         clean_job_temp_files(&dir).await;
         {
             if let Some(j) = state.jobs.write().get_mut(job_id) {
@@ -527,7 +397,6 @@ async fn process_single_job(state: &Arc<AppState>, job_id: &str) {
             .chars()
             .take(60000)
             .collect();
-        let desc_analysis = serde_json::to_value(description_music(&desc)).ok();
         let meta = job.catalog_meta.clone();
         let title: String = meta
             .as_ref()
@@ -561,7 +430,6 @@ async fn process_single_job(state: &Arc<AppState>, job_id: &str) {
             .collect();
 
         job.description = Some(desc);
-        job.description_analysis = desc_analysis;
         job.title = title.clone();
         job.track = Some(title);
         job.artist = Some(artist);
@@ -729,96 +597,3 @@ async fn process_single_job(state: &Arc<AppState>, job_id: &str) {
     let _ = state.persist_jobs().await;
 }
 
-pub fn start_analysis(state: Arc<AppState>, job_id: String) {
-    state.analyzing.store(true, Ordering::SeqCst);
-    tokio::spawn(async move {
-        let res: Result<()> = async {
-            let job_opt = {
-                let mut map = state.jobs.write();
-                if let Some(j) = map.get_mut(&job_id) {
-                    j.analysis_status = Some("running".into());
-                    j.analysis_error = None;
-                    Some(j.clone())
-                } else {
-                    None
-                }
-            };
-            let _ = state.persist_jobs().await;
-            let Some(mut job) = job_opt else {
-                return Ok(());
-            };
-
-            if job.url.is_some() && job.description.is_none() {
-                let args = vec![
-                    "--ignore-config".into(),
-                    "--skip-download".into(),
-                    "--dump-single-json".into(),
-                    "--no-playlist".into(),
-                    "--socket-timeout".into(),
-                    "12".into(),
-                    "--".into(),
-                    job.url.clone().unwrap(),
-                ];
-                match run_command_capture(&state.ytdlp, &args, 30, None, Some(&state), |_| {}).await
-                {
-                    Ok(txt) => {
-                        if let Ok(v) = serde_json::from_str::<Value>(&txt) {
-                            let d: String = v
-                                .get("description")
-                                .and_then(|s| s.as_str())
-                                .unwrap_or("")
-                                .chars()
-                                .take(60000)
-                                .collect();
-                            job.description = Some(d);
-                        }
-                    }
-                    Err(_) => {
-                        job.description_warning =
-                            Some("Описание недоступно; используется локальный анализ.".into());
-                    }
-                }
-            }
-
-            let declared = description_music(job.description.as_deref().unwrap_or(""));
-            let need_bpm = declared.bpm.is_none();
-            let need_key = declared.key.is_none();
-            job.description_analysis = serde_json::to_value(&declared).ok();
-
-            if !need_bpm && !need_key {
-                job.analysis_status = Some("done".into());
-                state.jobs.write().insert(job.id.clone(), job);
-                let _ = state.persist_jobs().await;
-                return Ok(());
-            }
-
-            let file_path = state
-                .downloads_dir
-                .join(&job.id)
-                .join(job.file.as_deref().unwrap_or(""));
-            match analyze_audio_file(&state.ffmpeg, &file_path, need_bpm, need_key).await {
-                Ok(val) => {
-                    job.analysis = Some(val);
-                    job.analysis_status = Some("done".into());
-                }
-                Err(e) => {
-                    job.analysis_status = Some("error".into());
-                    job.analysis_error = Some(e.to_string());
-                }
-            }
-            state.jobs.write().insert(job.id.clone(), job);
-            let _ = state.persist_jobs().await;
-            Ok(())
-        }
-        .await;
-
-        if let Err(e) = res {
-            if let Some(j) = state.jobs.write().get_mut(&job_id) {
-                j.analysis_status = Some("error".into());
-                j.analysis_error = Some(e.to_string());
-            }
-            let _ = state.persist_jobs().await;
-        }
-        state.analyzing.store(false, Ordering::SeqCst);
-    });
-}

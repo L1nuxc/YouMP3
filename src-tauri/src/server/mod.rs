@@ -21,7 +21,7 @@ use tokio::net::TcpListener;
 static LOCAL_HOST_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^(127\.0\.0\.1|localhost):\d+$").unwrap());
 
-const CSP_MAIN: &str = "default-src 'self'; script-src 'self' https://w.soundcloud.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' blob:; frame-src https://www.youtube-nocookie.com https://w.soundcloud.com; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+const CSP_MAIN: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' blob:; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 const CSP_AUTH: &str = "default-src 'self'; script-src 'self' 'unsafe-inline' https://www.gstatic.com https://apis.google.com https://*.firebaseapp.com https://accounts.google.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://*.googleusercontent.com; frame-src 'self' https://*.firebaseapp.com https://accounts.google.com; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost https://*.googleapis.com https://*.firebaseapp.com https://www.gstatic.com; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 
 async fn security_middleware(
@@ -55,7 +55,6 @@ async fn security_middleware(
     let method = req.method().clone();
     if state.in_maintenance.load(Ordering::SeqCst)
         && method == Method::POST
-        && path != "/api/search"
         && !path.starts_with("/api/auth/")
         && !path.starts_with("/api/desktop/")
     {
@@ -130,10 +129,7 @@ fn asset_relative_path(url_path: &str) -> Option<&'static str> {
         "/icons.js" => Some("public/icons.js"),
         "/lucide.svg" => Some("public/lucide.svg"),
         "/check.svg" => Some("public/check.svg"),
-        "/library-view.js" => Some("public/library-view.js"),
         "/logo.svg" => Some("public/logo.svg"),
-        "/timeline.css" => Some("public/timeline.css"),
-        "/description-music.mjs" => Some("src/description-music.mjs"),
         "/style.css" => Some("public/style.css"),
         "/app.js" => Some("public/app.js"),
         _ => None,
@@ -380,28 +376,10 @@ fn router_with_routes(state: Arc<AppState>, routes: Router<Arc<AppState>>) -> Ro
         )
         .route("/api/storage", get(studio_routes::get_storage))
         .route("/api/storage/clean", post(studio_routes::post_storage_clean))
-        .route(
-            "/api/jobs",
-            get(studio_routes::get_jobs).post(studio_routes::post_jobs),
-        )
-        .route("/api/correct/{id}", post(studio_routes::post_correct))
-        .route("/api/art/{id}", post(studio_routes::post_art))
-        .route("/api/metadata/{id}", post(studio_routes::post_metadata))
-        .route("/api/wave/{id}", get(studio_routes::get_wave))
-        .route("/api/description/{id}", get(studio_routes::get_description))
-        .route("/api/search", post(studio_routes::post_search))
-        .route(
-            "/api/search/{id}",
-            get(studio_routes::get_search).delete(studio_routes::delete_search),
-        )
+        .route("/api/jobs", get(studio_routes::get_jobs))
         .route(
             "/api/import",
             post(studio_routes::post_import).layer(DefaultBodyLimit::max(210 * 1024 * 1024)),
-        )
-        .route("/api/analyze/{id}", post(studio_routes::post_analyze))
-        .route(
-            "/api/files/{id}",
-            get(studio_routes::get_file_download).head(studio_routes::get_file_download),
         )
         // Parameterized action & media routes
         .route("/api/trash/{id}", post(|s, AxumPath(id)| studio_routes::post_library_action(s, AxumPath(("trash".into(), id)))))
@@ -409,7 +387,6 @@ fn router_with_routes(state: Arc<AppState>, routes: Router<Arc<AppState>>) -> Ro
         .route("/api/retry/{id}", post(|s, AxumPath(id)| studio_routes::post_library_action(s, AxumPath(("retry".into(), id)))))
         .route("/api/cancel/{id}", post(|s, AxumPath(id), b| studio_routes::post_job_action(s, AxumPath(("cancel".into(), id)), b)))
         .route("/api/edit/{id}", post(|s, AxumPath(id), b| studio_routes::post_job_action(s, AxumPath(("edit".into(), id)), b)))
-        .route("/api/trim/{id}", post(|s, AxumPath(id), b| studio_routes::post_job_action(s, AxumPath(("trim".into(), id)), b)))
         .route(
             "/api/stream/{id}",
             get(|s, m, h, AxumPath(id)| studio_routes::get_media(s, m, h, AxumPath(("stream".into(), id))))

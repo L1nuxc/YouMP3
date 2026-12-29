@@ -167,46 +167,6 @@ export function installLiquidMotion() {
       ),
       animateOnPage: true,
     },
-    {
-      tracker: createLiquidTracker(
-        document.querySelector('.source-tabs'),
-        'button.active',
-        'liquid-tab-bar',
-        'x',
-        'has-liquid-bar',
-      ),
-      animateOnPage: false,
-    },
-    {
-      tracker: createLiquidTracker(
-        document.querySelector('.discovery-tabs'),
-        'button.active',
-        'liquid-tab-bar',
-        'x',
-        'has-liquid-bar',
-      ),
-      animateOnPage: false,
-    },
-    {
-      tracker: createLiquidTracker(
-        document.querySelector('#formats'),
-        'button.active',
-        'liquid-chip-pill',
-        'xy',
-        'has-liquid-chip',
-      ),
-      animateOnPage: false,
-    },
-    {
-      tracker: createLiquidTracker(
-        document.querySelector('#library-sources'),
-        ':scope > button.active',
-        'liquid-chip-pill',
-        'xy',
-        'has-liquid-chip',
-      ),
-      animateOnPage: false,
-    },
   ];
 
   // Batched read-then-write sync on page/service switch (zero layout thrashing).
@@ -224,22 +184,10 @@ export function installLiquidMotion() {
 
   new MutationObserver(syncAll).observe(document.body, {
     attributes: true,
-    attributeFilter: ['data-page', 'data-service', 'data-mode'],
+    attributeFilter: ['data-page'],
   });
   window.addEventListener('resize', syncAll);
   document.fonts?.ready?.then(syncAll);
-
-  // Elastic pop burst on favorite toggle (replays reliably on every click)
-  const fav = document.querySelector('#player-favorite');
-  if (fav) {
-    fav.addEventListener('animationend', () => fav.classList.remove('pop-burst'));
-    fav.addEventListener('click', () => {
-      if (fav.disabled || document.querySelector('#player')?.classList.contains('is-empty')) return;
-      fav.classList.remove('pop-burst');
-      void fav.offsetWidth;
-      fav.classList.add('pop-burst');
-    });
-  }
 
   syncAll();
 }

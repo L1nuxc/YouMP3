@@ -1,4 +1,3 @@
-import { descriptionMusic } from './src/description-music.mjs';
 import { correction } from './src/edits.mjs';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
@@ -272,7 +271,7 @@ async function analyze(job) {
       job.descriptionWarning = 'Описание недоступно; используется локальный анализ.';
     }
   }
-  job.descriptionAnalysis = descriptionMusic(job.description);
+  job.descriptionAnalysis = { bpm: null, key: null };
   const declared = job.descriptionAnalysis;
   const needs = { bpm: !declared.bpm, key: !declared.key };
   if (!needs.bpm && !needs.key) {
@@ -536,7 +535,7 @@ async function processJob(job) {
     )
       throw new Error('Этот трек уже есть в библиотеке (распознана короткая ссылка).');
     job.description = String(info.description || '').slice(0, 60000);
-    job.descriptionAnalysis = descriptionMusic(job.description);
+    job.descriptionAnalysis = { bpm: null, key: null };
     const meta = job.catalogMeta;
     job.title = String(meta?.title || info.track || info.title || 'Без названия').slice(0, 500);
     job.track = job.title;
@@ -1487,10 +1486,7 @@ export const server = http.createServer(async (req, res) => {
       '/icons.js': 'icons.js',
       '/lucide.svg': 'lucide.svg',
       '/check.svg': 'check.svg',
-      '/library-view.js': 'library-view.js',
       '/logo.svg': 'logo.svg',
-      '/timeline.css': 'timeline.css',
-      '/description-music.mjs': '../src/description-music.mjs',
       '/': 'index.html',
       '/style.css': 'style.css',
       '/app.js': 'app.js',

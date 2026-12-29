@@ -6,7 +6,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { validate, encodeArgs } from '../src/options.mjs';
-import { descriptionMusic } from '../src/description-music.mjs';
 import { safeName } from '../src/media.mjs';
 import { waveform } from '../src/waveform.mjs';
 import { backupLibrary, restoreLibrary } from '../src/storage.mjs';
@@ -93,18 +92,6 @@ test('FFmpeg trim with start > 0, fades, and cover preserves audio energy and co
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
-});
-
-test('uppercase M key shorthand parses as major, not minor', () => {
-  const fSharpMaj = descriptionMusic('BPM: 140\nKey: F#M');
-  assert.equal(fSharpMaj.key, 'F#');
-  assert.equal(fSharpMaj.scale, 'major');
-  const cMaj = descriptionMusic('Key: CM');
-  assert.equal(cMaj.key, 'C');
-  assert.equal(cMaj.scale, 'major');
-  const cMin = descriptionMusic('Key: Cm');
-  assert.equal(cMin.key, 'C');
-  assert.equal(cMin.scale, 'minor');
 });
 
 test('validation rejects prototype format names, safeName trims trailing dots after slicing, waveform rejects <= 0 duration', async () => {

@@ -1,6 +1,4 @@
 pub mod artist_search;
-pub mod description_music;
-pub mod edits;
 pub mod media;
 pub mod options;
 

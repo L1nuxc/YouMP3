@@ -14,7 +14,6 @@ use crate::services::catalog::CatalogService;
 use crate::services::firebase_sync::FirebaseSync;
 use crate::services::jobs::{pump_jobs, terminate_pid};
 use crate::services::resolver::AudioResolver;
-use crate::services::search::SearchResultItem;
 use crate::services::{
     build_http_client_with_proxy, build_media_client_with_proxy, build_no_redirect_client_with_proxy,
 };
@@ -46,15 +45,6 @@ pub struct ProfileState {
     pub resolver: Arc<AudioResolver>,
 }
 
-pub struct SearchTaskState {
-    pub id: String,
-    pub key: String,
-    pub status: String,
-    pub created: i64,
-    pub items: Vec<SearchResultItem>,
-    pub error: Option<String>,
-}
-
 pub struct AppConfig {
     pub root_dir: PathBuf,
     pub downloads_dir: PathBuf,
@@ -81,16 +71,11 @@ pub struct AppState {
     pub warnings: Mutex<Vec<String>>,
     pub catalog: Arc<CatalogService>,
     pub listener: ProfileState,
-    pub studio: ProfileState,
     pub firebase_sync: Arc<FirebaseSync>,
-    pub waves: DashMap<String, Value>,
-    pub descriptions: DashMap<String, Value>,
-    pub searches: DashMap<String, SearchTaskState>,
     pub cover_cache: DashMap<String, (String, axum::body::Bytes)>,
     pub active_pids: DashSet<u32>,
     pub job_pids: DashMap<String, u32>,
     pub working: AtomicBool,
-    pub analyzing: AtomicBool,
     pub in_maintenance: AtomicBool,
     pub maintenance_lock: tokio::sync::Mutex<()>,
     health_cache: Mutex<Option<Value>>,
@@ -217,23 +202,12 @@ impl AppState {
         let catalog = CatalogService::new(http_client.clone());
 
         let listener_db = Arc::new(MusicDb::open(&cfg.downloads_dir, "listener")?);
-        let studio_db = Arc::new(MusicDb::open(&cfg.downloads_dir, "studio")?);
         let legacy_listener_jobs = listener_db.linked_job_ids();
 
         let listener_resolver = AudioResolver::new(
             listener_db.clone(),
             true,
             cfg.downloads_dir.join("audio-cache"),
-            cfg.ytdlp.clone(),
-            cfg.ffmpeg.clone(),
-            http_client.clone(),
-            media_client.clone(),
-            no_redirect_client.clone(),
-        );
-        let studio_resolver = AudioResolver::new(
-            studio_db.clone(),
-            false,
-            cfg.downloads_dir.join("audio-cache-studio"),
             cfg.ytdlp.clone(),
             cfg.ffmpeg.clone(),
             http_client.clone(),
@@ -267,33 +241,19 @@ impl AppState {
                 db: listener_db,
                 resolver: listener_resolver,
             },
-            studio: ProfileState {
-                db: studio_db,
-                resolver: studio_resolver,
-            },
             firebase_sync,
-            waves: DashMap::new(),
-            descriptions: DashMap::new(),
-            searches: DashMap::new(),
             cover_cache: DashMap::new(),
             active_pids: DashSet::new(),
             job_pids: DashMap::new(),
             working: AtomicBool::new(false),
-            analyzing: AtomicBool::new(false),
             in_maintenance: AtomicBool::new(false),
             maintenance_lock: tokio::sync::Mutex::new(()),
             health_cache: Mutex::new(None),
         }))
     }
 
-    pub fn job_mode<'a>(&self, job: &'a Job) -> &'a str {
-        if let Some(m) = job.library_mode.as_deref() {
-            m
-        } else if self.legacy_listener_jobs.contains(&job.id) {
-            "listener"
-        } else {
-            "studio"
-        }
+    pub fn job_mode<'a>(&self, _job: &'a Job) -> &'a str {
+        "listener"
     }
 
     pub fn invalidate_jobs_cache(&self) {
@@ -317,7 +277,7 @@ impl AppState {
     }
 
     pub fn is_busy(&self) -> bool {
-        if self.in_maintenance.load(Ordering::SeqCst) || self.analyzing.load(Ordering::SeqCst) {
+        if self.in_maintenance.load(Ordering::SeqCst) {
             return true;
         }
         let map = self.jobs.read();
@@ -411,7 +371,7 @@ impl AppState {
                 })
                 .collect();
             let prefs = self.preferences.read().clone();
-            let collections = export_collections(&self.listener.db, &self.studio.db)?;
+            let collections = export_collections(&self.listener.db)?;
             backup_library(
                 &self.downloads_dir,
                 folder,
@@ -463,13 +423,11 @@ impl AppState {
             let collections = import_collections(
                 restored.music.as_ref(),
                 &self.listener.db,
-                &self.studio.db,
-                |id, mode| {
+                |id, _mode| {
                     jobs_snap
                         .get(id)
                         .map(|j| {
-                            self.job_mode(j) == mode
-                                && j.status == "done"
+                            j.status == "done"
                                 && j.deleted_at.is_none()
                                 && !j.missing.unwrap_or(false)
                         })
@@ -621,7 +579,6 @@ impl AppState {
     pub fn shutdown(&self) {
         self.firebase_sync.stop_timers();
         self.listener.resolver.close();
-        self.studio.resolver.close();
         for pid in self.active_pids.iter() {
             terminate_pid(*pid);
         }

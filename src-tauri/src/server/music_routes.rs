@@ -40,30 +40,16 @@ fn json_err(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(json!({ "error": msg.into() }))).into_response()
 }
 
-fn pick_mode<'a>(headers: &'a HeaderMap, params: &'a HashMap<String, String>) -> &'static str {
-    let req_mode = headers
-        .get("x-yoump3-mode")
-        .and_then(|v| v.to_str().ok())
-        .or_else(|| params.get("mode").map(|s| s.as_str()));
-    if req_mode == Some("studio") {
-        "studio"
-    } else {
-        "listener"
-    }
+fn pick_mode<'a>(_headers: &'a HeaderMap, _params: &'a HashMap<String, String>) -> &'static str {
+    "listener"
 }
 
-fn get_profile<'a>(state: &'a AppState, mode: &str) -> &'a ProfileState {
-    if mode == "studio" {
-        &state.studio
-    } else {
-        &state.listener
-    }
+fn get_profile<'a>(state: &'a AppState, _mode: &str) -> &'a ProfileState {
+    &state.listener
 }
 
-fn maybe_schedule_sync(state: &AppState, mode: &str) {
-    if mode == "listener" {
-        state.firebase_sync.schedule_push();
-    }
+fn maybe_schedule_sync(state: &AppState, _mode: &str) {
+    state.firebase_sync.schedule_push();
 }
 
 fn parse_json_body(bytes: &[u8], optional: bool) -> Result<Value, Response> {

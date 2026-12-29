@@ -1128,9 +1128,6 @@ export function createYaMusicPlayerUI({
         ${t.album_id > 0 && callbacks.onOpenAlbum ? `<button type="button" data-action="album" data-id="${escapeHtml(t.album_id)}">${iconMarkup('disc-3')}К альбому</button>` : ''}
         ${!local && callbacks.onDownloadTrack ? `<button type="button" data-action="download-track" data-id="${escapeHtml(id)}">${iconMarkup('download')}Скачать MP3/FLAC</button>` : ''}
         ${!local && callbacks.onSwitchSource ? `<button type="button" data-action="switch-source" data-id="${escapeHtml(id)}">${iconMarkup('layers')}Сменить источник аудио</button>` : ''}
-        ${local && callbacks.onAnalyzeTrack ? `<button type="button" data-action="analyze-track" data-id="${escapeHtml(id)}">${iconMarkup('activity')}Анализ BPM / тональности</button>` : ''}
-        ${local && callbacks.onTrimTrack ? `<button type="button" data-action="trim-track" data-id="${escapeHtml(id)}">${iconMarkup('scissors')}Обрезать фрагмент</button>` : ''}
-        ${local && callbacks.onEditMetadata ? `<button type="button" data-action="edit-metadata" data-id="${escapeHtml(id)}">${iconMarkup('sliders-horizontal')}Редактировать теги</button>` : ''}
         ${local && callbacks.onDeleteLocal ? `<button type="button" class="danger-text" data-action="delete-local" data-id="${escapeHtml(id)}">${iconMarkup('trash-2')}Удалить из библиотеки</button>` : ''}
         ${sourceUrl ? `<button type="button" data-action="open-original" data-id="${escapeHtml(id)}">${iconMarkup('arrow-up-right')}${escapeHtml(originalLinkLabel(sourceUrl))}</button>` : ''}
       </div>`;
@@ -2269,12 +2266,6 @@ export function createYaMusicPlayerUI({
       } else if (action === 'download-track') {
         const track = resolveTrack(id);
         if (track) callbacks.onDownloadTrack?.(track);
-      } else if (action === 'analyze-track') {
-        const track = resolveTrack(id);
-        if (track) callbacks.onAnalyzeTrack?.(track);
-      } else if (action === 'trim-track') {
-        const track = resolveTrack(id);
-        if (track) callbacks.onTrimTrack?.(track);
       } else if (action === 'switch-source') {
         const track = resolveTrack(id);
         if (track) callbacks.onSwitchSource?.(track, menuAnchor);
@@ -2286,9 +2277,6 @@ export function createYaMusicPlayerUI({
         if (track && track.artist_id > 0) {
           callbacks.onDislikeArtist?.({ id: track.artist_id, name: track.artist || '' });
         }
-      } else if (action === 'edit-metadata') {
-        const track = resolveTrack(id);
-        if (track) callbacks.onEditMetadata?.(track);
       } else if (action === 'delete-local') {
         const track = resolveTrack(id);
         if (track) callbacks.onDeleteLocal?.(track);
@@ -2602,7 +2590,6 @@ export function createYaMusicPlayerUI({
       const animate =
         mix?.kind === 'crossfade' &&
         mix.to === engine.current &&
-        document.body.dataset.mode !== 'studio' &&
         interfaceMotion();
       const bar = animate && captureMix(barEl, false);
       const full = animate && expanded && captureMix(dialogEl, true);

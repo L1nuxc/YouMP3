@@ -671,7 +671,7 @@ export class MusicPlayer extends EventTarget {
     return {
       trackId: id,
       streamUrl: this.resolveStreamUrl(track, refresh),
-      mode: document.body.dataset.mode || 'listener',
+      mode: 'listener',
       jobId: localJobId,
       title: track.title || '',
       artist: getTrackArtists(track)
@@ -1238,7 +1238,7 @@ export class MusicPlayer extends EventTarget {
       return `/api/stream/${encodeURIComponent(track.job_id || id)}`;
     }
     const params = new URLSearchParams();
-    params.set('mode', document.body.dataset.mode || 'listener');
+    params.set('mode', 'listener');
     if (refresh) params.set('refresh', '1');
     if (track.title) params.set('title', track.title);
     if (track.artist) params.set('artist', track.artist);
@@ -1258,8 +1258,7 @@ export class MusicPlayer extends EventTarget {
       this.remote ||
       !this.current ||
       this.offlineSource?.(getTrackId(this.current)) ||
-      typeof window === 'undefined' ||
-      document.body.dataset.mode === 'studio'
+      typeof window === 'undefined'
     )
       return;
     clearTimeout(this.fullTimer);
