@@ -1457,6 +1457,7 @@ export const server = http.createServer(async (req, res) => {
       '/music-platform.css': 'music-platform.css',
       '/listener-design.css': 'listener-design.css',
       '/ym-wave.css': 'ym-wave.css',
+      '/design-v2.css': 'design-v2.css',
       '/ym-wave.js': 'ym-wave.js',
       '/artist-picker.js': 'artist-picker.js',
       '/external-import.js': 'external-import.js',

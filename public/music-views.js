@@ -253,6 +253,7 @@ export function createMusicPlatformController({
     if (!homeRoot) return;
     const hero = homeRoot.querySelector('.ym-wave-hero');
     if (!hero) return;
+    hero.dataset.waveMood = state.waveMood || 'any';
     const playingWave = isWaveActive() && (engine.playing || (engine.loading && !engine.paused));
     const hasWaveTrack = isWaveActive() && Boolean(engine.current);
 
