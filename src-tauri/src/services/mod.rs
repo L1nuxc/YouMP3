@@ -263,6 +263,21 @@ pub fn build_media_client_with_proxy(manual_proxy: Option<&str>) -> reqwest::Cli
         .expect("Failed to build media reqwest client")
 }
 
+/// Direct `.no_proxy()` client used as an automatic YouTube InnerTube + googlevideo fallback
+/// when a VPN/system proxy IP is flagged with `LOGIN_REQUIRED: Sign in to confirm you're not a bot`.
+pub fn build_direct_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .dns_resolver(Arc::new(Ipv4PreferringResolver))
+        .pool_max_idle_per_host(24)
+        .pool_idle_timeout(Duration::from_secs(90))
+        .tcp_nodelay(true)
+        .tcp_keepalive(Duration::from_secs(15))
+        .connect_timeout(Duration::from_millis(2500))
+        .build()
+        .expect("Failed to build direct reqwest client")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

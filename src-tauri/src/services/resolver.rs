@@ -40,14 +40,15 @@ const YT_PLAYER_URL: &str = "https://www.youtube.com/youtubei/v1/player?prettyPr
 const IOS_USER_AGENT: &str =
     "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
 const ANDROID_USER_AGENT: &str = "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip";
+const VISIONOS_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 const WEB_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 const MAX_CACHE_FILE_BYTES: u64 = 80 * 1024 * 1024;
 const BUDGET_BYTES: i64 = 2 * 1024 * 1024 * 1024;
 pub const MIN_MATCH_SCORE: i64 = 50;
 
-/// Strict deadline to receive the first real non-empty audio byte chunk (defeats zapret silent stalls).
-const FIRST_AUDIO_BYTE_TIMEOUT_MS: u64 = 900;
+/// Strict deadline to receive the first real non-empty audio byte chunk (defeats zapret silent stalls without killing cold TLS handshakes).
+const FIRST_AUDIO_BYTE_TIMEOUT_MS: u64 = 2200;
 /// Short preference window for YouTube if SoundCloud finishes first while YouTube already got headers.
 const YT_HEADER_PREFERENCE_MS: u64 = 120;
 /// Max concurrent background pre-warm tasks (prevents HTTP 429 / IP bans).
@@ -83,6 +84,53 @@ static CLEAN_TITLE_DASH: Lazy<Regex> =
 static CONTENT_RANGE_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?i)bytes\s+(\d+)-(\d+)/(\d+)").unwrap());
 static HOST_TOKEN_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^[a-zA-Z0-9-]+$").unwrap());
+static VISITOR_DATA_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r#""(?:VISITOR_DATA|visitorData)"\s*:\s*"([^"]+)""#).unwrap());
+static OPEN_RANGE_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(?i)^bytes=(\d+)-$").unwrap());
+
+fn yt_ua_for_url(url: &str) -> &'static str {
+    if url.contains("c=VISIONOS") {
+        VISIONOS_USER_AGENT
+    } else {
+        IOS_USER_AGENT
+    }
+}
+
+fn parse_clen_from_url(url_str: &str) -> u64 {
+    Url::parse(url_str)
+        .ok()
+        .and_then(|u| {
+            u.query_pairs()
+                .find(|(k, _)| k == "clen")
+                .and_then(|(_, v)| v.parse::<u64>().ok())
+        })
+        .unwrap_or(0)
+}
+
+fn bound_yt_range(stream_url: &str, range_hdr: Option<&str>, byte_len_hint: i64) -> Option<String> {
+    let total = if byte_len_hint > 0 {
+        byte_len_hint as u64
+    } else {
+        parse_clen_from_url(stream_url)
+    };
+    if total == 0 {
+        return range_hdr.map(|s| s.to_string());
+    }
+    match range_hdr {
+        None => Some(format!("bytes=0-{}", total - 1)),
+        Some(rh) => {
+            if let Some(caps) = OPEN_RANGE_RE.captures(rh.trim()) {
+                if let Ok(start) = caps[1].parse::<u64>() {
+                    if start < total {
+                        return Some(format!("bytes={start}-{}", total - 1));
+                    }
+                }
+            }
+            Some(rh.to_string())
+        }
+    }
+}
 
 fn normalize_for_match(s: &str) -> String {
     let lower = s.to_lowercase();
@@ -713,7 +761,11 @@ async fn fetch_range_chunk_bytes(
 ) -> Result<Bytes> {
     let range_str = format!("bytes={start}-{end}");
     let expected = (end - start + 1) as usize;
-    let ua = if is_youtube { Some(IOS_USER_AGENT) } else { None };
+    let ua = if is_youtube {
+        Some(yt_ua_for_url(primary_url))
+    } else {
+        None
+    };
     let urls: Vec<&str> = match fallback_url {
         Some(fb) => vec![primary_url, fb],
         None => vec![primary_url],
@@ -785,12 +837,15 @@ pub struct AudioResolver {
     pub ffmpeg: PathBuf,
     pub client: Client,
     pub media_client: Client,
+    pub direct_client: Client,
     pub no_redirect_client: Client,
     pub prewarm: Arc<PrewarmCache>,
     prewarm_sem: Arc<Semaphore>,
     in_flight_prewarm: Arc<DashMap<String, Arc<Notify>>>,
     in_flight_cache: Arc<DashSet<String>>,
     slow_hosts: DashMap<String, i64>,
+    yt_session_proxy: tokio::sync::Mutex<Option<(String, String, i64)>>,
+    yt_session_direct: tokio::sync::Mutex<Option<(String, String, i64)>>,
     stopped: AtomicBool,
 }
 
@@ -813,12 +868,15 @@ impl AudioResolver {
             ffmpeg,
             client,
             media_client,
+            direct_client: crate::services::build_direct_http_client(),
             no_redirect_client,
             prewarm: Arc::new(PrewarmCache::new(PREWARM_MAX_TRACKS)),
             prewarm_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_PREWARMS)),
             in_flight_prewarm: Arc::new(DashMap::new()),
             in_flight_cache: Arc::new(DashSet::new()),
             slow_hosts: DashMap::new(),
+            yt_session_proxy: tokio::sync::Mutex::new(None),
+            yt_session_direct: tokio::sync::Mutex::new(None),
             stopped: AtomicBool::new(false),
         })
     }
@@ -834,6 +892,7 @@ impl AudioResolver {
             return;
         }
         let client = self.client.clone();
+        let me = Arc::clone(self);
         tokio::spawn(async move {
             let sc_cid = soundcloud::get_client_id(&client);
             let yt_music = client
@@ -855,7 +914,8 @@ impl AudioResolver {
                 .get("https://api.deezer.com/infos")
                 .timeout(Duration::from_secs(4))
                 .send();
-            let _ = tokio::join!(sc_cid, yt_music, yt_main, sc_api, deezer);
+            let yt_direct_sess = me.get_yt_session(true);
+            let _ = tokio::join!(sc_cid, yt_music, yt_main, sc_api, deezer, yt_direct_sess);
         });
     }
 
@@ -910,12 +970,26 @@ impl AudioResolver {
     }
 
     #[inline]
-fn is_catalog_source(source: &str) -> bool {
-    matches!(source, "deezer" | "yandex" | "itunes")
-}
+    fn is_catalog_source(source: &str) -> bool {
+        matches!(source, "deezer" | "yandex" | "itunes")
+    }
 
-#[inline]
-fn is_soundcloud_track(track: &Track) -> bool {
+    #[inline]
+    fn is_youtube_provider(provider: &str) -> bool {
+        provider == "youtube" || provider == "youtube-direct"
+    }
+
+    #[inline]
+    fn media_client_for(&self, provider: &str) -> &Client {
+        if provider == "youtube-direct" {
+            &self.direct_client
+        } else {
+            &self.media_client
+        }
+    }
+
+    #[inline]
+    fn is_soundcloud_track(track: &Track) -> bool {
         track.source == "soundcloud" || track.source_url.to_lowercase().contains("soundcloud.com")
     }
 
@@ -986,9 +1060,12 @@ fn is_soundcloud_track(track: &Track) -> bool {
         Ok(items)
     }
 
-    async fn resolve_ios(&self, video_id: &str) -> Result<(String, String, i64, f64, i64)> {
-        let res = self
-            .client
+    async fn resolve_ios_with(
+        &self,
+        client: &Client,
+        video_id: &str,
+    ) -> Result<(String, String, i64, f64, i64)> {
+        let res = client
             .post(YT_PLAYER_URL)
             .header("User-Agent", IOS_USER_AGENT)
             .header("X-YouTube-Client-Name", "5")
@@ -1008,7 +1085,7 @@ fn is_soundcloud_track(track: &Track) -> bool {
                     }
                 }
             }))
-            .timeout(Duration::from_millis(4000))
+            .timeout(Duration::from_millis(5000))
             .send()
             .await?;
         if !res.status().is_success() {
@@ -1017,9 +1094,12 @@ fn is_soundcloud_track(track: &Track) -> bool {
         pick_best_yt_audio(&res.json().await?)
     }
 
-    async fn resolve_android(&self, video_id: &str) -> Result<(String, String, i64, f64, i64)> {
-        let res = self
-            .client
+    async fn resolve_android_with(
+        &self,
+        client: &Client,
+        video_id: &str,
+    ) -> Result<(String, String, i64, f64, i64)> {
+        let res = client
             .post(YT_PLAYER_URL)
             .header("User-Agent", ANDROID_USER_AGENT)
             .header("X-YouTube-Client-Name", "3")
@@ -1036,7 +1116,7 @@ fn is_soundcloud_track(track: &Track) -> bool {
                     }
                 }
             }))
-            .timeout(Duration::from_millis(4000))
+            .timeout(Duration::from_millis(5000))
             .send()
             .await?;
         if !res.status().is_success() {
@@ -1048,10 +1128,111 @@ fn is_soundcloud_track(track: &Track) -> bool {
         pick_best_yt_audio(&res.json().await?)
     }
 
-    /// Race `IOS` and `ANDROID` InnerTube player requests simultaneously; return first `Ok`.
-    async fn resolve_yt_innertube(&self, video_id: &str) -> Result<(String, String, i64, f64, i64)> {
-        let ios_fut = self.resolve_ios(video_id);
-        let android_fut = self.resolve_android(video_id);
+    async fn get_yt_session(&self, direct: bool) -> Result<(String, String)> {
+        let slot = if direct {
+            &self.yt_session_direct
+        } else {
+            &self.yt_session_proxy
+        };
+        let mut guard = slot.lock().await;
+        if let Some((ref cookies, ref visitor, exp)) = *guard {
+            if now_ms() < exp {
+                return Ok((cookies.clone(), visitor.clone()));
+            }
+        }
+        let client = if direct {
+            &self.direct_client
+        } else {
+            &self.client
+        };
+        let res = client
+            .get("https://www.youtube.com/?hl=en")
+            .header("User-Agent", WEB_USER_AGENT)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await?;
+        let cookies = res
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .filter_map(|s| s.split(';').next().map(str::trim))
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("; ");
+        let html = res.text().await.unwrap_or_default();
+        let visitor = VISITOR_DATA_RE
+            .captures(&html)
+            .and_then(|c| c.get(1).map(|m| m.as_str().to_string()))
+            .unwrap_or_default();
+        *guard = Some((cookies.clone(), visitor.clone(), now_ms() + 25 * 60 * 1000));
+        Ok((cookies, visitor))
+    }
+
+    async fn resolve_visionos_with(
+        &self,
+        client: &Client,
+        direct: bool,
+        video_id: &str,
+    ) -> Result<(String, String, i64, f64, i64)> {
+        let (cookies, visitor_data) = self.get_yt_session(direct).await.unwrap_or_default();
+        let mut req = client
+            .post(YT_PLAYER_URL)
+            .header("User-Agent", VISIONOS_USER_AGENT)
+            .header("X-YouTube-Client-Name", "101")
+            .header("X-YouTube-Client-Version", "1.02")
+            .header("Origin", "https://www.youtube.com");
+        if !cookies.is_empty() {
+            req = req.header("Cookie", cookies);
+        }
+        if !visitor_data.is_empty() {
+            req = req.header("X-Goog-Visitor-Id", visitor_data);
+        }
+        let res = req
+            .json(&json!({
+                "videoId": video_id,
+                "context": {
+                    "client": {
+                        "clientName": "VISIONOS",
+                        "clientVersion": "1.02",
+                        "deviceMake": "Apple",
+                        "deviceModel": "RealityDevice17,1",
+                        "userAgent": VISIONOS_USER_AGENT,
+                        "osName": "visionOS",
+                        "osVersion": "26.5.23O471",
+                        "hl": "en",
+                        "timeZone": "UTC",
+                        "utcOffsetMinutes": 0
+                    }
+                },
+                "contentCheckOk": true,
+                "racyCheckOk": true
+            }))
+            .timeout(Duration::from_millis(5000))
+            .send()
+            .await?;
+        if !res.status().is_success() {
+            return Err(anyhow!(
+                "YouTube VISIONOS player HTTP {}",
+                res.status().as_u16()
+            ));
+        }
+        pick_best_yt_audio(&res.json().await?)
+    }
+
+    /// Try `VISIONOS 1.02` with cached visitor session first (avoids 2026 GVS `poToken` 403s
+    /// past 260 KB), falling back to racing `IOS` and `ANDROID` if `VISIONOS` fails.
+    async fn resolve_yt_innertube_with(
+        &self,
+        client: &Client,
+        direct: bool,
+        video_id: &str,
+    ) -> Result<(String, String, i64, f64, i64)> {
+        if let Ok(v) = self.resolve_visionos_with(client, direct, video_id).await {
+            return Ok(v);
+        }
+        let ios_fut = self.resolve_ios_with(client, video_id);
+        let android_fut = self.resolve_android_with(client, video_id);
         tokio::pin!(ios_fut);
         tokio::pin!(android_fut);
 
@@ -1069,6 +1250,25 @@ fn is_soundcloud_track(track: &Track) -> bool {
                 }
             }
         }
+    }
+
+    /// Try InnerTube via the configured/system client first; if blocked (e.g. VPN datacenter IP
+    /// returning `LOGIN_REQUIRED`), automatically fall back to a direct `.no_proxy()` connection
+    /// and tag the winning provider as `"youtube-direct"` so subsequent media fetches match the IP.
+    async fn resolve_yt_innertube(
+        &self,
+        video_id: &str,
+    ) -> Result<(String, String, i64, f64, i64, &'static str)> {
+        if let Ok((url, ct, bl, dur, exp)) = self
+            .resolve_yt_innertube_with(&self.client, false, video_id)
+            .await
+        {
+            return Ok((url, ct, bl, dur, exp, "youtube"));
+        }
+        let (url, ct, bl, dur, exp) = self
+            .resolve_yt_innertube_with(&self.direct_client, true, video_id)
+            .await?;
+        Ok((url, ct, bl, dur, exp, "youtube-direct"))
     }
 
     async fn resolve_with_ytdlp(
@@ -1298,8 +1498,9 @@ fn is_soundcloud_track(track: &Track) -> bool {
 
     /// Parallel race across primary and `mn[1]` `googlevideo.com` CDN nodes until the FIRST
     /// real non-empty audio byte chunk arrives within `first_byte_timeout_ms`.
-    async fn fetch_yt_verified_race(
+    async fn fetch_yt_verified_race_with(
         &self,
+        client: &Client,
         stream_url: &str,
         method: &Method,
         range_hdr: Option<&str>,
@@ -1311,15 +1512,16 @@ fn is_soundcloud_track(track: &Track) -> bool {
         } else {
             reqwest::Method::GET
         };
-        let range_owned = range_hdr.map(|s| s.to_string());
+        let range_owned = bound_yt_range(stream_url, range_hdr, 0);
+        let yt_ua = yt_ua_for_url(stream_url);
 
         let Some(fb_url) = build_youtube_fallback_url(stream_url) else {
             let res = open_verified_upstream(
-                self.media_client.clone(),
+                client.clone(),
                 stream_url.to_string(),
                 req_method,
                 range_owned,
-                Some(IOS_USER_AGENT),
+                Some(yt_ua),
                 first_byte_timeout_ms,
                 headers_ready,
             )
@@ -1339,20 +1541,20 @@ fn is_soundcloud_track(track: &Track) -> bool {
 
         // Launch BOTH primary and mn[1] nodes in parallel to defeat silent DPI/zapret stalls immediately!
         let f1 = open_verified_upstream(
-            self.media_client.clone(),
+            client.clone(),
             first_url.clone(),
             req_method.clone(),
             range_owned.clone(),
-            Some(IOS_USER_AGENT),
+            Some(yt_ua),
             first_byte_timeout_ms,
             headers_ready.clone(),
         );
         let f2 = open_verified_upstream(
-            self.media_client.clone(),
+            client.clone(),
             second_url.clone(),
             req_method,
             range_owned,
-            Some(IOS_USER_AGENT),
+            Some(yt_ua),
             first_byte_timeout_ms,
             headers_ready,
         );
@@ -1398,7 +1600,7 @@ fn is_soundcloud_track(track: &Track) -> bool {
         first_byte_timeout_ms: u64,
     ) -> Result<RaceWinner> {
         let sc = tokio::time::timeout(
-            Duration::from_millis((first_byte_timeout_ms * 3).max(2400)),
+            Duration::from_millis((first_byte_timeout_ms * 4).max(4500)),
             load_soundcloud_audio(&self.no_redirect_client, mapping, range_hdr),
         )
         .await
@@ -1529,11 +1731,13 @@ fn is_soundcloud_track(track: &Track) -> bool {
             if !yt_cands.is_empty() && acceptable.is_empty() {
                 yt_rej_flag.store(true, Ordering::Release);
             }
-            for cand in acceptable.iter().take(2) {
-                if let Ok((url, ct, bl, dur, exp)) = self.resolve_yt_innertube(&cand.video_id).await
+            for cand in acceptable.iter().take(3) {
+                if let Ok((url, ct, bl, dur, exp, provider)) =
+                    self.resolve_yt_innertube(&cand.video_id).await
                 {
                     if let Ok(upstream) = self
-                        .fetch_yt_verified_race(
+                        .fetch_yt_verified_race_with(
+                            self.media_client_for(provider),
                             &url,
                             method,
                             range_hdr,
@@ -1544,7 +1748,7 @@ fn is_soundcloud_track(track: &Track) -> bool {
                     {
                         let mapping = SourceMapping {
                             track_id: track.id.clone(),
-                            provider: "youtube".into(),
+                            provider: provider.into(),
                             video_id: cand.video_id.clone(),
                             page_url: cand.page_url.clone(),
                             stream_url: upstream.url.clone(),
@@ -1639,7 +1843,14 @@ fn is_soundcloud_track(track: &Track) -> bool {
                     m.track_id = track.id.clone();
                     let saved = self.db.save_mapping(&m);
                     if let Ok(upstream) = self
-                        .fetch_yt_verified_race(&saved.stream_url, method, range_hdr, 1800, None)
+                        .fetch_yt_verified_race_with(
+                            self.media_client_for(&saved.provider),
+                            &saved.stream_url,
+                            method,
+                            range_hdr,
+                            1800,
+                            None,
+                        )
                         .await
                     {
                         return Ok(RaceWinner::Direct {
@@ -1677,12 +1888,13 @@ fn is_soundcloud_track(track: &Track) -> bool {
 
         let sc = Self::is_soundcloud_track(track);
         if let Some(pinned) = existing.filter(|m| m.pinned && !m.page_url.is_empty()) {
-            if pinned.provider == "youtube" && !pinned.video_id.is_empty() {
-                if let Ok((url, ct, bl, dur, exp)) = self.resolve_yt_innertube(&pinned.video_id).await
+            if Self::is_youtube_provider(&pinned.provider) && !pinned.video_id.is_empty() {
+                if let Ok((url, ct, bl, dur, exp, provider)) =
+                    self.resolve_yt_innertube(&pinned.video_id).await
                 {
                     return Ok(self.db.save_mapping(&SourceMapping {
                         track_id: track.id.clone(),
-                        provider: "youtube".into(),
+                        provider: provider.into(),
                         video_id: pinned.video_id,
                         page_url: pinned.page_url,
                         stream_url: url,
@@ -1766,10 +1978,12 @@ fn is_soundcloud_track(track: &Track) -> bool {
                 rejected = true;
                 continue;
             }
-            if let Ok((url, ct, bl, dur, exp)) = self.resolve_yt_innertube(&cand.video_id).await {
+            if let Ok((url, ct, bl, dur, exp, provider)) =
+                self.resolve_yt_innertube(&cand.video_id).await
+            {
                 let mapping = SourceMapping {
                     track_id: track.id.clone(),
-                    provider: "youtube".into(),
+                    provider: provider.into(),
                     video_id: cand.video_id.clone(),
                     page_url: cand.page_url.clone(),
                     stream_url: url,
@@ -1859,11 +2073,13 @@ fn is_soundcloud_track(track: &Track) -> bool {
             return Err(anyhow!("Candidate page_url or videoId is required"));
         }
         let score = body.get("score").and_then(|v| v.as_i64()).unwrap_or(100);
-        let mapping = if provider == "youtube" && !video_id.is_empty() {
-            if let Ok((url, ct, bl, dur, exp)) = self.resolve_yt_innertube(video_id).await {
+        let mapping = if Self::is_youtube_provider(provider) && !video_id.is_empty() {
+            if let Ok((url, ct, bl, dur, exp, resolved_provider)) =
+                self.resolve_yt_innertube(video_id).await
+            {
                 SourceMapping {
                     track_id: track.id.clone(),
-                    provider: "youtube".into(),
+                    provider: resolved_provider.into(),
                     video_id: video_id.to_string(),
                     page_url,
                     stream_url: url,
@@ -1946,7 +2162,8 @@ fn is_soundcloud_track(track: &Track) -> bool {
                     .await
                     .ok();
             } else if let Ok(up) = self
-                .fetch_yt_verified_race(
+                .fetch_yt_verified_race_with(
+                    self.media_client_for(&ex.provider),
                     &ex.stream_url,
                     &Method::GET,
                     Some(&prefix_range),
@@ -1985,7 +2202,8 @@ fn is_soundcloud_track(track: &Track) -> bool {
                         .await
                         .ok();
                 } else if let Ok(up) = self
-                    .fetch_yt_verified_race(
+                    .fetch_yt_verified_race_with(
+                        self.media_client_for(&m.provider),
                         &m.stream_url,
                         &Method::GET,
                         Some(&prefix_range),
@@ -2213,7 +2431,8 @@ fn is_soundcloud_track(track: &Track) -> bool {
                 }
 
                 let fb_url = build_youtube_fallback_url(&mapping.stream_url);
-                let is_yt = mapping.provider == "youtube";
+                let is_yt = Self::is_youtube_provider(&mapping.provider);
+                let chunk_client = me.media_client_for(&mapping.provider).clone();
 
                 if written < total_len {
                     let mut next_offset = written;
@@ -2224,7 +2443,7 @@ fn is_soundcloud_track(track: &Track) -> bool {
                         let end = (start + RANGE_CHUNK_BYTES - 1).min(total_len - 1);
                         next_offset = end + 1;
                         in_flight.push_back(fetch_range_chunk_owned(
-                            me.media_client.clone(),
+                            chunk_client.clone(),
                             mapping.stream_url.clone(),
                             fb_url.clone(),
                             is_yt,
@@ -2245,7 +2464,7 @@ fn is_soundcloud_track(track: &Track) -> bool {
                             let end = (start + RANGE_CHUNK_BYTES - 1).min(total_len - 1);
                             next_offset = end + 1;
                             in_flight.push_back(fetch_range_chunk_owned(
-                                me.media_client.clone(),
+                                chunk_client.clone(),
                                 mapping.stream_url.clone(),
                                 fb_url.clone(),
                                 is_yt,
@@ -2623,7 +2842,8 @@ fn is_soundcloud_track(track: &Track) -> bool {
                         .await
                         .ok();
                 } else if let Ok(upstream) = self
-                    .fetch_yt_verified_race(
+                    .fetch_yt_verified_race_with(
+                        self.media_client_for(&ex.provider),
                         &ex.stream_url,
                         method,
                         range_hdr,
@@ -2662,7 +2882,14 @@ fn is_soundcloud_track(track: &Track) -> bool {
                     );
                 } else {
                     let upstream = self
-                        .fetch_yt_verified_race(&m.stream_url, method, range_hdr, 1800, None)
+                        .fetch_yt_verified_race_with(
+                            self.media_client_for(&m.provider),
+                            &m.stream_url,
+                            method,
+                            range_hdr,
+                            1800,
+                            None,
+                        )
                         .await
                         .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
                     winner = Some(RaceWinner::Direct {
@@ -2725,7 +2952,7 @@ fn is_soundcloud_track(track: &Track) -> bool {
                     .or(upstream.content_length)
                     .unwrap_or(mapping.byte_len.max(0) as u64);
 
-                let resp_status = if up_status.as_u16() == 206 {
+                let resp_status = if range_hdr.is_some() && up_status.as_u16() == 206 {
                     StatusCode::PARTIAL_CONTENT
                 } else {
                     StatusCode::OK
@@ -2737,8 +2964,10 @@ fn is_soundcloud_track(track: &Track) -> bool {
                 if let Some(cl) = upstream.content_length {
                     builder = builder.header(header::CONTENT_LENGTH, cl.to_string());
                 }
-                if let Some(ref cr) = upstream.content_range {
-                    builder = builder.header(header::CONTENT_RANGE, cr);
+                if range_hdr.is_some() {
+                    if let Some(ref cr) = upstream.content_range {
+                        builder = builder.header(header::CONTENT_RANGE, cr);
+                    }
                 }
                 if *method == Method::HEAD {
                     return Ok(builder.body(Body::empty()).unwrap());
@@ -2916,7 +3145,8 @@ fn build_sliding_range_stream(
 
         // 2) Parallel sliding-window Range chunks (3 concurrent × 512 KB)
         let fb_url = build_youtube_fallback_url(&mapping.stream_url);
-        let is_yt = mapping.provider == "youtube";
+        let is_yt = AudioResolver::is_youtube_provider(&mapping.provider);
+        let chunk_client = resolver.media_client_for(&mapping.provider).clone();
         let mut next_offset = cont_start;
         let mut in_flight: FuturesOrdered<_> = FuturesOrdered::new();
 
@@ -2925,7 +3155,7 @@ fn build_sliding_range_stream(
             let end = (start + RANGE_CHUNK_BYTES - 1).min(req_end);
             next_offset = end + 1;
             in_flight.push_back(fetch_range_chunk_owned(
-                resolver.media_client.clone(),
+                chunk_client.clone(),
                 mapping.stream_url.clone(),
                 fb_url.clone(),
                 is_yt,
@@ -2951,7 +3181,7 @@ fn build_sliding_range_stream(
                         let end = (start + RANGE_CHUNK_BYTES - 1).min(req_end);
                         next_offset = end + 1;
                         in_flight.push_back(fetch_range_chunk_owned(
-                            resolver.media_client.clone(),
+                            chunk_client.clone(),
                             mapping.stream_url.clone(),
                             fb_url.clone(),
                             is_yt,
@@ -3062,5 +3292,37 @@ mod tests {
         assert!(!AudioResolver::is_catalog_source("local"));
         assert!(!AudioResolver::is_catalog_source("youtube"));
         assert!(!AudioResolver::is_catalog_source("soundcloud"));
+    }
+
+    #[test]
+    fn test_is_youtube_provider_accepts_direct_fallback() {
+        assert!(AudioResolver::is_youtube_provider("youtube"));
+        assert!(AudioResolver::is_youtube_provider("youtube-direct"));
+        assert!(!AudioResolver::is_youtube_provider("soundcloud"));
+        assert!(!AudioResolver::is_youtube_provider("deezer"));
+    }
+
+    #[test]
+    fn test_bound_yt_range_and_ua_selection() {
+        let vis_url = "https://rr5---sn-abc.googlevideo.com/videoplayback?c=VISIONOS&clen=3143557";
+        let ios_url = "https://rr5---sn-abc.googlevideo.com/videoplayback?c=IOS&clen=1185749";
+        assert_eq!(yt_ua_for_url(vis_url), VISIONOS_USER_AGENT);
+        assert_eq!(yt_ua_for_url(ios_url), IOS_USER_AGENT);
+        assert_eq!(
+            bound_yt_range(vis_url, None, 0).as_deref(),
+            Some("bytes=0-3143556")
+        );
+        assert_eq!(
+            bound_yt_range(vis_url, Some("bytes=0-"), 0).as_deref(),
+            Some("bytes=0-3143556")
+        );
+        assert_eq!(
+            bound_yt_range(vis_url, Some("bytes=100-"), 0).as_deref(),
+            Some("bytes=100-3143556")
+        );
+        assert_eq!(
+            bound_yt_range(vis_url, Some("bytes=0-65535"), 0).as_deref(),
+            Some("bytes=0-65535")
+        );
     }
 }

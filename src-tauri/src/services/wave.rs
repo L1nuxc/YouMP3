@@ -75,6 +75,18 @@ const WAVE_NOISE_KEYWORDS: &[&str] = &[
     "audiobook",
     "подкаст",
     "podcast",
+    "(live)",
+    "[live]",
+    "live at",
+    "live in",
+    "live session",
+    "live version",
+    "improv",
+    "ambient effects",
+    "relaxation",
+    "massage",
+    "пианино для",
+    "для тишины",
 ];
 
 const NON_MUSIC_GENRES: &[&str] = &[
@@ -696,6 +708,15 @@ const SEO_FARM_ARTIST_KEYWORDS: &[&str] = &[
     "музыка для учебы",
     "музыка для учёбы",
     "спокойная музыка",
+    "гармония звуков",
+    "zen guru",
+    "musica zen",
+    "fortepiano spa",
+    "piano spa",
+    "new age movement",
+    "ambient effects",
+    "piano jazz collection",
+    "massage",
 ];
 
 fn is_seo_farm_artist(artist: &str) -> bool {
@@ -3872,5 +3893,15 @@ mod tests {
         });
         let tracks = extract_ytmusic_radio_tracks(&yt_next);
         assert_eq!(tracks, vec![("Nude".into(), "Radiohead".into())]);
+    }
+
+    #[test]
+    fn test_noise_track_filters_live_and_improv() {
+        assert!(is_noise_track("Piano Sonata No. 4 (Live)", true));
+        assert!(is_noise_track("Concert [Live]", true));
+        assert!(is_noise_track("Unplugged Live at Wembley", true));
+        assert!(is_noise_track("Piano improv 31", true));
+        assert!(!is_noise_track("Nuvole Bianche", true));
+        assert!(!is_noise_track("Live Forever", true));
     }
 }

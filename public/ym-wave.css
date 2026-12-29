@@ -1285,7 +1285,7 @@ dialog.external-import-dialog input[type='radio'] {
   display: flex;
   flex-direction: column;
   width: 100%;
-  max-height: min(88vh, 720px);
+  max-height: min(92vh, 720px);
   min-height: 0;
 }
 .ext-import-head {
@@ -1293,7 +1293,7 @@ dialog.external-import-dialog input[type='radio'] {
   align-items: flex-start;
   justify-content: space-between;
   gap: 14px;
-  padding: 16px 22px 12px;
+  padding: 14px 22px 11px;
   border-bottom: 1px solid rgba(255, 255, 255, 0.08);
   flex-shrink: 0;
 }
@@ -1311,11 +1311,11 @@ dialog.external-import-dialog input[type='radio'] {
   color: rgba(255, 255, 255, 0.58);
 }
 .ext-import-body {
-  padding: 14px 22px;
+  padding: 12px 22px 14px;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
-  gap: 13px;
+  gap: 11px;
   flex: 1;
   min-height: 0;
 }
@@ -1425,7 +1425,8 @@ dialog.external-import-dialog .ext-import-txt-tools .pill-chip .icon {
 .ext-import-txt-wrap textarea {
   width: 100%;
   box-sizing: border-box;
-  min-height: 98px;
+  min-height: 82px;
+  height: 112px;
   max-height: 220px;
   resize: vertical;
   padding: 10px 13px;
@@ -1532,7 +1533,7 @@ dialog.external-import-dialog .ext-target-option:has(input:focus-visible) {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 12px 22px 15px;
+  padding: 11px 22px 13px;
   border-top: 1px solid rgba(255, 255, 255, 0.08);
   flex-shrink: 0;
   flex-wrap: wrap;
