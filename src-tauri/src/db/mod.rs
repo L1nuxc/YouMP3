@@ -466,9 +466,9 @@ impl MusicDb {
     pub fn linked_job_ids(&self) -> HashSet<String> {
         let conn = self.conn.lock();
         let mut out = HashSet::new();
-        if let Ok(mut stmt) =
-            conn.prepare("SELECT job_id FROM tracks WHERE job_id IS NOT NULL AND source = 'deezer'")
-        {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT job_id FROM tracks WHERE job_id IS NOT NULL AND source IN ('deezer', 'yandex', 'itunes')",
+        ) {
             if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
                 for id in rows.flatten() {
                     out.insert(id);

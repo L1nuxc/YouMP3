@@ -909,7 +909,13 @@ impl AudioResolver {
         }
     }
 
-    fn is_soundcloud_track(track: &Track) -> bool {
+    #[inline]
+fn is_catalog_source(source: &str) -> bool {
+    matches!(source, "deezer" | "yandex" | "itunes")
+}
+
+#[inline]
+fn is_soundcloud_track(track: &Track) -> bool {
         track.source == "soundcloud" || track.source_url.to_lowercase().contains("soundcloud.com")
     }
 
@@ -1785,7 +1791,7 @@ impl AudioResolver {
             }
         }
 
-        if track.source == "deezer" {
+        if Self::is_catalog_source(&track.source) {
             if let Ok(m) = self.soundcloud_fallback(track).await {
                 return Ok(m);
             }
@@ -1920,8 +1926,8 @@ impl AudioResolver {
 
         let prefix_range = format!("bytes=0-{}", PREWARM_PREFIX_BYTES - 1);
         let existing = self.db.get_mapping(&track.id);
-        let allow_race =
-            track.source == "deezer" && !existing.as_ref().map(|e| e.pinned).unwrap_or(false);
+        let allow_race = Self::is_catalog_source(&track.source)
+            && !existing.as_ref().map(|e| e.pinned).unwrap_or(false);
 
         // Try existing mapping first, otherwise race all sources
         let mut winner: Option<RaceWinner> = None;
@@ -2595,8 +2601,8 @@ impl AudioResolver {
 
         let range_hdr = req_headers.get(header::RANGE).and_then(|v| v.to_str().ok());
         let existing = self.db.get_mapping(&track.id);
-        let allow_race =
-            track.source == "deezer" && !existing.as_ref().map(|e| e.pinned).unwrap_or(false);
+        let allow_race = Self::is_catalog_source(&track.source)
+            && !existing.as_ref().map(|e| e.pinned).unwrap_or(false);
 
         let mut winner: Option<RaceWinner> = None;
 
@@ -3046,5 +3052,15 @@ mod tests {
         let fb = build_youtube_fallback_url(url).unwrap();
         assert!(fb.contains("rr3---sn-def.googlevideo.com"));
         assert!(fb.contains("fallback_count=1"));
+    }
+
+    #[test]
+    fn test_is_catalog_source_accepts_yandex_itunes_deezer() {
+        assert!(AudioResolver::is_catalog_source("deezer"));
+        assert!(AudioResolver::is_catalog_source("yandex"));
+        assert!(AudioResolver::is_catalog_source("itunes"));
+        assert!(!AudioResolver::is_catalog_source("local"));
+        assert!(!AudioResolver::is_catalog_source("youtube"));
+        assert!(!AudioResolver::is_catalog_source("soundcloud"));
     }
 }
