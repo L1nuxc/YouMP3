@@ -107,14 +107,16 @@ test('Rust backend opens existing Node SQLite databases and preserves listener/s
       assert.equal(libListener.savedAlbums[0].album_id, 9001);
       assert.equal(libListener.dislikes[0].item_key, 'track:dz:9999');
 
-      const libStudio = await (
+      // Studio mode was removed in v1.1.0; requests with legacy x-yoump3-mode header
+      // resolve to the unified Listener SQLite library.
+      const libLegacyHeader = await (
         await fetch(`${srv.baseUrl}/api/music/library`, {
           headers: { 'x-yoump3-mode': 'studio' },
         })
       ).json();
-      assert.equal(libStudio.favorites.length, 1);
-      assert.equal(libStudio.favorites[0].id, 'dz:2002');
-      assert.equal(libStudio.playlists.length, 0);
+      assert.equal(libLegacyHeader.favorites.length, 1);
+      assert.equal(libLegacyHeader.favorites[0].id, 'dz:1001');
+      assert.equal(libLegacyHeader.playlists.length, 1);
     } finally {
       await srv.stop();
     }
@@ -297,64 +299,37 @@ test('Rust backend full API contract parity: static assets, music library, auth,
     assert.equal(rangeRes.status, 206);
     assert.equal((await rangeRes.arrayBuffer()).byteLength, 1024);
 
-    // Attachment download
-    const dlRes = await fetch(`${srv.baseUrl}/api/files/${jobId}`, { method: 'HEAD' });
-    assert.equal(dlRes.status, 200);
-    assert.ok(dlRes.headers.get('content-disposition')?.includes('attachment'));
-
-    // Waveform generation
-    let waveData;
-    for (let i = 0; i < 40; i++) {
-      waveData = await (await fetch(`${srv.baseUrl}/api/wave/${jobId}`)).json();
-      if (waveData.status === 'done' || waveData.status === 'error') break;
-      await new Promise((r) => setTimeout(r, 150));
-    }
-    assert.equal(waveData.status, 'done');
-    assert.equal(waveData.peaks.length, 900);
-
-    // Native Rust DSP analysis (BPM + Key, zero Node/WASM!)
-    const anStart = await fetch(`${srv.baseUrl}/api/analyze/${jobId}`, { method: 'POST' });
-    assert.equal(anStart.status, 202);
-    let analyzedJob;
-    for (let i = 0; i < 40; i++) {
-      const list = await (await fetch(`${srv.baseUrl}/api/jobs`)).json();
-      analyzedJob = list.find((j) => j.id === jobId);
-      if (analyzedJob?.analysisStatus === 'done' || analyzedJob?.analysisStatus === 'error') break;
-      await new Promise((r) => setTimeout(r, 150));
-    }
-    assert.equal(analyzedJob.analysisStatus, 'done', `Analyze error: ${analyzedJob.analysisError}`);
-    assert.equal(analyzedJob.analysis.algorithm, 'RustDSP');
-    assert.ok(analyzedJob.analysis.bpm >= 60 && analyzedJob.analysis.bpm <= 200);
-    assert.equal(analyzedJob.analysis.key, 'A'); // 440Hz sine is A4!
-
-    // Manual correction
-    const corr = await fetch(`${srv.baseUrl}/api/correct/${jobId}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ bpm: 128, key: 'A', scale: 'minor' }),
-    });
-    assert.equal(corr.status, 200);
-
-    // Trim fragment job
-    const trim = await fetch(`${srv.baseUrl}/api/trim/${jobId}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ start: 1, end: 3, fadeIn: 0.2, fadeOut: 0.2 }),
-    });
-    assert.equal(trim.status, 202);
-    const { id: trimId } = await trim.json();
-    let trimmed;
-    for (let i = 0; i < 40; i++) {
-      const list = await (await fetch(`${srv.baseUrl}/api/jobs`)).json();
-      trimmed = list.find((j) => j.id === trimId);
-      if (trimmed?.status === 'done' || trimmed?.status === 'error') break;
-      await new Promise((r) => setTimeout(r, 150));
-    }
-    assert.equal(trimmed.status, 'done');
+    // Removed Studio-only endpoints return 404 in v1.1.0 (Listener-only)
+    assert.equal((await fetch(`${srv.baseUrl}/api/files/${jobId}`, { method: 'HEAD' })).status, 404);
+    assert.equal((await fetch(`${srv.baseUrl}/api/wave/${jobId}`)).status, 404);
+    assert.equal(
+      (await fetch(`${srv.baseUrl}/api/analyze/${jobId}`, { method: 'POST' })).status,
+      404,
+    );
+    assert.equal(
+      (
+        await fetch(`${srv.baseUrl}/api/correct/${jobId}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ bpm: 128, key: 'A', scale: 'minor' }),
+        })
+      ).status,
+      404,
+    );
+    assert.equal(
+      (
+        await fetch(`${srv.baseUrl}/api/trim/${jobId}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ start: 1, end: 3 }),
+        })
+      ).status,
+      404,
+    );
 
     // Trash + Storage report + Clean purge
     assert.equal(
-      (await fetch(`${srv.baseUrl}/api/trash/${trimId}`, { method: 'POST' })).status,
+      (await fetch(`${srv.baseUrl}/api/trash/${jobId}`, { method: 'POST' })).status,
       200,
     );
     const storage = await (await fetch(`${srv.baseUrl}/api/storage`)).json();
