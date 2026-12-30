@@ -130,8 +130,8 @@ export function mountAccountWidget({ slot, api, onToast, onSynced }) {
         <div class="aw-user-card">
           <span class="aw-avatar is-lg">${u.photoURL ? `<img src="${esc(u.photoURL)}" alt="" referrerpolicy="no-referrer" />` : `<span>${esc((u.displayName || u.email || 'G')[0].toUpperCase())}</span>`}</span>
           <div class="aw-user-meta">
-            <strong>${esc(u.displayName || 'Аккаунт Google')}</strong>
-            <small>${esc(u.email || '')}</small>
+            <strong title="${esc(u.displayName)}">${esc(u.displayName || 'Аккаунт Google')}</strong>
+            <small title="${esc(u.email)}">${esc(u.email || '')}</small>
           </div>
         </div>
         <div class="aw-actions pref-row">

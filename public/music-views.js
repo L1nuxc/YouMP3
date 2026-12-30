@@ -2963,6 +2963,11 @@ export function createMusicPlatformController({
       );
       const tracks = data.topTracks || [];
       const topFive = tracks.slice(0, 5);
+      const sourceName = Number(data.id) >= 20000000000000 ? 'Apple Music'
+        : Number(data.id) >= 10000000000000 ? 'Яндекс Музыка' : '';
+      const audience = Number.isSafeInteger(data.monthly_listeners) && data.monthly_listeners > 0
+        ? 'Слушателей за месяц — ' + data.monthly_listeners.toLocaleString('ru-RU') : '';
+      const subtitle = [sourceName, audience].filter(Boolean).join(' · ');
       const canOpenAll = tracks.length > 5 || (data.albums?.length || 0) > 0;
       detailRoot.innerHTML = `<div class="detail-back-bar"><button type="button" class="detail-back-btn" id="detail-back">${iconMarkup('chevron-left')}Назад</button></div>
         <div class="detail-hero is-artist">
@@ -2970,14 +2975,7 @@ export function createMusicPlatformController({
           <div class="detail-meta">
             <span class="kind-badge" style="width:fit-content">Исполнитель</span>
             <h1>${esc(data.name)}</h1>
-            <div class="detail-sub">${
-              Number(data.id) >= 20000000000000 ? 'Apple Music'
-                : Number(data.id) >= 10000000000000 ? 'Яндекс Музыка' : ''
-            }${
-              Number.isSafeInteger(data.monthly_listeners) && data.monthly_listeners > 0
-                ? ' · Слушателей за месяц — ' + data.monthly_listeners.toLocaleString('ru-RU')
-                : ''
-            }</div>
+            ${subtitle ? '<div class="detail-sub">' + esc(subtitle) + '</div>' : ''}
             <div class="detail-actions">
               <button type="button" class="music-btn-primary" id="detail-play-all">${iconMarkup('play')}Слушать</button>
               <button type="button" class="music-btn-secondary" id="detail-artist-wave">${iconMarkup('sparkles')}Волна по артисту</button>

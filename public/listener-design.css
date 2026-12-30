@@ -465,16 +465,39 @@ body.music-platform #settings-page .settings-card h2 {
   transform: translateX(11px);
 }
 #account-settings-slot {
-  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 4px 16px;
 }
 #account-settings-slot .aw-user-card {
-  padding-right: 125px;
+  min-width: 0;
   min-height: 48px;
 }
+#account-settings-slot .pref-row {
+  grid-column: 1 / -1;
+}
 #account-settings-slot .aw-links {
-  position: absolute;
-  top: 6px;
-  right: 0;
+  grid-column: 2;
+  grid-row: 1;
+}
+@container workspace (max-width: 685px) {
+  #account-settings-slot .aw-links {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    justify-content: flex-start;
+    flex-wrap: wrap;
+  }
+  .music-platform .music-track-row > button.music-track-album {
+    display: none;
+  }
+}
+.sidebar-bottom #engine:not([data-ready='true'])::before {
+  background: #94979c;
+  box-shadow: none;
+}
+.sidebar-bottom #engine[data-ready='false']::before {
+  background: var(--status-warn);
 }
 .music-platform .account-widget-popover:popover-open {
   display: flex;
@@ -551,10 +574,58 @@ body.music-platform #settings-page .settings-card h2 {
   background: #ffffff10;
 }
 .update-panel:popover-open {
-  width: 320px;
+  width: min(390px, calc(100vw - 32px));
+  max-height: calc(100vh - 70px);
+  overflow: auto;
   display: grid;
-  grid-template-columns: auto auto;
+  grid-template-columns: minmax(0, 1fr) auto;
   gap: 14px;
+}
+.update-panel .release-list {
+  grid-column: 1 / -1;
+  max-height: min(310px, 42vh);
+  overflow-y: auto;
+}
+.release-list {
+  margin: 0;
+  padding: 0 4px 0 17px;
+  color: #c9cbd0;
+  font-size: 13px;
+  font-weight: 450;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.release-list li + li {
+  margin-top: 6px;
+}
+.release-list li::marker {
+  color: #858991;
+}
+.release-summary:not([hidden]) {
+  margin: 4px 0 14px;
+  padding: 14px 16px;
+  background: #ffffff08;
+  border: 1px solid #ffffff0f;
+  border-radius: 14px;
+}
+.release-summary > strong,
+.release-history > strong {
+  display: block;
+  margin-bottom: 8px;
+  font-size: 14px;
+}
+.release-history > summary {
+  width: fit-content;
+  padding: 6px 0;
+  cursor: pointer;
+  font-size: 13px;
+  color: #b6bbc3;
+}
+.release-history > summary:hover {
+  color: #fff;
+}
+.release-history > strong {
+  margin-top: 15px;
 }
 .update-panel :is(strong, p) {
   grid-column: 1/-1;

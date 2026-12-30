@@ -104,6 +104,7 @@ fn asset_relative_path(url_path: &str) -> Option<&'static str> {
     match url_path {
         "/" => Some("public/index.html"),
         "/preferences.js" => Some("public/preferences.js"),
+        "/release-notes.js" => Some("public/release-notes.js"),
         "/workspace.js" => Some("public/workspace.js"),
         "/workspace.css" => Some("public/workspace.css"),
         "/studio-redesign.css" => Some("public/studio-redesign.css"),

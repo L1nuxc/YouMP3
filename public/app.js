@@ -80,6 +80,10 @@ function setPageVisibility(name) {
   if ($('#discover-page')) $('#discover-page').hidden = name !== 'discover';
   if ($('#detail-page')) $('#detail-page').hidden = name !== 'detail';
   document.body.dataset.page = name;
+  for (const item of document.querySelectorAll('.sidebar-playlist-item')) {
+    item.classList.toggle('active', name === 'detail' &&
+      item.dataset.playlistId === musicPlatform?.state.activePlaylistId);
+  }
   for (const b of document.querySelectorAll('button[data-page]')) {
     b.classList.toggle('active', b.dataset.page === name);
   }
@@ -151,10 +155,17 @@ function checkHealth() {
       ready = Boolean(h.ready);
       const engineEl = $('#engine');
       if (engineEl) {
+        engineEl.dataset.ready = String(ready);
         engineEl.textContent = ready ? 'Готов к работе' : 'Инструменты недоступны';
       }
     })
-    .catch(() => {})
+    .catch(() => {
+      const engineEl = $('#engine');
+      if (engineEl) {
+        engineEl.dataset.ready = 'false';
+        engineEl.textContent = 'Нет подключения';
+      }
+    })
     .finally(() => {
       healthChecking = false;
     });
@@ -457,7 +468,10 @@ function page(name) {
     if (musicPlatform?.state.libraryTab === 'favorites') musicPlatform.setLibraryTab('tracks');
     void musicPlatform?.refreshMusicLibrary();
   }
-  if (name === 'settings') void refreshCacheStats();
+  if (name === 'settings') {
+    void refreshCacheStats();
+    void workspace?.updateUpdates();
+  }
   requestAnimationFrame(() => {
     document.querySelectorAll('.tab-pill-group').forEach((g) => syncTabPill(g));
   });
@@ -595,7 +609,7 @@ musicPlatform = createMusicPlatformController({
   onLyricsOffsetsSynced: (offsets) => ymPlayerUI?.syncLyricsOffsets(offsets),
   onToast: toast,
   onSidebarPlaylistsChanged: (playlists, activeId) => {
-    floatingSidebar?.renderPlaylists(playlists, activeId);
+    floatingSidebar?.renderPlaylists(playlists, activePage === 'detail' ? activeId : '');
   },
   onShowPage: (name) => page(name),
   onNavigateBack: () => navigateHistory(-1),

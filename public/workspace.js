@@ -2,6 +2,7 @@ import { createIcon as icon } from './icons.js';
 import { closeActiveSpringSelect, mountNativeSpringSelect } from './ym-spring-controls.js';
 import { mountJellySlider } from './ym-jelly-slider.js';
 import { HOTKEY_ACTIONS, formatBinding, loadHotkeys } from './hotkeys.js';
+import { releaseNotes } from './release-notes.js';
 
 const $ = (s) => document.querySelector(s);
 const all = (s) => [...document.querySelectorAll(s)];
@@ -479,7 +480,21 @@ export function installWorkspace(ctx) {
   const updateLink = $('#sidebar-update');
   const notice = el('aside', undefined, 'music-popover update-panel');
   notice.popover = 'auto';
+  notice.setAttribute('role', 'dialog');
   notice.setAttribute('aria-label', 'Обновление YouMP3');
+  const changes = el('div', undefined, 'release-summary');
+  changes.hidden = true;
+  const history = el('details', undefined, 'release-history');
+  history.append(el('summary', 'История версий'));
+  function notesList(items) {
+    const list = el('ul', undefined, 'release-list');
+    for (const item of items) list.append(el('li', item));
+    return list;
+  }
+  for (const [version, items] of Object.entries(releaseNotes)) {
+    history.append(el('strong', 'YouMP3 ' + version), notesList(items));
+  }
+  $('#updates-settings')?.append(changes, history);
   if (updateLink) {
     updateLink.setAttribute('aria-haspopup', 'dialog');
     updateLink.popoverTargetElement = notice;
@@ -493,8 +508,21 @@ export function installWorkspace(ctx) {
     notice.style.top = Math.max(10, r.bottom - notice.offsetHeight) + 'px';
   };
   new ResizeObserver(positionUpdate).observe(notice);
+  notice.addEventListener('toggle', positionUpdate);
   window.addEventListener('resize', positionUpdate);
   let lastRenderedUpdateSig = '';
+  let updateTimer;
+  let updateRequest = 0;
+  let lastNotesKey = '';
+  const refreshLater = (ms) => {
+    clearTimeout(updateTimer);
+    if (!document.hidden) updateTimer = setTimeout(updateUpdates, ms);
+  };
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) void updateUpdates();
+    else clearTimeout(updateTimer);
+  });
+  window.addEventListener('focus', () => void updateUpdates());
   function updateVisibility(visible) {
     if (updateLink) updateLink.hidden = !visible;
     const dot = $('#update-dot');
@@ -502,6 +530,8 @@ export function installWorkspace(ctx) {
     if (!visible && notice.matches(':popover-open')) notice.hidePopover();
   }
   async function updateUpdates() {
+    const requestId = ++updateRequest;
+    clearTimeout(updateTimer);
     if (!window.desktop?.updateState) {
       updateVisibility(false);
       if (lastRenderedUpdateSig !== 'no-desktop') {
@@ -515,16 +545,41 @@ export function installWorkspace(ctx) {
     }
     try {
       const s = await window.desktop.updateState();
+      if (requestId !== updateRequest) return;
+      // The desktop checks GitHub independently. This only reads its local state.
+      if (s.status !== 'development') {
+        refreshLater(
+          s.status === 'downloading' ? 450 : ['idle', 'checking'].includes(s.status) ? 1600 : 30000,
+        );
+      }
       const sig = JSON.stringify(s);
       if (sig === lastRenderedUpdateSig) return;
       lastRenderedUpdateSig = sig;
       const visible = ['available', 'downloading', 'ready'].includes(s.status);
       updateVisibility(visible);
+      const items =
+        typeof s.notes === 'string'
+          ? s.notes
+              .slice(0, 1200)
+              .split(/\r?\n/)
+              .map((line) => line.replace(/^\s*[-*•]\s+/, '').trim())
+              .filter(Boolean)
+              .slice(0, 5)
+          : [];
+      const notesKey = JSON.stringify([visible, s.next, items]);
+      if (lastNotesKey !== notesKey) {
+        lastNotesKey = notesKey;
+        changes.hidden = !visible || !items.length;
+        changes.replaceChildren();
+        if (!changes.hidden) {
+          changes.append(el('strong', 'Что нового в ' + s.next), notesList(items));
+        }
+      }
       const lbl = updateLink?.querySelector('.sidebar-label');
       if (lbl) {
         lbl.textContent =
           s.status === 'downloading'
-            ? 'Загрузка ' + (s.percent || 0) + '%'
+            ? (s.percent ? 'Загрузка ' + s.percent + '%' : 'Загрузка…')
             : s.status === 'ready'
               ? 'Установить'
               : 'Обновить';
@@ -532,11 +587,8 @@ export function installWorkspace(ctx) {
       const st = $('#update-status');
       if (st) {
         st.textContent =
-          'Версия ' +
-          s.version +
-          ' · ' +
-          (s.message || '') +
-          (s.status === 'downloading' ? ' ' + (s.percent || 0) + '%' : '');
+          ['Версия ' + s.version, s.message].filter(Boolean).join(' · ') +
+          (s.status === 'downloading' && s.percent ? ' ' + s.percent + '%' : '');
       }
       const action = $('#update-action');
       if (action) {
@@ -545,33 +597,47 @@ export function installWorkspace(ctx) {
             ? 'Скачать обновление'
             : s.status === 'ready'
               ? 'Установить и перезапустить'
-              : 'Проверить обновления';
+              : s.status === 'downloading'
+                ? 'Загрузка…'
+                : s.status === 'checking'
+                  ? 'Проверяем…'
+                  : 'Проверить обновления';
         action.disabled = ['development', 'checking', 'downloading'].includes(s.status);
         action.onclick = guard(async () => {
           action.disabled = true;
-          const result =
-            s.status === 'available'
-              ? await window.desktop.downloadUpdate()
-              : s.status === 'ready'
-                ? await window.desktop.installUpdate()
-                : await window.desktop.checkUpdate();
-          if (result?.error) toast(result.error);
-          lastRenderedUpdateSig = '';
-          await updateUpdates();
+          refreshLater(250);
+          try {
+            const result =
+              s.status === 'available'
+                ? await window.desktop.downloadUpdate()
+                : s.status === 'ready'
+                  ? await window.desktop.installUpdate()
+                  : await window.desktop.checkUpdate();
+            if (result?.error) toast(result.error);
+          } finally {
+            lastRenderedUpdateSig = '';
+            await updateUpdates();
+          }
         });
       }
       if (visible) {
         notice.replaceChildren(
           el(
             'strong',
-            s.status === 'ready' ? 'Обновление готово' : 'Обновление YouMP3 ' + (s.next || ''),
+            (s.status === 'ready' ? 'Готово к установке · ' : 'Что нового в YouMP3 ') +
+              (s.next || ''),
           ),
-          el('p', s.message),
+          ...(items.length ? [notesList(items)] : []),
+          ...(!items.length || s.status !== 'available' || /не удалось/i.test(s.message)
+            ? [el('p', s.message)]
+            : []),
           button(
             s.status === 'ready'
               ? 'Установить'
               : s.status === 'downloading'
-                ? 'Загрузка ' + (s.percent || 0) + '%'
+                ? s.percent
+                  ? 'Загрузка ' + s.percent + '%'
+                  : 'Загрузка…'
                 : 'Скачать обновление',
             () => action?.click(),
             'primary',
@@ -582,8 +648,12 @@ export function installWorkspace(ctx) {
         if (primary) primary.disabled = s.status === 'downloading';
       }
     } catch {
+      if (requestId !== updateRequest) return;
       updateVisibility(false);
+      changes.hidden = true;
+      lastNotesKey = '';
       lastRenderedUpdateSig = '';
+      refreshLater(5000);
       const st = $('#update-status');
       if (st) st.textContent = 'Не удалось получить состояние обновления.';
     }

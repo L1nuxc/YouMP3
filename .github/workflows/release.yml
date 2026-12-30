@@ -13,6 +13,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Validate release notes
+        run: node scripts/release-notes.mjs
       - name: Check release prerequisites
         id: release
         shell: pwsh
@@ -75,4 +77,5 @@ jobs:
         run: |
           $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
           $assets = (Get-ChildItem "release/v$version" -File).FullName
-          gh release create "v$version" --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --latest --title "YouMP3 $version" --notes 'Windows x64. Скачайте установщик .exe или обновитесь из приложения.' @assets
+          $notes = (Get-Content "release/v$version/latest.json" -Raw -Encoding utf8 | ConvertFrom-Json).notes
+          gh release create "v$version" --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --latest --title "YouMP3 $version" --notes "$notes" @assets

@@ -7,7 +7,7 @@
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  margin: -18px -18px 8px;
+  margin: -18px calc(-1 * var(--workspace-padding, 18px)) 8px;
   padding: 52px 24px 44px;
   overflow: visible;
   z-index: 4;

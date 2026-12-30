@@ -1254,10 +1254,16 @@ body.music-platform.panel-hidden :is(#context-panel, .panel-resizer) {
     display: none;
   }
   #detail-edit-pl,
-  #detail-delete-pl {
+  #detail-more-pl {
     width: 40px;
     padding-inline: 0;
     justify-content: center;
+  }
+  .detail-actions:has(#detail-edit-pl) {
+    gap: 6px;
+  }
+  .detail-actions:has(#detail-edit-pl) :is(#detail-play-all, #detail-add-pl, #detail-playlist-wave) {
+    padding-inline: 12px;
   }
 }
 .detail-meta h1 {
@@ -2196,6 +2202,7 @@ body.music-platform #player.legacy-player-hidden {
     display: inline-flex;
   }
   body.music-platform #workspace {
+    --workspace-padding: 12px;
     padding: 12px;
   }
 }

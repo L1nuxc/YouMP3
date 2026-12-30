@@ -1,9 +1,11 @@
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { notesFor } from './release-notes.mjs';
 
 const read = (file) => readFileSync(file, 'utf8').trim();
 const { version } = JSON.parse(read('package.json'));
+const notes = notesFor(version);
 const config = JSON.parse(read('src-tauri/tauri.conf.json'));
 if (
   !/^\d+\.\d+\.\d+$/.test(version) ||
@@ -32,6 +34,7 @@ const sha512 = createHash('sha512').update(bytes).digest('base64');
 const when = new Date().toISOString();
 const manifest = {
   version,
+  notes,
   pub_date: when,
   platforms: {
     'windows-x86_64': {
@@ -53,7 +56,7 @@ const legacy = [
   'sha512: ' + sha512,
   "releaseDate: '" + when + "'",
   'releaseName: YouMP3 ' + version,
-  'releaseNotes: Переход на YouMP3 ' + version + ' для Windows x64 (Tauri).',
+  'releaseNotes: ' + JSON.stringify(notes),
   '',
 ].join('\n');
 for (const channel of ['yoump3-v1', 'latest']) {

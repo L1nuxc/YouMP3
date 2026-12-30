@@ -44,4 +44,5 @@ Thumbs.db
 !/scripts/check-search.mjs
 !/scripts/package-source.ps1
 !/scripts/release-assets.mjs
+!/scripts/release-notes.mjs
 !/scripts/check-ui.cjs

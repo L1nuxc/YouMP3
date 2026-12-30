@@ -9,6 +9,8 @@ pub struct UpdateState {
     pub status: String,
     pub version: String,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -38,6 +40,7 @@ impl UpdaterManager {
                 "Обновления доступны в установленном приложении.".to_string()
             },
             next: None,
+            notes: None,
             percent: None,
         };
         Arc::new(Self {
@@ -73,6 +76,8 @@ impl UpdaterManager {
         {
             let mut st = self.state.lock();
             st.status = "checking".to_string();
+            st.next = None;
+            st.notes = None;
             st.message = "Проверяем обновления…".to_string();
             st.percent = Some(0);
         }
@@ -86,11 +91,14 @@ impl UpdaterManager {
         match result {
             Ok(Some(update)) => {
                 let next_ver = update.version.clone();
+                let notes = update.body.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                    .map(|s| s.chars().take(1200).collect());
                 *self.pending_update.lock().await = Some(update);
                 let mut st = self.state.lock();
                 st.status = "available".to_string();
                 st.next = Some(next_ver.clone());
-                st.message = format!("Доступна версия {}. Скачать обновление?", next_ver);
+                st.notes = notes;
+                st.message = format!("Доступна версия {}.", next_ver);
             }
             Ok(None) => {
                 let mut st = self.state.lock();
@@ -178,14 +186,19 @@ impl UpdaterManager {
         if is_busy {
             return serde_json::json!({ "error": "Дождитесь завершения задач и анализа." });
         }
+        let update = self.pending_update.lock().await;
         let bytes = self.downloaded_bytes.lock().take();
-        let update = self.pending_update.lock().await.take();
-        if let (Some(u), Some(b)) = (update, bytes) {
-            if let Err(e) = u.install(b) {
+        if let (Some(u), Some(b)) = (update.as_ref(), bytes) {
+            if let Err(e) = u.install(&b) {
+                // A failed launch of the installer must not consume the verified payload.
+                *self.downloaded_bytes.lock() = Some(b);
                 return serde_json::json!({ "error": e.to_string() });
             }
             app.restart();
         }
-        serde_json::json!({ "ok": true })
+        let mut st = self.state.lock();
+        st.status = "error".into();
+        st.message = "Файл обновления недоступен. Проверьте обновления ещё раз.".into();
+        serde_json::json!({ "error": st.message })
     }
 }
