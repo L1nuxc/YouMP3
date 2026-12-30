@@ -13,7 +13,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
-pub const IDENTITY_ALGO_VERSION: &str = "1.1.6-v1";
+pub const IDENTITY_ALGO_VERSION: &str = "1.1.7-v1";
 
 static CLEAN_PARENS_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)\s*[\(\[][^)\]]*[\)\]]").unwrap()
@@ -27,7 +27,15 @@ static CLEAN_DASH_SUFFIX_RE: Lazy<Regex> = Lazy::new(|| {
 static FEAT_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)\s+(?:feat\.?|ft\.?|featuring|при\s+уч\.?)\s+.*$").unwrap()
 });
+static PLUS_COLLAB_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"\s+\+\s*\S.*$").unwrap()
+});
+static REUPLOAD_ACCOUNT_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)(?:^|[\s_\-\.\(\)\[\]/])(reupload|re-upload|unreleased|unrelease|unreal|leak|leaked|archive|fan|fanpage|fanatka|mirror|backup|слив|перезалив|анрелиз|фанат)(?:$|[\s_\-\.\(\)\[\]/])")
+        .unwrap()
+});
 static ISRC_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^[A-Z]{2}[A-Z0-9]{3}\d{7}$").unwrap());
+static LH3_DIM_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"=w(\d+)-h(\d+)").unwrap());
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -271,12 +279,64 @@ pub fn normalized_base_title(title: &str) -> String {
     let no_parens = CLEAN_PARENS_RE.replace_all(title, " ");
     let no_dash = CLEAN_DASH_SUFFIX_RE.replace(&no_parens, "");
     let no_feat = FEAT_RE.replace(&no_dash, "");
-    let norm = normalize_text(&no_feat);
+    let candidate = if let Some(m) = PLUS_COLLAB_RE.find(&no_feat) {
+        let prefix = no_feat[..m.start()].trim();
+        if prefix.chars().filter(|c| c.is_alphanumeric()).count() >= 2 {
+            prefix
+        } else {
+            no_feat.as_ref()
+        }
+    } else {
+        no_feat.as_ref()
+    };
+    let norm = normalize_text(candidate);
     if norm.is_empty() {
         normalize_text(title)
     } else {
         norm
     }
+}
+
+/// Compare two titles for same-master equivalence, including SoundCloud `title/producer` suffixes
+/// when the left-hand base title is substantive (>= 4 alphanumeric chars).
+pub fn titles_match_for_master(a_raw: &str, b_raw: &str) -> bool {
+    let base_a = normalized_base_title(a_raw);
+    let base_b = normalized_base_title(b_raw);
+    if base_a.is_empty() || base_b.is_empty() {
+        return false;
+    }
+    if base_a == base_b {
+        return true;
+    }
+    let compact_a: String = base_a.chars().filter(|c| !c.is_whitespace()).collect();
+    let compact_b: String = base_b.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact_a.chars().count() >= 4 && compact_a == compact_b {
+        return true;
+    }
+    let slash_prefix = |raw: &str| -> Option<String> {
+        let (left, right) = raw.split_once('/')?;
+        let r = right.trim();
+        if r.is_empty() || r.split_whitespace().count() > 2 {
+            return None;
+        }
+        let norm_left = normalized_base_title(left);
+        if norm_left.chars().filter(|c| c.is_alphanumeric()).count() >= 4 {
+            Some(norm_left)
+        } else {
+            None
+        }
+    };
+    if let Some(pa) = slash_prefix(a_raw) {
+        if pa == base_b {
+            return true;
+        }
+    }
+    if let Some(pb) = slash_prefix(b_raw) {
+        if pb == base_a {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn split_artist_names(raw: &str) -> Vec<String> {
@@ -287,11 +347,12 @@ pub fn split_artist_names(raw: &str) -> Vec<String> {
         .replace(" featuring ", ", ")
         .replace(" при уч. ", ", ")
         .replace(" & ", ", ")
+        .replace(" + ", ", ")
         .replace(" x ", ", ")
         .replace(" X ", ", ")
         .replace(" × ", ", ");
     for part in replaced.split([',', ';', '/']) {
-        let k = artist_key(part.trim());
+        let k = artist_key(part.trim().trim_start_matches('+'));
         if !k.is_empty() && !out.contains(&k) {
             out.push(k);
         }
@@ -413,9 +474,7 @@ pub fn match_same_master(a: &Track, b: &Track) -> Option<MatchEvidence> {
     }
 
     // 2) Multi-field matching without ISRC
-    let base_a = normalized_base_title(&a.title);
-    let base_b = normalized_base_title(&b.title);
-    if base_a.is_empty() || base_a != base_b {
+    if !titles_match_for_master(&a.title, &b.title) {
         return None;
     }
 
@@ -498,28 +557,96 @@ fn track_to_alt_source(t: &Track) -> AlternateSource {
     }
 }
 
-fn source_priority(t: &Track) -> i32 {
-    let playable_bonus = if t.playable.unwrap_or(true) { 20 } else { 0 };
-    let tier_bonus = match t.release_tier.as_deref() {
-        Some("unverified") => -30,
-        Some("rare") => 0,
+pub fn catalog_source_rank(source: &str) -> i32 {
+    match source.to_ascii_lowercase().as_str() {
+        "yandex" => 100,
+        "youtube" | "ytmusic" => 80,
+        "soundcloud" => 70,
+        "itunes" | "apple" => 60,
+        "deezer" => 40,
+        "local" => 90,
         _ => 10,
+    }
+}
+
+pub fn is_letterboxed_video_thumb(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    (lower.contains("i.ytimg.com/") || lower.contains("img.youtube.com/"))
+        && (lower.contains("/hqdefault.")
+            || lower.contains("/sddefault.")
+            || lower.contains("/default.")
+            || lower.contains("/0.jpg"))
+}
+
+pub fn cover_quality_rank(url: &str, source: &str) -> i32 {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return 0;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with('/') || lower.starts_with("data:") {
+        return 92;
+    }
+    if lower.contains("avatars.yandex.net/") {
+        return 100;
+    }
+    if lower.contains("i.ytimg.com/") || lower.contains("img.youtube.com/") {
+        return if lower.contains("/maxresdefault.") {
+            30
+        } else {
+            15
+        };
+    }
+    if lower.contains("googleusercontent.com/") || lower.contains("ggpht.com/") {
+        if let Some(caps) = LH3_DIM_RE.captures(&lower) {
+            let w: i32 = caps.get(1).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
+            let h: i32 = caps.get(2).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
+            if w > 0 && h > 0 && (w - h).abs() > 8 {
+                return 45;
+            }
+        }
+        return 85;
+    }
+    if lower.contains("mzstatic.com/") {
+        return 82;
+    }
+    if lower.contains("sndcdn.com/") {
+        return 78;
+    }
+    if lower.contains("dzcdn.net/") {
+        return 74;
+    }
+    if source.eq_ignore_ascii_case("yandex") {
+        95
+    } else {
+        50
+    }
+}
+
+pub fn pick_best_cover(current: &str, current_src: &str, candidate: &str, cand_src: &str) -> String {
+    if cover_quality_rank(candidate, cand_src) > cover_quality_rank(current, current_src) {
+        candidate.trim().to_string()
+    } else {
+        current.trim().to_string()
+    }
+}
+
+fn source_priority(t: &Track) -> i32 {
+    let playable_bonus = if t.playable.unwrap_or(true) { 200 } else { 0 };
+    let tier_bonus = match t.release_tier.as_deref() {
+        Some("unverified") => -150,
+        Some("rare") => 10,
+        _ => 40,
     };
-    let provider_bonus = match t.source.as_str() {
-        "yandex" => 8,
-        "youtube" | "ytmusic" => 7,
-        "itunes" => 6,
-        "soundcloud" => 5,
-        "deezer" => 4,
-        _ => 1,
-    };
-    playable_bonus + tier_bonus + provider_bonus
+    playable_bonus + tier_bonus + catalog_source_rank(&t.source)
 }
 
 /// Collapse identical master recordings across catalog providers into one row
 /// carrying `alternate_sources` for user source choice, while keeping different
 /// versions (live, remix, cover, slowed, sped up, instrumental, acoustic, demo)
 /// and unverified uploads completely separate.
+/// Always promotes the highest-priority catalog source (Yandex > YouTube Music > SoundCloud > Apple Music)
+/// when both recordings are playable, and picks the best non-letterboxed square artwork.
 pub fn collapse_same_master_tracks(tracks: Vec<Track>) -> Vec<Track> {
     let mut groups: Vec<Track> = Vec::with_capacity(tracks.len());
     for mut cand in tracks {
@@ -554,7 +681,6 @@ pub fn collapse_same_master_tracks(tracks: Vec<Track>) -> Vec<Track> {
                 continue;
             }
             let primary = &mut groups[idx];
-            // Ensure primary itself is present as first alternate source before appending
             if primary.alternate_sources.is_empty() {
                 primary.alternate_sources.push(track_to_alt_source(primary));
             }
@@ -566,41 +692,60 @@ pub fn collapse_same_master_tracks(tracks: Vec<Track>) -> Vec<Track> {
             {
                 primary.alternate_sources.push(alt);
             }
-            // Enrich missing metadata on primary from the matched source
-            if primary.isrc.is_empty() && !cand.isrc.is_empty() {
-                primary.isrc = cand.isrc.clone();
-                if let Some(isrc) = normalize_isrc(&primary.isrc) {
-                    primary.canonical_id = Some(format!("isrc:{isrc}"));
+            let best_cover = pick_best_cover(
+                &primary.cover_url,
+                &primary.source,
+                &cand.cover_url,
+                &cand.source,
+            );
+            let best_isrc = if !primary.isrc.is_empty() {
+                primary.isrc.clone()
+            } else {
+                cand.isrc.clone()
+            };
+            let best_canon = normalize_isrc(&best_isrc)
+                .map(|isrc| format!("isrc:{isrc}"))
+                .or_else(|| primary.canonical_id.clone())
+                .or_else(|| cand.canonical_id.clone());
+
+            let promote_cand = source_priority(&cand) > source_priority(primary);
+            if promote_cand {
+                let mut alts = std::mem::take(&mut primary.alternate_sources);
+                if let Some(pos) = alts.iter().position(|s| s.id == cand.id) {
+                    let item = alts.remove(pos);
+                    alts.insert(0, item);
                 }
-            }
-            if primary.cover_url.is_empty() && !cand.cover_url.is_empty() {
-                primary.cover_url = cand.cover_url.clone();
-            }
-            if primary.album.is_empty() && !cand.album.is_empty() {
-                primary.album = cand.album.clone();
-                if primary.album_id == 0 {
-                    primary.album_id = cand.album_id;
+                if cand.album.is_empty() && !primary.album.is_empty() {
+                    cand.album = primary.album.clone();
+                    if cand.album_id == 0 {
+                        cand.album_id = primary.album_id;
+                    }
                 }
-            }
-            if primary.contributors.len() < cand.contributors.len() {
-                primary.contributors = cand.contributors.clone();
-            }
-            // If primary was unplayable (or lower priority and identical score context) while cand is playable,
-            // promote playable source info into primary while keeping all alternates
-            if !primary.playable.unwrap_or(true) && cand.playable.unwrap_or(true)
-                && source_priority(&cand) > source_priority(primary)
-            {
-                let alts = std::mem::take(&mut primary.alternate_sources);
-                let canon = primary.canonical_id.clone();
-                let isrc = if cand.isrc.is_empty() {
-                    primary.isrc.clone()
-                } else {
-                    cand.isrc.clone()
-                };
+                if cand.contributors.is_empty() && !primary.contributors.is_empty() {
+                    cand.contributors = primary.contributors.clone();
+                }
                 *primary = cand;
-                primary.isrc = isrc;
-                primary.canonical_id = canon;
                 primary.alternate_sources = alts;
+            } else {
+                if primary.album.is_empty() && !cand.album.is_empty() {
+                    primary.album = cand.album.clone();
+                    if primary.album_id == 0 {
+                        primary.album_id = cand.album_id;
+                    }
+                }
+                if primary.contributors.is_empty() && !cand.contributors.is_empty() {
+                    primary.contributors = cand.contributors.clone();
+                }
+            }
+            primary.cover_url = best_cover;
+            primary.isrc = best_isrc;
+            primary.canonical_id = best_canon;
+            if primary.alternate_sources.len() > 2 {
+                let head = primary.alternate_sources.remove(0);
+                primary.alternate_sources.sort_by(|a, b| {
+                    catalog_source_rank(&b.source).cmp(&catalog_source_rank(&a.source))
+                });
+                primary.alternate_sources.insert(0, head);
             }
         } else {
             groups.push(cand);
@@ -617,13 +762,89 @@ pub struct ArtistIdentityProfile {
     pub encoded_id: i64,
     pub name: String,
     pub external_urls: Vec<String>,
+    pub trusted_outgoing_urls: Vec<String>,
     pub tracks: Vec<Track>,
     pub album_titles: Vec<String>,
+    pub verified: bool,
+    pub followers: Option<u64>,
+    pub monthly_listeners: Option<u64>,
+}
+
+pub fn is_reupload_account_hint(name: &str, url: &str) -> bool {
+    if REUPLOAD_ACCOUNT_RE.is_match(name) || REUPLOAD_ACCOUNT_RE.is_match(url) {
+        return true;
+    }
+    let trimmed = url.trim().trim_end_matches('/');
+    if trimmed.to_ascii_lowercase().contains("soundcloud.com/") {
+        if let Some(slug) = trimmed.rsplit('/').next() {
+            if let Some((_, digits)) = slug.rsplit_once('-') {
+                if digits.len() >= 6 && digits.chars().all(|c| c.is_ascii_digit()) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn norm_external_url(u: &str) -> String {
+    let base = u
+        .trim()
+        .split('?')
+        .next()
+        .unwrap_or("")
+        .split('#')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('/')
+        .to_ascii_lowercase()
+        .replace("http://", "https://")
+        .replace("://www.", "://")
+        .replace("://m.", "://")
+        .replace("://vk.com/", "://vk.ru/");
+    if base.starts_with("https://") {
+        base
+    } else {
+        String::new()
+    }
+}
+
+fn url_targets_profile(url: &str, target: &ArtistIdentityProfile) -> bool {
+    let u = norm_external_url(url);
+    if u.is_empty() {
+        return false;
+    }
+    if !target.native_id.is_empty() {
+        let nid = target.native_id.to_ascii_lowercase();
+        let right_host = match target.service.as_str() {
+            "yandex" => u.contains("music.yandex."),
+            "ytmusic" | "youtube" => u.contains("youtube.com"),
+            "soundcloud" => u.contains("soundcloud.com"),
+            "itunes" | "apple" => u.contains("music.apple.com"),
+            _ => false,
+        };
+        if right_host && u.contains(&nid) {
+            return true;
+        }
+    }
+    for tu in &target.external_urls {
+        let nt = norm_external_url(tu);
+        if !nt.is_empty()
+            && nt == u
+            && (nt.contains("soundcloud.com/")
+                || nt.contains("music.yandex.")
+                || nt.contains("youtube.com/")
+                || nt.contains("music.apple.com/"))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Evaluate cross-service artist identity link strictly by proof.
-/// NEVER merges artists by name or substring alone — requires direct links,
-/// shared ISRCs, or overlapping verified recordings/discography.
+/// NEVER merges artists by name or substring alone — requires authoritative direct links,
+/// shared ISRCs, or overlapping verified recordings/discography, while rejecting fan reupload accounts.
 pub fn evaluate_artist_link(
     left: &ArtistIdentityProfile,
     right: &ArtistIdentityProfile,
@@ -636,42 +857,27 @@ pub fn evaluate_artist_link(
     let mut evidence: Vec<String> = Vec::new();
     let mut confidence = 0.0f64;
 
-    // 1) Direct cross-service URL reference (e.g., SoundCloud web-profile links to Yandex/YTM or shared canonical social URL)
-    let norm_url = |u: &str| -> String {
-        u.trim()
-            .trim_end_matches('/')
-            .to_ascii_lowercase()
-            .replace("http://", "https://")
-            .replace("://www.", "://")
+    // 1) Authoritative direct cross-service profile link (e.g., Yandex official links -> SoundCloud/YouTube)
+    let mut has_authoritative_direct_link = false;
+    let is_authoritative = |p: &ArtistIdentityProfile| {
+        matches!(p.service.as_str(), "yandex" | "ytmusic" | "itunes") || p.verified
     };
-    let left_urls: HashSet<String> = left.external_urls.iter().map(|u| norm_url(u)).collect();
-    let right_urls: HashSet<String> = right.external_urls.iter().map(|u| norm_url(u)).collect();
-    for u in &left_urls {
-        if !u.is_empty() && right_urls.contains(u) {
-            evidence.push(format!("shared_external_url:{u}"));
-            confidence = confidence.max(0.98);
+    if is_authoritative(left) {
+        for u in left.trusted_outgoing_urls.iter().chain(left.external_urls.iter()) {
+            if url_targets_profile(u, right) {
+                evidence.push(format!("direct_profile_ref:{}", norm_external_url(u)));
+                confidence = confidence.max(0.98);
+                has_authoritative_direct_link = true;
+            }
         }
     }
-    for u in &left_urls {
-        if (!right.native_id.is_empty() && u.contains(&right.native_id.to_ascii_lowercase()))
-            && (u.contains("soundcloud.com")
-                || u.contains("music.yandex.")
-                || u.contains("youtube.com")
-                || u.contains("music.apple.com"))
-        {
-            evidence.push(format!("direct_profile_ref:{u}"));
-            confidence = confidence.max(0.98);
-        }
-    }
-    for u in &right_urls {
-        if (!left.native_id.is_empty() && u.contains(&left.native_id.to_ascii_lowercase()))
-            && (u.contains("soundcloud.com")
-                || u.contains("music.yandex.")
-                || u.contains("youtube.com")
-                || u.contains("music.apple.com"))
-        {
-            evidence.push(format!("direct_profile_ref:{u}"));
-            confidence = confidence.max(0.98);
+    if is_authoritative(right) {
+        for u in right.trusted_outgoing_urls.iter().chain(right.external_urls.iter()) {
+            if url_targets_profile(u, left) {
+                evidence.push(format!("direct_profile_ref:{}", norm_external_url(u)));
+                confidence = confidence.max(0.98);
+                has_authoritative_direct_link = true;
+            }
         }
     }
 
@@ -696,13 +902,64 @@ pub fn evaluate_artist_link(
         confidence = confidence.max(0.96);
     }
 
-    // 3) Shared discography: exact normalized artist key PLUS >=2 overlapping verified tracks
-    //    (same base title + compatible version + duration <= 4s) OR >=1 shared album + >=1 shared track.
+    // Guard against unverified SoundCloud fan/reupload/archive accounts when there is no
+    // authoritative direct link from the primary catalog and no shared distributor ISRC.
+    let reject_unverified_sc = |sc: &ArtistIdentityProfile, other: &ArtistIdentityProfile| -> bool {
+        if sc.service != "soundcloud" || sc.verified || has_authoritative_direct_link || !shared_isrcs.is_empty() {
+            return false;
+        }
+        let any_reupload = is_reupload_account_hint(&sc.name, "")
+            || sc.external_urls.iter().any(|u| {
+                u.to_ascii_lowercase().contains("soundcloud.com/")
+                    && is_reupload_account_hint("", u)
+            });
+        if any_reupload {
+            return true;
+        }
+        if let (Some(other_ml), Some(sc_followers)) = (other.monthly_listeners, sc.followers) {
+            if other_ml >= 100_000 && sc_followers < 1_000 {
+                return true;
+            }
+        }
+        false
+    };
+    if reject_unverified_sc(left, right) || reject_unverified_sc(right, left) {
+        return None;
+    }
+
+    // 3) Shared external social URL (e.g., official Telegram / VK / site listed on both profiles)
+    let left_urls: HashSet<String> = left
+        .trusted_outgoing_urls
+        .iter()
+        .chain(left.external_urls.iter())
+        .map(|u| norm_external_url(u))
+        .filter(|u| !u.is_empty())
+        .collect();
+    let right_urls: HashSet<String> = right
+        .trusted_outgoing_urls
+        .iter()
+        .chain(right.external_urls.iter())
+        .map(|u| norm_external_url(u))
+        .filter(|u| !u.is_empty())
+        .collect();
+    for u in &left_urls {
+        if right_urls.contains(u) {
+            evidence.push(format!("shared_external_url:{u}"));
+            confidence = confidence.max(0.95);
+        }
+    }
+
+    // 4) Shared discography: exact normalized artist key PLUS >=2 overlapping verified tracks
+    //    (same base title + compatible version + duration <= 4s) OR >=1 shared album + >=1 shared track,
+    //    OR shared albums + matching titles when one side omits duration metadata (e.g. YTM artist browse).
     let key_l = artist_key(&left.name);
     let key_r = artist_key(&right.name);
     let name_exact = !key_l.is_empty() && key_l == key_r;
     if name_exact {
-        let mut matched_titles = HashSet::new();
+        let mut matched_with_dur = HashSet::new();
+        let mut matched_any = HashSet::new();
+        let left_has_any_dur = left.tracks.iter().any(|t| t.duration_sec > 0.0);
+        let right_has_any_dur = right.tracks.iter().any(|t| t.duration_sec > 0.0);
         for tl in &left.tracks {
             if tl.release_tier.as_deref() == Some("unverified") {
                 continue;
@@ -716,15 +973,18 @@ pub fn evaluate_artist_link(
                 if tr.release_tier.as_deref() == Some("unverified") {
                     continue;
                 }
-                let br = normalized_base_title(&tr.title);
-                if br != bl || !versions_compatible(vl, classify_version(&tr.title)) {
+                if !titles_match_for_master(&tl.title, &tr.title)
+                    || !versions_compatible(vl, classify_version(&tr.title))
+                {
                     continue;
                 }
-                let dur_ok = tl.duration_sec > 0.0
-                    && tr.duration_sec > 0.0
-                    && (tl.duration_sec - tr.duration_sec).abs() <= 4.0;
-                if dur_ok {
-                    matched_titles.insert(bl.clone());
+                if tl.duration_sec > 0.0 && tr.duration_sec > 0.0 {
+                    if (tl.duration_sec - tr.duration_sec).abs() <= 4.0 {
+                        matched_with_dur.insert(bl.clone());
+                        matched_any.insert(bl.clone());
+                    }
+                } else if bl.chars().count() >= 3 {
+                    matched_any.insert(bl.clone());
                 }
             }
         }
@@ -742,16 +1002,56 @@ pub fn evaluate_artist_link(
             .filter(|a| !a.is_empty() && left_albums.contains(a))
             .collect();
 
-        if matched_titles.len() >= 2 {
-            evidence.push(format!("shared_tracks:{}", matched_titles.len()));
+        // Extra guard for unverified small SoundCloud accounts vs multi-million-listener artists
+        // when there is no direct link, no shared ISRC, and no shared official social URL:
+        // require stronger discography overlap (>= 4 shared tracks).
+        let unverified_small_sc = |sc: &ArtistIdentityProfile, other: &ArtistIdentityProfile| {
+            sc.service == "soundcloud"
+                && !sc.verified
+                && !has_authoritative_direct_link
+                && shared_isrcs.is_empty()
+                && evidence.is_empty()
+                && other.monthly_listeners.unwrap_or(0) >= 1_000_000
+                && sc.followers.unwrap_or(0) < 20_000
+        };
+        let min_shared_tracks =
+            if unverified_small_sc(left, right) || unverified_small_sc(right, left) {
+                4
+            } else {
+                2
+            };
+
+        if matched_with_dur.len() >= min_shared_tracks {
+            evidence.push(format!("shared_tracks:{}", matched_with_dur.len()));
             confidence = confidence.max(0.91);
-        } else if !shared_albums.is_empty() && !matched_titles.is_empty() {
+        } else if !shared_albums.is_empty() && !matched_with_dur.is_empty() && min_shared_tracks <= 2 {
             evidence.push(format!(
                 "shared_album_and_track:{}+{}",
                 shared_albums.len(),
-                matched_titles.len()
+                matched_with_dur.len()
             ));
             confidence = confidence.max(0.87);
+        } else if shared_albums.len() >= 2 && matched_any.len() >= 2 {
+            evidence.push(format!(
+                "shared_albums_and_titles:{}+{}",
+                shared_albums.len(),
+                matched_any.len()
+            ));
+            confidence = confidence.max(0.92);
+        } else if !shared_albums.is_empty() && matched_any.len() >= 3 {
+            evidence.push(format!(
+                "shared_album_and_titles:{}+{}",
+                shared_albums.len(),
+                matched_any.len()
+            ));
+            confidence = confidence.max(0.89);
+        } else if is_authoritative(left)
+            && is_authoritative(right)
+            && (!left_has_any_dur || !right_has_any_dur)
+            && matched_any.len() >= 3
+        {
+            evidence.push(format!("shared_titles_no_dur:{}", matched_any.len()));
+            confidence = confidence.max(0.88);
         }
     }
 
@@ -1204,6 +1504,7 @@ mod tests {
             external_urls: vec![],
             tracks: vec![mk("ym:1", "yandex", "Phoenix", "Lisztomania", 241.0, "FR9W10900123")],
             album_titles: vec!["Wolfgang Amadeus Phoenix".into()],
+            ..Default::default()
         };
         let b_namesake = ArtistIdentityProfile {
             service: "soundcloud".into(),
@@ -1213,6 +1514,7 @@ mod tests {
             external_urls: vec![],
             tracks: vec![mk("sc:2", "soundcloud", "Phoenix", "Midnight Beats", 180.0, "")],
             album_titles: vec!["Lo-Fi Tape".into()],
+            ..Default::default()
         };
         assert!(
             evaluate_artist_link(&a, &b_namesake).is_none(),
@@ -1227,6 +1529,7 @@ mod tests {
             external_urls: vec![],
             tracks: vec![mk("sc:3", "soundcloud", "Phoenix", "Lisztomania", 241.0, "FR9W10900123")],
             album_titles: vec![],
+            ..Default::default()
         };
         let link = evaluate_artist_link(&a, &b_confirmed_isrc).expect("shared ISRC confirms identity");
         assert!(link.confidence >= 0.95);
@@ -1243,6 +1546,7 @@ mod tests {
                 mk("yt:bbbbbbbbbbb", "youtube", "Phoenix", "1901", 193.0, ""),
             ],
             album_titles: vec!["Wolfgang Amadeus Phoenix".into()],
+            ..Default::default()
         };
         let mut a2 = a.clone();
         a2.tracks.push(mk("ym:2", "yandex", "Phoenix", "1901", 194.0, ""));
@@ -1299,5 +1603,137 @@ mod tests {
         assert!(db.list_entity_identities(None).is_empty());
         assert_eq!(db.get_favorites().len(), 1);
         assert_eq!(db.get_playlist(&pl.id).unwrap().tracks.len(), 2);
+    }
+
+    #[test]
+    fn collapse_promotes_yandex_over_ytm_and_upgrades_letterboxed_cover() {
+        let mut yt = mk("yt:abc12345678", "youtube", "Артист", "Песня", 140.0, "");
+        yt.cover_url = "https://i.ytimg.com/vi/abc12345678/hqdefault.jpg".into();
+        let mut ym = mk("ym:999001", "yandex", "Артист", "Песня", 140.0, "");
+        ym.cover_url = "https://avatars.yandex.net/get-music-content/1/abc/600x600".into();
+        let sc = mk("sc:555001", "soundcloud", "Артист", "Песня +guest", 141.0, "");
+
+        // Even when YTM arrives first, Yandex becomes primary and square cover wins.
+        let collapsed = collapse_same_master_tracks(vec![yt, ym, sc]);
+        assert_eq!(collapsed.len(), 1);
+        assert_eq!(collapsed[0].id, "ym:999001");
+        assert_eq!(collapsed[0].source, "yandex");
+        assert_eq!(
+            collapsed[0].cover_url,
+            "https://avatars.yandex.net/get-music-content/1/abc/600x600"
+        );
+        assert_eq!(collapsed[0].alternate_sources.len(), 3);
+        assert_eq!(collapsed[0].alternate_sources[0].source, "yandex");
+    }
+
+    #[test]
+    fn soundcloud_collab_and_producer_suffixes_match_master_without_merging_versions() {
+        assert!(titles_match_for_master("песня птиц", "песня птиц/kencurrie"));
+        assert!(titles_match_for_master("ПАПА", "ПАПА +tewiq, фортуна⋆812"));
+        assert!(!titles_match_for_master("песня птиц", "другая песня"));
+
+        let ym = mk("ym:1", "yandex", "Артист", "песня птиц", 140.0, "");
+        let sc_same = mk("sc:2", "soundcloud", "Артист", "песня птиц/kencurrie", 143.0, "");
+        let sc_slowed = mk("sc:3", "soundcloud", "Артист", "песня птиц (slowed)", 165.0, "");
+        let sc_demo = mk("sc:4", "soundcloud", "Артист", "песня птиц (demo)", 140.0, "");
+        assert!(match_same_master(&ym, &sc_same).is_some());
+        assert!(match_same_master(&ym, &sc_slowed).is_none());
+        assert!(match_same_master(&ym, &sc_demo).is_none());
+    }
+
+    #[test]
+    fn artist_linking_rejects_unverified_fan_reupload_accounts_and_accepts_direct_or_credible_profiles() {
+        let ym = ArtistIdentityProfile {
+            service: "yandex".into(),
+            native_id: "23300354".into(),
+            encoded_id: 10_000_023_300_354,
+            name: "тёмный принц".into(),
+            external_urls: vec!["https://music.yandex.ru/artist/23300354".into()],
+            trusted_outgoing_urls: vec!["https://t.me/officialchannel".into()],
+            tracks: vec![
+                mk("ym:1", "yandex", "тёмный принц", "ты че обиделась", 90.0, ""),
+                mk("ym:2", "yandex", "тёмный принц", "автозаправка", 94.0, ""),
+            ],
+            album_titles: vec!["MILITANTUM".into()],
+            verified: true,
+            followers: None,
+            monthly_listeners: Some(4_000_000),
+        };
+
+        // Tiny fan account that copied the official Telegram link & reuploaded tracks -> MUST reject
+        let fan_clone = ArtistIdentityProfile {
+            service: "soundcloud".into(),
+            native_id: "1679062181".into(),
+            encoded_id: 30_001_679_062_181,
+            name: "тёмный принц".into(),
+            external_urls: vec![
+                "https://soundcloud.com/fanclone".into(),
+                "https://t.me/officialchannel".into(),
+            ],
+            tracks: vec![
+                mk("sc:10", "soundcloud", "тёмный принц", "ты че обиделась", 90.0, ""),
+                mk("sc:11", "soundcloud", "тёмный принц", "автозаправка", 94.0, ""),
+            ],
+            verified: false,
+            followers: Some(187),
+            ..Default::default()
+        };
+        assert!(
+            evaluate_artist_link(&ym, &fan_clone).is_none(),
+            "tiny unverified fan reupload account must be rejected even with copied social URL"
+        );
+
+        // Explicit "(Unreleased)" fan archive handle -> MUST reject
+        let archive = ArtistIdentityProfile {
+            service: "soundcloud".into(),
+            native_id: "99999".into(),
+            encoded_id: 30_000_000_099_999,
+            name: "тёмный принц (Unreleased)".into(),
+            external_urls: vec!["https://soundcloud.com/darkprince_unreleased".into()],
+            tracks: fan_clone.tracks.clone(),
+            verified: false,
+            followers: Some(5_000),
+            ..Default::default()
+        };
+        assert!(evaluate_artist_link(&ym, &archive).is_none());
+
+        // Real artist SoundCloud account with credible following and overlapping discography -> MUST confirm
+        let real_sc = ArtistIdentityProfile {
+            service: "soundcloud".into(),
+            native_id: "1358440575".into(),
+            encoded_id: 30_001_358_440_575,
+            name: "тёмный принц".into(),
+            external_urls: vec!["https://soundcloud.com/darkprinceee".into()],
+            tracks: fan_clone.tracks.clone(),
+            verified: false,
+            followers: Some(178_567),
+            ..Default::default()
+        };
+        let confirmed = evaluate_artist_link(&ym, &real_sc).expect("real artist SC must confirm");
+        assert!(confirmed.confidence >= 0.90);
+
+        // YTM artist browse omits durations on Top Songs, but shares albums + titles -> MUST confirm
+        let ytm_no_dur = ArtistIdentityProfile {
+            service: "ytmusic".into(),
+            native_id: "UC_GudPPmAWnBmu9cwOrAJXg".into(),
+            encoded_id: 43_301_999_896_320,
+            name: "тёмный принц".into(),
+            tracks: vec![
+                mk("yt:aaaaaaaaaaa", "youtube", "тёмный принц", "ты че обиделась", 0.0, ""),
+                mk("yt:bbbbbbbbbbb", "youtube", "тёмный принц", "автозаправка", 0.0, ""),
+            ],
+            album_titles: vec!["MILITANTUM".into(), "ты че обиделась".into()],
+            verified: true,
+            ..Default::default()
+        };
+        let mut ym_with_two_albums = ym.clone();
+        ym_with_two_albums.album_titles.push("ты че обиделась".into());
+        let ytm_link = evaluate_artist_link(&ytm_no_dur, &ym_with_two_albums)
+            .expect("YTM artist with matching albums+titles without durations must confirm");
+        assert!(ytm_link.confidence >= 0.89);
+
+        // Space-collapsed titles match ("в клубе" == "вклубе")
+        assert!(titles_match_for_master("вклубе", "в клубе"));
+        assert!(is_reupload_account_hint("Кино", "https://soundcloud.com/kino-119988254"));
     }
 }

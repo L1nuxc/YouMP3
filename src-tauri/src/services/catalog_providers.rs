@@ -32,13 +32,17 @@ static YT_VID_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^[\w-]{11}$").unwrap()
 static DUR_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^(?:(\d+):)?(\d{1,2}):(\d{2})$").unwrap());
 static YEAR_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\b(19\d{2}|20\d{2})\b").unwrap());
 static LH3_SIZE_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"=w\d+-h\d+[^&\s]*|=s\d+[^&\s]*").unwrap());
+    Lazy::new(|| Regex::new(r"=w(\d+)-h(\d+)[^&\s]*|=s(\d+)[^&\s]*").unwrap());
 static LISTENER_NUM_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?i)(\d[\d\s.,]*)\s*(млрд|млн|тыс\.?|b|m|k)?").unwrap());
+static YTM_PREFIX_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(?iu)^(?:исполнитель|музыкант|артист|artist|musician)\s*[•·-]\s*").unwrap());
 static REUPLOAD_HINT_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)\b(reupload|re-upload|leak|leaked|слив|перезалив|mirror|fan\s*upload|archive\s*upload)\b")
         .unwrap()
 });
+static URL_EXTRACT_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r#"https?://[^\s"'<>)\]]+"#).unwrap());
 
 fn default_true() -> bool {
     true
@@ -165,11 +169,34 @@ pub fn upgrade_yt_thumb(url: &str) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
-    if trimmed.contains("googleusercontent.com") && LH3_SIZE_RE.is_match(trimmed) {
+    if (trimmed.contains("googleusercontent.com") || trimmed.contains("ggpht.com"))
+        && LH3_SIZE_RE.is_match(trimmed)
+    {
+        if let Some(caps) = LH3_SIZE_RE.captures(trimmed) {
+            let w: Option<u32> = caps.get(1).and_then(|m| m.as_str().parse().ok());
+            let h: Option<u32> = caps.get(2).and_then(|m| m.as_str().parse().ok());
+            if let (Some(w), Some(h)) = (w, h) {
+                if w > 0 && h > 0 && w.abs_diff(h) > 8 {
+                    // Rectangular image (artist banner / wide preview): preserve aspect ratio without blind crop.
+                    return LH3_SIZE_RE.replace(trimmed, "=s800").to_string();
+                }
+            }
+        }
         LH3_SIZE_RE.replace(trimmed, "=w600-h600-l90-rj").to_string()
     } else {
         trimmed.to_string()
     }
+}
+
+pub fn extract_urls_from_text(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for m in URL_EXTRACT_RE.find_iter(text) {
+        let u = m.as_str().trim_end_matches(['.', ',', ';', '!']);
+        if !u.is_empty() && !out.iter().any(|x| x == u) {
+            out.push(u.to_string());
+        }
+    }
+    out
 }
 
 fn ytmusic_context_ru() -> Value {
@@ -250,7 +277,17 @@ fn extract_best_thumbnail(node: &Value) -> String {
     let Some(arr) = arr else {
         return String::new();
     };
-    arr.last()
+    let square_best = arr
+        .iter()
+        .filter(|t| {
+            let w = t.get("width").and_then(|v| v.as_u64()).unwrap_or(0);
+            let h = t.get("height").and_then(|v| v.as_u64()).unwrap_or(0);
+            let u = t.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            w > 0 && h > 0 && w.abs_diff(h) <= 4 && !u.is_empty()
+        })
+        .max_by_key(|t| t.get("width").and_then(|v| v.as_u64()).unwrap_or(0));
+    let chosen = square_best.or_else(|| arr.last());
+    chosen
         .and_then(|t| t.get("url"))
         .and_then(|v| v.as_str())
         .map(upgrade_yt_thumb)
@@ -271,15 +308,22 @@ fn extract_next_continuation(root: &Value) -> Option<String> {
 }
 
 /// Parse YouTube Music monthly listener string (RU/EN).
-/// Strictly rejects subscriber counts (`подписчик` / `subscriber`) so subscriber numbers
+/// Strictly rejects subscriber, play, and view counts so non-listener counts
 /// are NEVER displayed as monthly listeners.
 pub fn parse_ytm_monthly_listeners(raw: &str) -> Option<(Option<u64>, String)> {
-    let trimmed = raw.trim().replace('\u{a0}', " ");
+    let normalized = raw.trim().replace('\u{a0}', " ");
+    let trimmed = YTM_PREFIX_RE.replace(&normalized, "").trim().to_string();
     if trimmed.is_empty() {
         return None;
     }
     let lower = trimmed.to_lowercase();
-    if lower.contains("подпис") || lower.contains("subscriber") {
+    if lower.contains("подпис")
+        || lower.contains("subscriber")
+        || lower.contains("просмотр")
+        || lower.contains("views")
+        || lower.contains("прослушив")
+        || lower.contains("plays")
+    {
         return None;
     }
     let is_monthly = lower.contains("слушател")
@@ -337,6 +381,7 @@ fn parse_ytm_song_item(
     renderer: &Value,
     catalog: &CatalogService,
     from_videos_tab: bool,
+    album_cover_fallback: Option<&str>,
 ) -> Option<Track> {
     let watch_ep = renderer
         .pointer("/overlay/musicItemThumbnailOverlayRenderer/content/musicPlayButtonRenderer/playNavigationEndpoint/watchEndpoint")
@@ -496,11 +541,18 @@ fn parse_ytm_song_item(
         .map(|c| c.name.clone())
         .unwrap_or_default();
     let primary_artist_id = contributors.first().map(|c| c.id).unwrap_or(0);
-    let cover_url = extract_best_thumbnail(renderer);
-    let cover_fallback = if cover_url.is_empty() {
-        format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg")
+    let raw_cover_url = extract_best_thumbnail(renderer);
+    let alb_cover = album_cover_fallback.map(str::trim).unwrap_or("");
+    let cover_fallback = if !raw_cover_url.is_empty()
+        && !crate::services::identity::is_letterboxed_video_thumb(&raw_cover_url)
+    {
+        raw_cover_url
+    } else if !alb_cover.is_empty() {
+        alb_cover.to_string()
+    } else if !raw_cover_url.is_empty() {
+        raw_cover_url
     } else {
-        cover_url
+        format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg")
     };
 
     let ver = classify_version(&title);
@@ -586,6 +638,7 @@ fn parse_ytm_artist_item(renderer: &Value, catalog: &CatalogService) -> Option<C
         monthly_listeners_source: monthly.map(|_| "YouTube Music".into()),
         verified: None,
         native_id: Some(browse_id.to_string()),
+        followers_count: None,
     })
 }
 
@@ -764,7 +817,7 @@ pub async fn search_ytmusic(
         let mut renderers = Vec::new();
         collect_nodes(&data, "musicResponsiveListItemRenderer", &mut renderers);
         for r in renderers {
-            if let Some(t) = parse_ytm_song_item(r, catalog, false) {
+            if let Some(t) = parse_ytm_song_item(r, catalog, false, None) {
                 if seen_track_ids.insert(t.id.clone()) {
                     if t.release_tier.as_deref() == Some("unverified") {
                         out.unverified_tracks.push(t);
@@ -781,7 +834,7 @@ pub async fn search_ytmusic(
         let mut renderers = Vec::new();
         collect_nodes(&vdata, "musicResponsiveListItemRenderer", &mut renderers);
         for r in renderers.into_iter().take(12) {
-            if let Some(t) = parse_ytm_song_item(r, catalog, true) {
+            if let Some(t) = parse_ytm_song_item(r, catalog, true, None) {
                 if seen_track_ids.insert(t.id.clone()) {
                     if t.release_tier.as_deref() == Some("unverified") {
                         out.unverified_tracks.push(t);
@@ -887,6 +940,7 @@ pub async fn fetch_ytmusic_artist(
         monthly_listeners_source: monthly.map(|_| "YouTube Music".into()),
         verified: Some(true),
         native_id: Some(browse_id.to_string()),
+        followers_count: None,
     };
 
     let mut top_tracks: Vec<Track> = Vec::new();
@@ -894,7 +948,7 @@ pub async fn fetch_ytmusic_artist(
     let mut list_items = Vec::new();
     collect_nodes(&data, "musicResponsiveListItemRenderer", &mut list_items);
     for r in list_items {
-        if let Some(mut t) = parse_ytm_song_item(r, catalog, false) {
+        if let Some(mut t) = parse_ytm_song_item(r, catalog, false, None) {
             if t.artist.is_empty() {
                 t.artist = name.clone();
                 t.artist_id = encoded_id;
@@ -903,6 +957,23 @@ pub async fn fetch_ytmusic_artist(
                 top_tracks.push(t);
             }
         }
+    }
+
+    let mut songs_browse_id: Option<String> = None;
+    let mut shelves = Vec::new();
+    collect_nodes(&data, "musicShelfRenderer", &mut shelves);
+    for sh in shelves {
+        if let Some(bid) = sh
+            .pointer("/bottomEndpoint/browseEndpoint/browseId")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
+            songs_browse_id = Some(bid.to_string());
+            break;
+        }
+    }
+    if let Some(ref sbid) = songs_browse_id {
+        catalog.register_ytm_artist_songs_browse_id(encoded_id, sbid);
     }
 
     let mut albums: Vec<CatalogAlbum> = Vec::new();
@@ -983,6 +1054,7 @@ pub async fn fetch_ytmusic_artist(
                     monthly_listeners_source: None,
                     verified: None,
                     native_id: Some(bid.to_string()),
+                    followers_count: None,
                 });
             }
         }
@@ -993,10 +1065,68 @@ pub async fn fetch_ytmusic_artist(
 
     Ok(json!({
         "artist": artist,
+        "popularTracks": top_tracks,
         "topTracks": top_tracks,
+        "allTracks": top_tracks,
+        "tracksMeta": {
+            "total": Value::Null,
+            "page": 0,
+            "perPage": top_tracks.len(),
+            "hasMore": songs_browse_id.is_some(),
+            "nextPage": Value::Null,
+            "cursor": songs_browse_id,
+            "strategy": if songs_browse_id.is_some() { "ytm_playlist" } else { "albums_fallback" }
+        },
         "albums": albums,
         "related": related
     }))
+}
+
+pub async fn fetch_ytmusic_artist_tracks_page(
+    client: &Client,
+    catalog: &CatalogService,
+    browse_or_continuation: &str,
+    is_continuation: bool,
+    fallback_artist_name: &str,
+    fallback_artist_id: i64,
+) -> Result<(Vec<Track>, Option<String>)> {
+    let data = if is_continuation {
+        let url = format!(
+            "{YTMUSIC_BROWSE_URL}&ctoken={}&continuation={}&type=next",
+            urlencoding::encode(browse_or_continuation),
+            urlencoding::encode(browse_or_continuation)
+        );
+        post_ytmusic(client, &url, json!({ "context": ytmusic_context_ru() }), 6000).await?
+    } else {
+        post_ytmusic(
+            client,
+            YTMUSIC_BROWSE_URL,
+            json!({
+                "context": ytmusic_context_ru(),
+                "browseId": browse_or_continuation
+            }),
+            6000,
+        )
+        .await?
+    };
+
+    let next_cursor = extract_next_continuation(&data);
+    let mut tracks = Vec::new();
+    let mut seen = HashSet::new();
+    let mut renderers = Vec::new();
+    collect_nodes(&data, "musicResponsiveListItemRenderer", &mut renderers);
+    for r in renderers {
+        if let Some(mut t) = parse_ytm_song_item(r, catalog, false, None) {
+            if t.artist.is_empty() && !fallback_artist_name.is_empty() {
+                t.artist = fallback_artist_name.to_string();
+                t.artist_id = fallback_artist_id;
+            }
+            if t.release_tier.as_deref() != Some("unverified") && seen.insert(t.id.clone()) {
+                tracks.push(t);
+            }
+        }
+    }
+    Ok((tracks, next_cursor))
 }
 
 pub async fn fetch_ytmusic_album(
@@ -1073,14 +1203,18 @@ pub async fn fetch_ytmusic_album(
     let mut renderers = Vec::new();
     collect_nodes(&data, "musicResponsiveListItemRenderer", &mut renderers);
     for (idx, r) in renderers.into_iter().enumerate() {
-        if let Some(mut t) = parse_ytm_song_item(r, catalog, false) {
+        let alb_cov = (!cover_url.is_empty()).then_some(cover_url.as_str());
+        if let Some(mut t) = parse_ytm_song_item(r, catalog, false, alb_cov) {
             if t.artist.is_empty() {
                 t.artist = artist_name.clone();
                 t.artist_id = artist_id;
             }
             t.album = title.clone();
             t.album_id = encoded_id;
-            if t.cover_url.is_empty() {
+            if !cover_url.is_empty()
+                && (t.cover_url.is_empty()
+                    || crate::services::identity::is_letterboxed_video_thumb(&t.cover_url))
+            {
                 t.cover_url = cover_url.clone();
             }
             t.disc_number = Some(1);
@@ -1327,6 +1461,7 @@ pub fn normalize_sc_artist(raw: &Value) -> Option<CatalogArtist> {
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     let track_count = raw.get("track_count").and_then(|v| v.as_i64()).unwrap_or(0);
+    let followers_count = raw.get("followers_count").and_then(|v| v.as_u64());
     Some(CatalogArtist {
         id: encode_sc_id(raw_id),
         name,
@@ -1342,7 +1477,28 @@ pub fn normalize_sc_artist(raw: &Value) -> Option<CatalogArtist> {
         monthly_listeners_source: None,
         verified: Some(verified),
         native_id: Some(raw_id.to_string()),
+        followers_count,
     })
+}
+
+pub fn sc_user_description_urls(raw: &Value) -> Vec<String> {
+    let desc = raw
+        .get("description")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let mut urls = extract_urls_from_text(desc);
+    if let Some(uri) = raw.get("permalink_url").and_then(|v| v.as_str()) {
+        if !uri.trim().is_empty() {
+            urls.push(uri.trim().to_string());
+        }
+    }
+    urls
+}
+
+pub fn promote_sc_own_profile_track(t: &mut Track) {
+    if t.release_tier.as_deref() == Some("unverified") && !REUPLOAD_HINT_RE.is_match(&t.title) {
+        t.release_tier = Some("rare".into());
+    }
 }
 
 pub async fn search_soundcloud(
@@ -1418,7 +1574,15 @@ pub async fn search_soundcloud(
         ok_any = true;
         if let Some(arr) = uval.get("collection").and_then(|v| v.as_array()) {
             for item in arr {
+                let track_count = item.get("track_count").and_then(|v| v.as_i64()).unwrap_or(0);
+                let verified = item.get("verified").and_then(|v| v.as_bool()).unwrap_or(false);
+                if track_count <= 0 && !verified {
+                    continue;
+                }
                 if let Some(a) = normalize_sc_artist(item) {
+                    if !verified && crate::services::identity::is_reupload_account_hint(&a.name, &a.link) {
+                        continue;
+                    }
                     out.artists.push(a);
                 }
             }
@@ -1453,7 +1617,13 @@ pub async fn fetch_soundcloud_artist(
         .ok_or_else(|| anyhow!("SoundCloud artist not found"))?;
     artist.id = encoded_id;
     let mut tracks = Vec::new();
+    let mut next_href: Option<String> = None;
     if let Ok(tv) = tracks_res {
+        next_href = tv
+            .get("next_href")
+            .and_then(|v| v.as_str())
+            .filter(|s| s.starts_with("https://api-v2.soundcloud.com/"))
+            .map(str::to_string);
         if let Some(arr) = tv.get("collection").and_then(|v| v.as_array()) {
             for item in arr {
                 if let Some(mut t) = normalize_sc_track(item) {
@@ -1466,12 +1636,49 @@ pub async fn fetch_soundcloud_artist(
             }
         }
     }
+    let popular: Vec<Track> = tracks.iter().take(15).cloned().collect();
+    let total = user_raw.get("track_count").and_then(|v| v.as_u64());
     Ok(json!({
         "artist": artist,
-        "topTracks": tracks,
+        "popularTracks": popular,
+        "topTracks": popular,
+        "allTracks": tracks,
+        "tracksMeta": {
+            "total": total,
+            "page": 0,
+            "perPage": tracks.len(),
+            "hasMore": next_href.is_some(),
+            "nextPage": Value::Null,
+            "cursor": next_href,
+            "strategy": "sc_cursor"
+        },
         "albums": [],
         "related": []
     }))
+}
+
+pub async fn fetch_soundcloud_artist_tracks_page(
+    client: &Client,
+    next_href: &str,
+) -> Result<(Vec<Track>, Option<String>)> {
+    let tv = soundcloud::fetch_user_tracks_next(client, next_href).await?;
+    let next = tv
+        .get("next_href")
+        .and_then(|v| v.as_str())
+        .filter(|s| s.starts_with("https://api-v2.soundcloud.com/"))
+        .map(str::to_string);
+    let mut tracks = Vec::new();
+    if let Some(arr) = tv.get("collection").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(mut t) = normalize_sc_track(item) {
+                if t.release_tier.as_deref() == Some("unverified") && !REUPLOAD_HINT_RE.is_match(&t.title) {
+                    t.release_tier = Some("rare".into());
+                }
+                tracks.push(t);
+            }
+        }
+    }
+    Ok((tracks, next))
 }
 
 pub fn sc_identity_entry(raw_id: i64, name: &str, link: &str) -> EntityIdentity {
@@ -1567,5 +1774,51 @@ mod tests {
         assert_eq!(u.release_tier.as_deref(), Some("unverified"));
         assert_eq!(u.playable, Some(false));
         assert_eq!(u.uploader.as_deref(), Some("RandomFan99"));
+    }
+
+    #[test]
+    fn monthly_listener_parser_strips_prefix_and_rejects_views_or_plays() {
+        let (n, label) =
+            parse_ytm_monthly_listeners("Исполнитель • 1,2 млн слушателей в месяц").unwrap();
+        assert_eq!(n, Some(1_200_000));
+        assert!(!label.to_lowercase().contains("исполнитель"));
+        assert!(parse_ytm_monthly_listeners("5,4 млн просмотров").is_none());
+        assert!(parse_ytm_monthly_listeners("2.3M plays").is_none());
+    }
+
+    #[test]
+    fn upgrade_yt_thumb_preserves_rectangular_aspect_ratio() {
+        assert_eq!(
+            upgrade_yt_thumb("https://lh3.googleusercontent.com/abc=w226-h226-l90-rj"),
+            "https://lh3.googleusercontent.com/abc=w600-h600-l90-rj"
+        );
+        assert_eq!(
+            upgrade_yt_thumb("https://lh3.googleusercontent.com/banner=w544-h306-l90-rj"),
+            "https://lh3.googleusercontent.com/banner=s800"
+        );
+    }
+
+    #[test]
+    fn ytm_album_track_inherits_square_album_cover_instead_of_hqdefault() {
+        let catalog = CatalogService::new(reqwest::Client::new());
+        let renderer = json!({
+            "playlistItemData": { "videoId": "dQw4w9WgXcQ" },
+            "flexColumns": [
+                {
+                    "musicResponsiveListItemFlexColumnRenderer": {
+                        "text": { "runs": [{ "text": "one more time" }] }
+                    }
+                },
+                {
+                    "musicResponsiveListItemFlexColumnRenderer": {
+                        "text": { "runs": [{ "text": "тёмный принц" }, { "text": " • " }, { "text": "2:06" }] }
+                    }
+                }
+            ]
+        });
+        let square_cover = "https://yt3.googleusercontent.com/abc=w600-h600-l90-rj";
+        let t = parse_ytm_song_item(&renderer, &catalog, false, Some(square_cover)).unwrap();
+        assert_eq!(t.cover_url, square_cover);
+        assert!(!t.cover_url.contains("hqdefault.jpg"));
     }
 }

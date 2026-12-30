@@ -413,16 +413,29 @@ pub async fn fetch_user_tracks(client: &Client, user_id: i64, limit: usize) -> R
     .await
 }
 
+pub async fn fetch_user_tracks_next(client: &Client, next_href: &str) -> Result<Value> {
+    let trimmed = next_href.trim();
+    if !trimmed.starts_with("https://api-v2.soundcloud.com/") {
+        return Err(anyhow!("Unsupported SoundCloud pagination URL"));
+    }
+    fetch_sc_api(client, trimmed, &[], false).await
+}
+
 pub async fn fetch_user_web_profiles(client: &Client, user_id: i64) -> Vec<String> {
     let mut urls = Vec::new();
-    let res = fetch_sc_api(
+    let res = match fetch_sc_api(
         client,
         &format!("/users/soundcloud:users:{user_id}/web-profiles"),
         &[],
         false,
     )
     .await
-    .or(fetch_sc_api(client, &format!("/users/{user_id}/web-profiles"), &[], false).await);
+    {
+        Ok(v) => Ok(v),
+        Err(_) => {
+            fetch_sc_api(client, &format!("/users/{user_id}/web-profiles"), &[], false).await
+        }
+    };
     if let Ok(Value::Array(arr)) = res {
         for item in arr {
             if let Some(u) = item.get("url").and_then(|v| v.as_str()) {

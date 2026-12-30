@@ -252,7 +252,7 @@ pub fn transliterate(value: &str) -> String {
 }
 
 pub fn artist_key(value: &str) -> String {
-    let tr: String = transliterate(value)
+    let tr: String = transliterate(&fold_yo(value))
         .nfkd()
         .filter(|c| !unicode_normalization::char::is_combining_mark(*c))
         .collect();
@@ -429,5 +429,12 @@ mod tests {
         assert_eq!(alternate_layout("2024"), "");
         assert_eq!(resolve_alias("мэдкид"), "madk1d");
         assert_eq!(artist_key("madk1d"), "madkid");
+    }
+
+    #[test]
+    fn artist_key_folds_yo_consistently() {
+        assert_eq!(artist_key("тёмный принц"), artist_key("темный принц"));
+        assert_eq!(artist_key("Ёлка"), artist_key("Елка"));
+        assert_eq!(artist_key("ТЁМНЫЙ ПРИНЦ"), "temnyyprints");
     }
 }

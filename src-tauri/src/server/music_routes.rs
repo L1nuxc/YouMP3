@@ -31,6 +31,8 @@ const COVER_ALLOWLIST: &[&str] = &[
     "https://api.deezer.com/",
     "https://i.ytimg.com/",
     "https://lh3.googleusercontent.com/",
+    "https://yt3.googleusercontent.com/",
+    "https://yt3.ggpht.com/",
     "https://i1.sndcdn.com/",
 ];
 
@@ -770,9 +772,27 @@ pub async fn catalog_playlist(
 
 pub async fn catalog_artist(
     Extension(state): Extension<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
-    match state.catalog.get_artist(&id).await {
+    let saved_sources = state
+        .preferences
+        .read()
+        .get("catalog-sources")
+        .cloned();
+    let providers = CatalogProviders::from_query_or_pref(
+        params.get("sources").map(String::as_str),
+        saved_sources.as_deref(),
+    );
+    let explicit_source = params
+        .get("source")
+        .or_else(|| params.get("explicitSource"))
+        .map(String::as_str);
+    match state
+        .catalog
+        .get_artist_with_providers(&id, providers, explicit_source)
+        .await
+    {
         Ok(v) => Json(v).into_response(),
         Err(e) => {
             // Legacy subscriptions retain their original IDs. Never redirect by name.
@@ -789,12 +809,61 @@ pub async fn catalog_artist(
                     return Json(json!({
                         "artist": { "id": aid, "name": name,
                             "picture_url": followed.as_ref().map(|a| &a.picture_url) },
-                        "topTracks": tracks, "albums": albums, "related": [], "offline": true
+                        "popularTracks": tracks,
+                        "topTracks": tracks,
+                        "allTracks": tracks,
+                        "albums": albums, "related": [], "offline": true
                     })).into_response();
                 }
             }
             json_err(StatusCode::BAD_GATEWAY, e.to_string())
         }
+    }
+}
+
+pub async fn catalog_artist_tracks(
+    Extension(state): Extension<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let page = params
+        .get("page")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0)
+        .min(100);
+    let page_size = params
+        .get("page_size")
+        .or_else(|| params.get("limit"))
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(50);
+    let cursor = params.get("cursor").map(String::as_str);
+    match state
+        .catalog
+        .get_artist_tracks_page(&id, page, page_size, cursor)
+        .await
+    {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+pub async fn catalog_artist_supplements(
+    Extension(state): Extension<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let saved_sources = state
+        .preferences
+        .read()
+        .get("catalog-sources")
+        .cloned();
+    let providers = CatalogProviders::from_query_or_pref(
+        params.get("sources").map(String::as_str),
+        saved_sources.as_deref(),
+    );
+    match state.catalog.get_artist_supplements(&id, providers).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_err(StatusCode::BAD_GATEWAY, e.to_string()),
     }
 }
 

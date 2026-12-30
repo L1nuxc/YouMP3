@@ -1115,14 +1115,34 @@ export function createYaMusicPlayerUI({
     songActions.dataset.trackId = id;
     trigger.setAttribute('aria-expanded', 'true');
 
+    const sourceCaption = (() => {
+      if (t.source_label) return String(t.source_label);
+      switch (String(t.source || '').toLowerCase()) {
+        case 'yandex':
+          return 'Яндекс Музыка';
+        case 'youtube':
+        case 'ytmusic':
+          return 'YouTube Music';
+        case 'soundcloud':
+          return 'SoundCloud';
+        case 'itunes':
+        case 'apple':
+          return 'Apple Music';
+        case 'local':
+          return 'Локальный файл';
+        default:
+          return '';
+      }
+    })();
+    const artistsCaption = getTrackArtists(t)
+      .map((a) => a.name)
+      .join(', ');
+    const headingSub = [artistsCaption, sourceCaption].filter(Boolean).join(' · ');
+
     songActions.innerHTML = `
       <header class="song-actions-heading">
         <strong data-tooltip="${escapeHtml(t.title)}">${escapeHtml(t.title)}</strong>
-        <small>${escapeHtml(
-          getTrackArtists(t)
-            .map((a) => a.name)
-            .join(', '),
-        )}</small>
+        <small>${escapeHtml(headingSub)}</small>
       </header>
       <div class="action-list">
         <button type="button" class="${liked ? 'liked' : ''}" data-action="like" data-id="${escapeHtml(id)}">${iconMarkup('heart')}${liked ? 'Убрать из любимого' : 'В любимое'}</button>

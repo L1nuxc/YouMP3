@@ -46,6 +46,84 @@ function pluralTracks(n) {
   return `${n} треков`;
 }
 
+export function normalizeCatalogSource(source) {
+  const s = String(source || '').trim().toLowerCase();
+  if (!s) return '';
+  if (s === 'youtube' || s === 'ytmusic' || s === 'yt') return 'ytmusic';
+  if (s === 'apple' || s === 'itunes' || s === 'it') return 'itunes';
+  if (s === 'yandex' || s === 'ym') return 'yandex';
+  if (s === 'soundcloud' || s === 'sc') return 'soundcloud';
+  if (s === 'deezer' || s === 'dz') return 'deezer';
+  if (s === 'local') return 'local';
+  return s;
+}
+
+export function pluralMonthlyListeners(n) {
+  const num = Math.max(0, Math.round(Number(n) || 0));
+  const formatted = num.toLocaleString('ru-RU');
+  const mod100 = num % 100;
+  const mod10 = num % 10;
+  const noun =
+    mod100 >= 11 && mod100 <= 14
+      ? 'слушателей'
+      : mod10 === 1
+        ? 'слушатель'
+        : mod10 >= 2 && mod10 <= 4
+          ? 'слушателя'
+          : 'слушателей';
+  return `${formatted} ${noun} за месяц`;
+}
+
+export function formatArtistStatsSubtitle(artist) {
+  if (!artist || typeof artist !== 'object') return '';
+  const src = String(artist.monthly_listeners_source || '').trim();
+  const label = String(artist.monthly_listeners_label || '').trim();
+  if (label) {
+    if (src && !label.toLowerCase().includes(src.toLowerCase())) {
+      return `${label} · ${src}`;
+    }
+    return label;
+  }
+  const count = Number(artist.monthly_listeners);
+  if (Number.isSafeInteger(count) && count > 0) {
+    return [pluralMonthlyListeners(count), src].filter(Boolean).join(' · ');
+  }
+  return '';
+}
+
+export function shouldShowTrackSourceChip(
+  track,
+  { primarySource = '', showSourceChip = null } = {},
+) {
+  if (!track || typeof track !== 'object') return '';
+  const altSources = Array.isArray(track.alternate_sources) ? track.alternate_sources : [];
+  if (altSources.length > 1) return 'multi';
+  if (showSourceChip === true) return 'single';
+  if (showSourceChip === false) return '';
+  if (track.release_tier === 'unverified') return 'single';
+  const trackSrc = normalizeCatalogSource(track.source);
+  const pageSrc = normalizeCatalogSource(primarySource);
+  if (!trackSrc || ['yandex', 'local', 'deezer', 'unknown'].includes(trackSrc)) {
+    return '';
+  }
+  if (pageSrc && trackSrc === pageSrc) {
+    return '';
+  }
+  return 'single';
+}
+
+export function trackDedupeKey(track) {
+  if (!track || typeof track !== 'object') return '';
+  const title = String(track.title || '')
+    .toLowerCase()
+    .replace(/ё/g, 'е')
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .trim();
+  const ver = String(track.version_tag || '').toLowerCase().trim();
+  const dur = Math.round((Number(track.duration_sec) || 0) / 3);
+  return title ? `${title}|${ver}|${dur}` : '';
+}
+
 export function jobToMusicTrack(job) {
   return {
     id: job.id,
@@ -150,6 +228,24 @@ export function createMusicPlatformController({
   let homeFeedAbort = null;
   let homeMixRequest = 0;
   let waveVisualizer = null;
+  let artistSupplementsAbort = null;
+  let artistTracksAbort = null;
+  let artistTracksLiveQueue = [];
+
+  function abortArtistSupplements() {
+    artistSupplementsAbort?.abort();
+    artistSupplementsAbort = null;
+  }
+
+  function abortArtistTracksLoad() {
+    artistTracksAbort?.abort();
+    artistTracksAbort = null;
+  }
+
+  function abortArtistBackgroundWork() {
+    abortArtistSupplements();
+    abortArtistTracksLoad();
+  }
 
   window.addEventListener('cloud-tuning', () => {
     restoreTuning();
@@ -737,9 +833,11 @@ export function createMusicPlatformController({
         ? filteredTracks
         : sortPlaylistTracks(filteredTracks, state.playlistSort);
     }
-    if (kind === 'artist') return data.topTracks || [];
+    if (kind === 'artist') {
+      return data.popularTracks?.length ? data.popularTracks : data.topTracks || [];
+    }
     if (kind === 'artist-tracks') {
-      const tracks = data.topTracks || [];
+      const tracks = data.allTracks?.length ? data.allTracks : data.topTracks || [];
       const q = String(state.detail.query || '').trim();
       if (!q) return tracks;
       const matcher = libraryMatcher(q);
@@ -1076,7 +1174,7 @@ export function createMusicPlatformController({
   function renderTrackRow(
     track,
     index,
-    { compact = false, playlistId = '', history = false } = {},
+    { compact = false, playlistId = '', history = false, primarySource = '', showSourceChip = null } = {},
   ) {
     registerTracks([track]);
     const liked = isTrackLiked(track);
@@ -1112,10 +1210,11 @@ export function createMusicPlatformController({
       : '';
     const altSources = Array.isArray(track.alternate_sources) ? track.alternate_sources : [];
     const srcShort = sourceShortLabel(track.source, track.source_label);
+    const chipKind = shouldShowTrackSourceChip(track, { primarySource, showSourceChip });
     const sourceChip =
-      altSources.length > 1
+      chipKind === 'multi'
         ? `<button type="button" class="track-source-chip is-multi" data-open-alt-sources="${esc(track.id)}" title="Доступно в ${altSources.length} источниках — выберите нужный">${esc(srcShort || 'Источник')} +${altSources.length - 1}</button>`
-        : srcShort && !['yandex', 'local', 'deezer', 'unknown'].includes(String(track.source || '').toLowerCase())
+        : chipKind === 'single' && srcShort
           ? `<span class="track-source-chip">${esc(srcShort)}</span>`
           : '';
     const unverifiedMeta =
@@ -1497,11 +1596,17 @@ export function createMusicPlatformController({
     button.disabled = true;
     button.setAttribute('aria-busy', 'true');
     try {
+      const srcParam = kind === 'artist' ? activeCatalogSourcesParam() : '';
       const data = await api(
-        '/api/catalog/' + kind + '/' + encodeURIComponent(button.dataset.collectionId),
+        '/api/catalog/' +
+          kind +
+          '/' +
+          encodeURIComponent(button.dataset.collectionId) +
+          (srcParam ? '?sources=' + encodeURIComponent(srcParam) : ''),
       );
       if (request !== latestCollection || state.mode !== mode || current !== engine.current) return;
-      const list = (kind === 'artist' ? data.topTracks : data.tracks) || [];
+      const list =
+        (kind === 'artist' ? data.popularTracks || data.topTracks : data.tracks) || [];
       const tracks = state.offlineMode ? list.filter(isTrackOffline) : list;
       if (!tracks.length) return onToast?.('Нет доступных треков');
       registerTracks(tracks);
@@ -1552,9 +1657,13 @@ export function createMusicPlatformController({
     </div>`;
   }
 
-  function renderArtistCard(artist) {
+  function renderArtistCard(artist, { primarySource = '' } = {}) {
+    const artSrc = normalizeCatalogSource(artist.source);
+    const pageSrc = normalizeCatalogSource(primarySource);
     const srcTag =
-      artist.source && !['yandex', 'deezer', 'local', 'unknown'].includes(String(artist.source).toLowerCase())
+      artSrc &&
+      !['yandex', 'deezer', 'local', 'unknown'].includes(artSrc) &&
+      (!pageSrc || artSrc !== pageSrc)
         ? sourceShortLabel(artist.source, artist.source_label)
         : '';
     return `<div class="collection-tile is-artist"><button type="button" class="catalog-card is-artist" data-open-artist="${esc(artist.id)}">
@@ -1564,9 +1673,13 @@ export function createMusicPlatformController({
     </button>${quickPlay('artist', artist.id, artist.name)}</div>`;
   }
 
-  function renderAlbumCard(album) {
+  function renderAlbumCard(album, { primarySource = '' } = {}) {
+    const albSrc = normalizeCatalogSource(album.source);
+    const pageSrc = normalizeCatalogSource(primarySource);
     const srcTag =
-      album.source && !['yandex', 'deezer', 'local', 'unknown'].includes(String(album.source).toLowerCase())
+      albSrc &&
+      !['yandex', 'deezer', 'local', 'unknown'].includes(albSrc) &&
+      (!pageSrc || albSrc !== pageSrc)
         ? sourceShortLabel(album.source, album.source_label)
         : '';
     const subParts = [album.artist || album.release_date || 'Альбом', srcTag].filter(Boolean);
@@ -2583,6 +2696,7 @@ export function createMusicPlatformController({
     }
   }
   function backFromDetail() {
+    abortArtistBackgroundWork();
     if (typeof onNavigateBack === 'function' && onNavigateBack()) {
       return;
     }
@@ -2610,6 +2724,7 @@ export function createMusicPlatformController({
   }
 
   function restoreDetailSnapshot(snap) {
+    abortArtistBackgroundWork();
     if (!snap) {
       state.detail = null;
       state.activePlaylistId = '';
@@ -2621,6 +2736,16 @@ export function createMusicPlatformController({
     onSidebarPlaylistsChanged?.(state.library.playlists, state.activePlaylistId);
     if (snap.data) {
       renderDetail();
+      if (snap.kind === 'artist' && snap.data.supplementsStatus === 'idle' && !snap.data.offline) {
+        void loadArtistSupplements(snap.data);
+      } else if (
+        snap.kind === 'artist-tracks' &&
+        !snap.data.tracksAutoLoaded &&
+        !snap.data.tracksLoading &&
+        !snap.data.offline
+      ) {
+        void autoLoadArtistTracks(snap.data);
+      }
     } else if (snap.kind === 'artist') {
       void openArtist(snap.id);
     } else if (snap.kind === 'album') {
@@ -2636,8 +2761,71 @@ export function createMusicPlatformController({
     }
   }
 
+  function renderArtistSupplementsSlot(artistData) {
+    if (!detailRoot || state.detail?.kind !== 'artist' || state.detail.data !== artistData) return;
+    const slot = detailRoot.querySelector('#artist-supplements-slot');
+    if (!slot) return;
+    const exclusiveTracks = artistData.exclusiveTracks || [];
+    if (!exclusiveTracks.length) {
+      slot.innerHTML = '';
+      return;
+    }
+    const hasSoundCloud = exclusiveTracks.some(
+      (t) => normalizeCatalogSource(t.source) === 'soundcloud',
+    );
+    const heading = hasSoundCloud
+      ? 'Дополнительно на SoundCloud и других площадках'
+      : 'Дополнительно на других площадках';
+    slot.innerHTML = `<section class="artist-supplements-section">
+      <div class="music-section-head">
+        <h2>${heading} <span class="track-total">${exclusiveTracks.length}</span></h2>
+      </div>
+      <p class="hint unverified-section-hint">Подтверждённые публикации артиста, которых нет в основном каталоге.</p>
+      <div class="music-track-list" id="detail-exclusive-tracks">${exclusiveTracks
+        .map((t, i) => renderTrackRow(t, i, { showSourceChip: true }))
+        .join('')}</div>
+    </section>`;
+    const exclBox = slot.querySelector('#detail-exclusive-tracks');
+    if (exclBox) wireTrackContainer(exclBox, exclusiveTracks);
+  }
+
+  async function loadArtistSupplements(artistData) {
+    if (!artistData?.id || artistData.offline) return;
+    if (artistData.supplementsStatus === 'done' || artistData.supplementsStatus === 'loading') {
+      return;
+    }
+    abortArtistSupplements();
+    const controller = new AbortController();
+    artistSupplementsAbort = controller;
+    artistData.supplementsStatus = 'loading';
+    const srcParam = activeCatalogSourcesParam();
+    try {
+      const res = await api(
+        `/api/catalog/artist/${encodeURIComponent(artistData.id)}/supplements${srcParam ? '?sources=' + encodeURIComponent(srcParam) : ''}`,
+        { signal: controller.signal },
+      );
+      if (controller.signal.aborted) return;
+      const incoming = Array.isArray(res?.exclusiveTracks) ? res.exclusiveTracks : [];
+      artistData.exclusiveTracks = incoming;
+      artistData.linkedSources = Array.isArray(res?.linkedSources) ? res.linkedSources : [];
+      artistData.supplementsSources = res?.sources || null;
+      artistData.supplementsStatus = 'done';
+      registerTracks(incoming);
+      renderArtistSupplementsSlot(artistData);
+    } catch (err) {
+      if (err?.name === 'AbortError' || controller.signal.aborted) {
+        artistData.supplementsStatus = 'idle';
+        return;
+      }
+      artistData.supplementsStatus = 'error';
+    } finally {
+      if (artistSupplementsAbort === controller) artistSupplementsAbort = null;
+    }
+  }
+
   async function openArtist(artistId) {
     if (!artistId) return;
+    abortArtistBackgroundWork();
     rememberDetail();
     state.activePlaylistId = '';
     onSidebarPlaylistsChanged?.(state.library.playlists, '');
@@ -2645,23 +2833,60 @@ export function createMusicPlatformController({
     onShowPage?.('detail');
     renderDetailLoading();
     try {
-      const data = await api(`/api/catalog/artist/${artistId}`);
+      const srcParam = activeCatalogSourcesParam();
+      const data = await api(
+        `/api/catalog/artist/${artistId}${srcParam ? '?sources=' + encodeURIComponent(srcParam) : ''}`,
+      );
       if (state.detail?.kind !== 'artist' || state.detail.id !== artistId) return;
+      const popularTracks = Array.isArray(data.popularTracks)
+        ? data.popularTracks
+        : data.topTracks || [];
+      const allTracks =
+        Array.isArray(data.allTracks) && data.allTracks.length
+          ? data.allTracks
+          : data.topTracks || popularTracks;
+      const tracksMeta = data.tracksMeta || {
+        total: null,
+        page: 0,
+        perPage: allTracks.length,
+        hasMore: false,
+        nextPage: null,
+        cursor: null,
+        strategy: 'complete',
+      };
+      const artistData = {
+        ...data.artist,
+        popularTracks,
+        topTracks: popularTracks.length ? popularTracks : data.topTracks || [],
+        allTracks: [...allTracks],
+        tracksMeta: { ...tracksMeta },
+        tracksAutoLoaded: !tracksMeta.hasMore && tracksMeta.strategy !== 'albums_fallback',
+        tracksLoading: false,
+        tracksLoadError: null,
+        exclusiveTracks: data.exclusiveTracks || [],
+        linkedSources: data.linkedSources || [],
+        supplementsStatus: 'idle',
+        requestedArtistId: Number(data.requestedArtistId || artistId),
+        canonicalArtistId: Number(data.canonicalArtistId || data.artist?.id || artistId),
+        linkedArtistIds: Array.isArray(data.linkedArtistIds)
+          ? data.linkedArtistIds.map(Number)
+          : [Number(data.artist?.id || artistId)],
+        offline: Boolean(data.offline),
+        albums: data.albums || [],
+        related: data.related || [],
+      };
       state.detail = {
         kind: 'artist',
-        id: artistId,
-        data: {
-          ...data.artist,
-          topTracks: data.topTracks || [],
-          exclusiveTracks: data.exclusiveTracks || [],
-          linkedSources: data.linkedSources || [],
-          albums: data.albums || [],
-          related: data.related || [],
-        },
+        id: artistData.id || artistId,
+        data: artistData,
       };
-      registerTracks(data.topTracks || []);
-      registerTracks(data.exclusiveTracks || []);
+      registerTracks(artistData.popularTracks);
+      registerTracks(artistData.allTracks);
+      registerTracks(artistData.exclusiveTracks);
       renderDetail();
+      if (!artistData.offline) {
+        void loadArtistSupplements(artistData);
+      }
     } catch (err) {
       if (state.detail?.kind === 'artist' && state.detail.id === artistId)
         renderDetailError(err.message);
@@ -2670,6 +2895,7 @@ export function createMusicPlatformController({
 
   async function openAlbum(albumId) {
     if (!albumId) return;
+    abortArtistBackgroundWork();
     rememberDetail();
     state.activePlaylistId = '';
     onSidebarPlaylistsChanged?.(state.library.playlists, '');
@@ -2691,6 +2917,7 @@ export function createMusicPlatformController({
   async function openCatalogPlaylist(playlistId) {
     const id = String(playlistId || '').trim();
     if (!id) return;
+    abortArtistBackgroundWork();
     rememberDetail();
     state.activePlaylistId = '';
     onSidebarPlaylistsChanged?.(state.library.playlists, '');
@@ -2715,7 +2942,11 @@ export function createMusicPlatformController({
 
   function openArtistAllTracks(artistData) {
     if (!artistData) return;
+    abortArtistTracksLoad();
     rememberDetail();
+    if (!Array.isArray(artistData.allTracks) || !artistData.allTracks.length) {
+      artistData.allTracks = [...(artistData.topTracks || [])];
+    }
     state.detail = {
       kind: 'artist-tracks',
       id: artistData.id,
@@ -2724,11 +2955,15 @@ export function createMusicPlatformController({
     };
     onShowPage?.('detail');
     renderDetail();
+    if (!artistData.tracksAutoLoaded && !artistData.tracksLoading && !artistData.offline) {
+      void autoLoadArtistTracks(artistData);
+    }
   }
 
   function openPlaylist(playlistId) {
     const pl = state.library.playlists.find((p) => p.id === playlistId);
     if (!pl) return;
+    abortArtistBackgroundWork();
     detailStack.length = 0;
     state.activePlaylistId = playlistId;
     onSidebarPlaylistsChanged?.(state.library.playlists, playlistId);
@@ -2749,43 +2984,227 @@ export function createMusicPlatformController({
     detailRoot.querySelector('#detail-back')?.addEventListener('click', backFromDetail);
   }
 
-  // Expand the discography from its releases in small batches without delaying the artist header.
-  async function loadReleaseTracks(data) {
-    if (data.loadingReleases) return;
-    data.loadingReleases = true;
-    const known = new Set(data.topTracks.flatMap((t) => [t.id, t.isrc].filter(Boolean)));
-    const albums = data.albums || [];
-    const start = data.releaseIndex || 0;
-    const end = Math.min(start + 12, albums.length);
-    let count = 0;
+  function updateArtistTracksLoader(data) {
+    if (!detailRoot || state.detail?.kind !== 'artist-tracks' || state.detail.data !== data) return;
+    const box = detailRoot.querySelector('#artist-tracks-loader');
+    if (!box) return;
+    if (data.tracksLoading) {
+      const loaded = (data.allTracks || []).length;
+      const total = Number(data.tracksMeta?.total || 0);
+      const progress = total > loaded ? ` (${loaded} из ${total})` : loaded ? ` (${loaded})` : '';
+      box.hidden = false;
+      box.innerHTML = `<span class="artist-tracks-spinner" aria-hidden="true"></span><span>Загружаем остальные треки${esc(progress)}…</span>`;
+      return;
+    }
+    if (data.tracksLoadError) {
+      box.hidden = false;
+      box.innerHTML = `<span class="artist-tracks-err">Не удалось догрузить все треки.</span><button type="button" class="pill-chip" id="artist-tracks-retry">Повторить</button>`;
+      box.querySelector('#artist-tracks-retry')?.addEventListener('click', () => {
+        data.tracksLoadError = null;
+        void autoLoadArtistTracks(data);
+      });
+      return;
+    }
+    box.hidden = true;
+    box.innerHTML = '';
+  }
+
+  function appendArtistAllTracksRows(data, addedTracks) {
+    if (!detailRoot || state.detail?.kind !== 'artist-tracks' || state.detail.data !== data) return;
+    const allTracks = data.allTracks || [];
+    const subEl = detailRoot.querySelector('#artist-tracks-sub');
+    if (subEl) {
+      subEl.textContent = pluralTracks(allTracks.length) + collectionDuration(allTracks);
+    }
+    if (!addedTracks.length) return;
+
+    const query = String(state.detail.query || '').trim();
+    const matcher = query ? libraryMatcher(query) : null;
+    const matching = matcher
+      ? addedTracks.filter((t) =>
+          matcher(t.title, t.artist, t.album, ...getTrackArtists(t).map((a) => a.name)),
+        )
+      : addedTracks;
+
+    const tracksEl = detailRoot.querySelector('#detail-tracks');
+    if (tracksEl && matching.length) {
+      const emptyBox = tracksEl.querySelector('.music-empty-box');
+      if (emptyBox) emptyBox.remove();
+      const startIndex = artistTracksLiveQueue.length;
+      const html = matching
+        .map((t, offset) =>
+          renderTrackRow(t, startIndex + offset, { primarySource: data.source || '' }),
+        )
+        .join('');
+      tracksEl.insertAdjacentHTML('beforeend', html);
+      artistTracksLiveQueue.push(...matching);
+      observeCredits(tracksEl);
+      syncPlayingRows();
+    }
+
+    const playAll = detailRoot.querySelector('#detail-play-all');
+    if (playAll) playAll.disabled = !artistTracksLiveQueue.length;
+    const shuffleAll = detailRoot.querySelector('#detail-shuffle-all');
+    if (shuffleAll) shuffleAll.disabled = artistTracksLiveQueue.length < 2;
+  }
+
+  // Automatically paginate remaining artist tracks without re-rendering the page, losing scroll/filter, or interrupting playback.
+  async function autoLoadArtistTracks(data) {
+    if (!data || data.tracksLoading || data.tracksAutoLoaded || data.offline) return;
+    abortArtistTracksLoad();
+    const controller = new AbortController();
+    artistTracksAbort = controller;
+    const signal = controller.signal;
+
+    data.tracksLoading = true;
+    data.tracksLoadError = null;
+    updateArtistTracksLoader(data);
+
+    const seen = new Set();
+    const rememberTrack = (t) => {
+      if (!t) return;
+      if (t.id) seen.add(String(t.id));
+      if (t.isrc) seen.add('isrc:' + String(t.isrc).toUpperCase());
+      const dk = trackDedupeKey(t);
+      if (dk) seen.add('k:' + dk);
+    };
+    const isKnownTrack = (t) => {
+      if (!t || !t.id) return true;
+      if (seen.has(String(t.id))) return true;
+      if (t.isrc && seen.has('isrc:' + String(t.isrc).toUpperCase())) return true;
+      const dk = trackDedupeKey(t);
+      if (dk && seen.has('k:' + dk)) return true;
+      return false;
+    };
+    for (const t of data.allTracks || []) rememberTrack(t);
+
+    const meta = (data.tracksMeta = {
+      total: null,
+      page: 0,
+      perPage: 50,
+      hasMore: false,
+      nextPage: null,
+      cursor: null,
+      strategy: 'complete',
+      ...(data.tracksMeta || {}),
+    });
+
     try {
-      for (let i = start; i < end; i += 3) {
-        if (state.detail?.data !== data || detailRoot.hidden) break;
-        const batch = albums.slice(i, Math.min(end, i + 3));
-        const releases = await Promise.all(
-          batch.map((a) => api('/api/catalog/album/' + a.id).catch(() => null)),
-        );
-        if (state.detail?.data !== data) return;
-        for (const release of releases) {
-          if (!release) continue;
-          for (const track of release.tracks || []) {
-            if (known.has(track.id) || (track.isrc && known.has(track.isrc))) continue;
-            if (!getTrackArtists(track).some((a) => a.id === data.id)) continue;
-            known.add(track.id);
-            if (track.isrc) known.add(track.isrc);
-            data.topTracks.push(track);
-            count++;
+      if (meta.strategy === 'albums_fallback') {
+        // Bounded fallback ONLY when provider exposes no paginated artist tracks endpoint.
+        const albums = (data.albums || []).slice(0, 24);
+        let idx = Number(data.releaseIndex || 0);
+        const CONCURRENCY = 2;
+        while (idx < albums.length) {
+          if (signal.aborted || state.detail?.kind !== 'artist-tracks' || state.detail.data !== data) {
+            return;
           }
+          const batch = albums.slice(idx, idx + CONCURRENCY);
+          const releases = await Promise.all(
+            batch.map((a) =>
+              api('/api/catalog/album/' + encodeURIComponent(a.id), { signal }).catch(() => null),
+            ),
+          );
+          if (signal.aborted || state.detail?.kind !== 'artist-tracks' || state.detail.data !== data) {
+            return;
+          }
+          const added = [];
+          for (const rel of releases) {
+            if (!rel?.tracks) continue;
+            for (const tr of rel.tracks) {
+              if (isKnownTrack(tr)) continue;
+              const matchesArtist =
+                Number(tr.artist_id) === Number(data.id) ||
+                getTrackArtists(tr).some((a) => Number(a.id) === Number(data.id));
+              if (!matchesArtist) continue;
+              rememberTrack(tr);
+              data.allTracks.push(tr);
+              added.push(tr);
+            }
+          }
+          idx += batch.length;
+          data.releaseIndex = idx;
+          if (added.length) {
+            registerTracks(added);
+            appendArtistAllTracksRows(data, added);
+          }
+          updateArtistTracksLoader(data);
         }
-        data.releaseIndex = i + batch.length;
+        data.tracksAutoLoaded = true;
+        meta.hasMore = false;
+        return;
       }
+
+      const MAX_PAGES = 40;
+      const visitedSteps = new Set();
+      let steps = 0;
+
+      while (meta.hasMore && steps < MAX_PAGES) {
+        if (signal.aborted || state.detail?.kind !== 'artist-tracks' || state.detail.data !== data) {
+          return;
+        }
+        const reqPage = meta.nextPage != null ? Number(meta.nextPage) : Number(meta.page || 0) + 1;
+        const reqCursor = meta.cursor ? String(meta.cursor) : '';
+        const stepKey = reqCursor ? `c:${reqCursor}` : `p:${reqPage}`;
+        if (visitedSteps.has(stepKey)) {
+          meta.hasMore = false;
+          data.tracksAutoLoaded = true;
+          break;
+        }
+        visitedSteps.add(stepKey);
+        steps++;
+
+        const qs = new URLSearchParams({ page: String(reqPage), page_size: '50' });
+        if (reqCursor) qs.set('cursor', reqCursor);
+        const res = await api(
+          `/api/catalog/artist/${encodeURIComponent(data.id)}/tracks?${qs.toString()}`,
+          { signal },
+        );
+        if (signal.aborted || state.detail?.kind !== 'artist-tracks' || state.detail.data !== data) {
+          return;
+        }
+
+        const incoming = Array.isArray(res?.tracks) ? res.tracks : [];
+        const added = [];
+        for (const tr of incoming) {
+          if (isKnownTrack(tr)) continue;
+          rememberTrack(tr);
+          data.allTracks.push(tr);
+          added.push(tr);
+        }
+        if (added.length) {
+          registerTracks(added);
+          appendArtistAllTracksRows(data, added);
+        }
+
+        meta.page = Number(res?.page ?? reqPage);
+        if (res?.total != null) meta.total = Number(res.total);
+        const nextPage = res?.nextPage != null ? Number(res.nextPage) : null;
+        const nextCursor = res?.nextCursor ? String(res.nextCursor) : null;
+        const more = Boolean(res?.hasMore) && (nextPage != null || Boolean(nextCursor));
+        meta.hasMore = more;
+        meta.nextPage = nextPage;
+        meta.cursor = nextCursor;
+
+        if (!more || (!incoming.length && !nextCursor)) {
+          meta.hasMore = false;
+          data.tracksAutoLoaded = true;
+          break;
+        }
+        updateArtistTracksLoader(data);
+      }
+
+      if (steps >= MAX_PAGES || !meta.hasMore) {
+        meta.hasMore = false;
+        data.tracksAutoLoaded = true;
+      }
+    } catch (err) {
+      if (err?.name === 'AbortError' || signal.aborted) return;
+      data.tracksLoadError = err?.message || 'Ошибка загрузки';
     } finally {
-      data.loadingReleases = false;
-      if (state.detail?.data === data && state.detail?.kind === 'artist-tracks') {
-        renderDetail();
-        if (!count && data.releaseIndex >= albums.length)
-          onToast?.('Все найденные треки уже в списке');
-      }
+      data.tracksLoading = false;
+      if (artistTracksAbort === controller) artistTracksAbort = null;
+      updateArtistTracksLoader(data);
     }
   }
 
@@ -3176,31 +3595,30 @@ export function createMusicPlatformController({
     const { kind, data } = state.detail;
 
     if (kind === 'artist') {
-      const following = state.library.followedArtists.some(
-        (a) => Number(a.artist_id) === Number(data.id),
+      const matchIds = new Set(
+        [
+          Number(data.id),
+          Number(data.requestedArtistId || 0),
+          ...(data.linkedArtistIds || []).map(Number),
+        ].filter((n) => n > 0),
       );
-      const tracks = data.topTracks || [];
-      const exclusiveTracks = data.exclusiveTracks || [];
-      const topFive = tracks.slice(0, 5);
-      const idNum = Number(data.id);
-      const derivedSource =
-        idNum >= 40000000000000
-          ? 'YouTube Music'
-          : idNum >= 30000000000000
-            ? 'SoundCloud'
-            : idNum >= 20000000000000
-              ? 'Apple Music'
-              : idNum >= 10000000000000
-                ? 'Яндекс Музыка'
-                : '';
-      const sourceName = data.monthly_listeners_source || data.source_label || derivedSource;
-      const audience = data.monthly_listeners_label
-        ? data.monthly_listeners_label
-        : Number.isSafeInteger(data.monthly_listeners) && data.monthly_listeners > 0
-          ? 'Слушателей за месяц — ' + data.monthly_listeners.toLocaleString('ru-RU')
-          : '';
-      const subtitle = [sourceName, audience].filter(Boolean).join(' · ');
-      const canOpenAll = tracks.length > 5 || (data.albums?.length || 0) > 0;
+      const matchedFollowed = state.library.followedArtists.filter((a) =>
+        matchIds.has(Number(a.artist_id)),
+      );
+      const following = matchedFollowed.length > 0;
+      const popularTracks = data.popularTracks?.length
+        ? data.popularTracks
+        : data.topTracks || [];
+      const allTracksCount = Number(data.tracksMeta?.total || data.allTracks?.length || 0);
+      const primarySource = data.source || '';
+      const subtitle = formatArtistStatsSubtitle(data);
+      const canOpenAll =
+        allTracksCount > popularTracks.length ||
+        Boolean(data.tracksMeta?.hasMore) ||
+        (data.albums?.length || 0) > 0 ||
+        popularTracks.length > 0;
+      const allTracksBtnLabel =
+        allTracksCount > popularTracks.length ? `Все треки · ${allTracksCount}` : 'Все треки';
       detailRoot.innerHTML = `<div class="detail-back-bar"><button type="button" class="detail-back-btn" id="detail-back">${iconMarkup('chevron-left')}Назад</button></div>
         <div class="detail-hero is-artist">
           <div class="detail-cover">${data.picture_url ? `<img src="${esc(artworkSize(data.picture_url, 250))}" alt="" decoding="async" fetchpriority="high" referrerpolicy="no-referrer" />` : iconMarkup('circle-user-round')}</div>
@@ -3215,18 +3633,10 @@ export function createMusicPlatformController({
             </div>
           </div>
         </div>
-        ${tracks.length ? `<div class="music-section-head"><h2>Популярные треки <span class="track-total">${tracks.length}</span></h2>${canOpenAll ? '<button type="button" class="pill-chip" id="artist-more">Все треки</button>' : ''}</div><div class="music-track-list" id="detail-tracks">${topFive.map((t, i) => renderTrackRow(t, i)).join('')}</div>` : '<p class="hint">Треки не найдены. Проверьте релизы ниже.</p>'}
-        ${
-          exclusiveTracks.length
-            ? `<div style="margin-top:24px">
-                <div class="music-section-head"><h2>Редкие и эксклюзивные записи <span class="track-total">${exclusiveTracks.length}</span></h2></div>
-                <p class="hint unverified-section-hint">Подтверждённые публикации артиста на других площадках.</p>
-                <div class="music-track-list" id="detail-exclusive-tracks">${exclusiveTracks.map((t, i) => renderTrackRow(t, i)).join('')}</div>
-              </div>`
-            : ''
-        }
-        ${data.albums?.length ? `<div style="margin-top:24px"><div class="music-section-head"><h2>Дискография</h2></div><div class="music-rail">${data.albums.map(renderAlbumCard).join('')}</div></div>` : ''}
-        ${data.related?.length ? `<div style="margin-top:24px"><div class="music-section-head"><h2>Похожие исполнители</h2></div><div class="music-rail">${data.related.map(renderArtistCard).join('')}</div></div>` : ''}`;
+        ${popularTracks.length ? `<div class="music-section-head"><h2>Популярные треки <span class="track-total">${popularTracks.length}</span></h2>${canOpenAll ? `<button type="button" class="pill-chip" id="artist-more">${esc(allTracksBtnLabel)}</button>` : ''}</div><div class="music-track-list" id="detail-tracks">${popularTracks.map((t, i) => renderTrackRow(t, i, { primarySource })).join('')}</div>` : '<p class="hint">Треки не найдены. Проверьте релизы ниже.</p>'}
+        <div id="artist-supplements-slot"></div>
+        ${data.albums?.length ? `<div style="margin-top:24px"><div class="music-section-head"><h2>Дискография</h2></div><div class="music-rail">${data.albums.map((al) => renderAlbumCard(al, { primarySource })).join('')}</div></div>` : ''}
+        ${data.related?.length ? `<div style="margin-top:24px"><div class="music-section-head"><h2>Похожие исполнители</h2></div><div class="music-rail">${data.related.map((ar) => renderArtistCard(ar, { primarySource })).join('')}</div></div>` : ''}`;
 
       if (data.picture_url) {
         bindDetailCoverTrigger(detailRoot.querySelector('.detail-cover'), {
@@ -3237,17 +3647,17 @@ export function createMusicPlatformController({
         });
       }
       const playAll = detailRoot.querySelector('#detail-play-all');
-      playAll.disabled = !tracks.length;
+      playAll.disabled = !popularTracks.length;
       detailRoot.querySelector('#artist-more')?.addEventListener('click', () => {
         openArtistAllTracks(data);
       });
       detailRoot.querySelector('#detail-back')?.addEventListener('click', backFromDetail);
       detailRoot.querySelector('#detail-play-all')?.addEventListener('click', () => {
-        if (isCollectionLoaded(tracks)) {
+        if (isCollectionLoaded(popularTracks)) {
           engine.toggle();
           syncDetailPlayButton();
-        } else if (tracks[0]) {
-          onPlayTrack?.(tracks[0], tracks);
+        } else if (popularTracks[0]) {
+          onPlayTrack?.(popularTracks[0], popularTracks);
         }
       });
       detailRoot.querySelector('#detail-artist-wave')?.addEventListener('click', () => {
@@ -3258,7 +3668,9 @@ export function createMusicPlatformController({
         btn.disabled = true;
         try {
           if (following) {
-            await api(`/api/music/artists/${data.id}`, { method: 'DELETE' });
+            for (const entry of matchedFollowed) {
+              await api(`/api/music/artists/${entry.artist_id}`, { method: 'DELETE' });
+            }
             onToast?.('Исполнитель убран из медиатеки');
           } else {
             await api(`/api/music/artists/${data.id}`, {
@@ -3277,14 +3689,14 @@ export function createMusicPlatformController({
           onToast?.(err?.message || 'Не удалось обновить подписку');
         }
       });
-      wireTrackContainer(detailRoot, tracks);
-      const exclBox = detailRoot.querySelector('#detail-exclusive-tracks');
-      if (exclBox && exclusiveTracks.length) wireTrackContainer(exclBox, exclusiveTracks);
+      wireTrackContainer(detailRoot, popularTracks);
+      renderArtistSupplementsSlot(data);
       return;
     }
 
     if (kind === 'artist-tracks') {
-      const tracks = data.topTracks || [];
+      const tracks = data.allTracks?.length ? data.allTracks : data.topTracks || [];
+      const primarySource = data.source || '';
       const query = String(state.detail.query || '').trim();
       const matcher = libraryMatcher(query);
       const filtered = query
@@ -3292,7 +3704,7 @@ export function createMusicPlatformController({
             matcher(t.title, t.artist, t.album, ...getTrackArtists(t).map((a) => a.name)),
           )
         : tracks;
-      const hasReleases = (data.releaseIndex || 0) < (data.albums?.length || 0);
+      artistTracksLiveQueue = [...filtered];
       const prevInput = detailRoot.querySelector('#artist-tracks-filter');
       const keepFocus = prevInput && document.activeElement === prevInput;
       const selStart = keepFocus ? prevInput.selectionStart : null;
@@ -3304,7 +3716,7 @@ export function createMusicPlatformController({
           <div class="detail-meta">
             <span class="kind-badge" style="width:fit-content">Все треки</span>
             <h1>${esc(data.name)}</h1>
-            <div class="detail-sub">${pluralTracks(tracks.length)}${collectionDuration(tracks)}</div>
+            <div class="detail-sub" id="artist-tracks-sub">${pluralTracks(tracks.length)}${collectionDuration(tracks)}</div>
             <div class="detail-actions">
               <button type="button" class="music-btn-primary" id="detail-play-all"${filtered.length ? '' : ' disabled'}>${iconMarkup('play')}Слушать</button>
               <button type="button" class="music-btn-secondary" id="detail-shuffle-all"${filtered.length > 1 ? '' : ' disabled'}>${iconMarkup('shuffle')}Перемешать</button>
@@ -3318,9 +3730,9 @@ export function createMusicPlatformController({
           </div>
         </div>
         <div class="music-track-list" id="detail-tracks">
-          ${filtered.length ? filtered.map((t, i) => renderTrackRow(t, i)).join('') : `<div class="music-empty-box">${iconMarkup('music-2')}<h3>Совпадений нет</h3><p>Попробуйте изменить запрос.</p></div>`}
+          ${filtered.length ? filtered.map((t, i) => renderTrackRow(t, i, { primarySource })).join('') : `<div class="music-empty-box">${iconMarkup('music-2')}<h3>Совпадений нет</h3><p>Попробуйте изменить запрос.</p></div>`}
         </div>
-        ${hasReleases ? `<button type="button" class="pill-chip release-tracks" id="release-tracks"${data.loadingReleases ? ' disabled' : ''}>${data.loadingReleases ? 'Ищем треки в релизах…' : 'Загрузить ещё из релизов'}</button>` : ''}`;
+        <div class="artist-tracks-loader" id="artist-tracks-loader" role="status" hidden></div>`;
 
       detailRoot.querySelector('#detail-back')?.addEventListener('click', backFromDetail);
       if (data.picture_url) {
@@ -3332,42 +3744,58 @@ export function createMusicPlatformController({
         });
       }
       detailRoot.querySelector('#detail-play-all')?.addEventListener('click', () => {
-        if (isCollectionLoaded(filtered)) {
+        const list = artistTracksLiveQueue;
+        if (isCollectionLoaded(list)) {
           engine.toggle();
           syncDetailPlayButton();
-        } else if (filtered[0]) {
-          onPlayTrack?.(filtered[0], filtered);
+        } else if (list[0]) {
+          onPlayTrack?.(list[0], [...list]);
         }
       });
       detailRoot.querySelector('#detail-shuffle-all')?.addEventListener('click', () => {
-        const copy = [...filtered];
+        const copy = [...artistTracksLiveQueue];
         for (let i = copy.length - 1; i > 0; i--) {
           const j = Math.floor(Math.random() * (i + 1));
           [copy[i], copy[j]] = [copy[j], copy[i]];
         }
         if (copy[0]) onPlayTrack?.(copy[0], copy);
       });
-      detailRoot.querySelector('#release-tracks')?.addEventListener('click', (e) => {
-        e.currentTarget.disabled = true;
-        e.currentTarget.textContent = 'Ищем треки в релизах…';
-        void loadReleaseTracks(data);
-      });
       const filterEl = detailRoot.querySelector('#artist-tracks-filter');
       filterEl?.addEventListener('input', () => {
         state.detail.query = filterEl.value;
-        renderDetail();
+        const tracksEl = detailRoot.querySelector('#detail-tracks');
+        if (!tracksEl) return;
+        const all = data.allTracks?.length ? data.allTracks : data.topTracks || [];
+        const q = String(state.detail.query || '').trim();
+        const m = q ? libraryMatcher(q) : null;
+        const nextFiltered = m
+          ? all.filter((t) => m(t.title, t.artist, t.album, ...getTrackArtists(t).map((a) => a.name)))
+          : all;
+        artistTracksLiveQueue.length = 0;
+        artistTracksLiveQueue.push(...nextFiltered);
+        tracksEl.innerHTML = nextFiltered.length
+          ? nextFiltered.map((t, i) => renderTrackRow(t, i, { primarySource })).join('')
+          : `<div class="music-empty-box">${iconMarkup('music-2')}<h3>Совпадений нет</h3><p>Попробуйте изменить запрос.</p></div>`;
+        observeCredits(tracksEl);
+        syncPlayingRows();
+        const playAllBtn = detailRoot.querySelector('#detail-play-all');
+        if (playAllBtn) playAllBtn.disabled = !nextFiltered.length;
+        const shuffleBtn = detailRoot.querySelector('#detail-shuffle-all');
+        if (shuffleBtn) shuffleBtn.disabled = nextFiltered.length < 2;
       });
       if (keepFocus && filterEl) {
         filterEl.focus({ preventScroll: true });
         if (selStart !== null && selEnd !== null) filterEl.setSelectionRange(selStart, selEnd);
       }
-      wireTrackContainer(detailRoot, filtered);
+      wireTrackContainer(detailRoot, artistTracksLiveQueue);
+      updateArtistTracksLoader(data);
       return;
     }
 
     if (kind === 'album') {
       const saved = state.library.savedAlbums.some((a) => Number(a.album_id) === Number(data.id));
       const tracks = data.tracks || [];
+      const primarySource = data.source || '';
       detailRoot.innerHTML = `<div class="detail-back-bar"><button type="button" class="detail-back-btn" id="detail-back">${iconMarkup('chevron-left')}Назад</button></div>
         <div class="detail-hero">
           <div class="detail-cover">${data.cover_url ? `<img src="${esc(artworkSize(data.cover_url, 250))}" alt="" decoding="async" fetchpriority="high" referrerpolicy="no-referrer" />` : iconMarkup('disc-3')}</div>
@@ -3383,7 +3811,7 @@ export function createMusicPlatformController({
             <div class="detail-sub" id="album-download-status" role="status" hidden></div>
           </div>
         </div>
-        <div class="music-track-list">${tracks.map((t, i) => renderTrackRow(t, i)).join('')}</div>`;
+        <div class="music-track-list">${tracks.map((t, i) => renderTrackRow(t, i, { primarySource })).join('')}</div>`;
 
       detailRoot.querySelector('#detail-back')?.addEventListener('click', backFromDetail);
       if (data.cover_url) {
@@ -4022,8 +4450,9 @@ export function createMusicPlatformController({
         qTimer = setTimeout(async () => {
           if (!valid()) return;
           try {
+            const srcParam = activeCatalogSourcesParam();
             const res = await api(
-              `/api/catalog/search?q=${encodeURIComponent(q)}&type=tracks&record=0`,
+              `/api/catalog/search?q=${encodeURIComponent(q)}&type=tracks&record=0${srcParam ? '&sources=' + encodeURIComponent(srcParam) : ''}`,
               { signal },
             );
             if (!valid()) return;
@@ -5122,6 +5551,7 @@ export function createMusicPlatformController({
 
   const quickSearch = createQuickSearchPalette({
     api,
+    getCatalogSourcesParam: activeCatalogSourcesParam,
     getLocalData: () => ({
       searchHistory: state.library.searchHistory || [],
       playlists: state.library.playlists || [],

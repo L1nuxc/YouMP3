@@ -266,6 +266,14 @@ fn router_with_routes(state: Arc<AppState>, routes: Router<Arc<AppState>>) -> Ro
             get(music_routes::catalog_artist_related),
         )
         .route(
+            "/api/catalog/artist/{id}/tracks",
+            get(music_routes::catalog_artist_tracks),
+        )
+        .route(
+            "/api/catalog/artist/{id}/supplements",
+            get(music_routes::catalog_artist_supplements),
+        )
+        .route(
             "/api/catalog/playlist/{id}",
             get(music_routes::catalog_playlist),
         )

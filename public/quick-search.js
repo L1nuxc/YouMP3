@@ -15,6 +15,7 @@ function fmtDur(sec) {
 
 export function createQuickSearchPalette({
   api,
+  getCatalogSourcesParam,
   getLocalData,
   isTrackLiked,
   onPlayTrack,
@@ -302,9 +303,11 @@ export function createQuickSearchPalette({
       const controller = new AbortController();
       activeAbort = controller;
       try {
-        const data = await api(`/api/catalog/search?q=${encodeURIComponent(q)}&type=all`, {
-          signal: controller.signal,
-        });
+        const srcParam = typeof getCatalogSourcesParam === 'function' ? getCatalogSourcesParam() : '';
+        const data = await api(
+          `/api/catalog/search?q=${encodeURIComponent(q)}&type=all${srcParam ? '&sources=' + encodeURIComponent(srcParam) : ''}`,
+          { signal: controller.signal },
+        );
         if (controller.signal.aborted || input.value.trim() !== q) return;
         lastCatalogResult = data;
         renderResults(q, data, false);
