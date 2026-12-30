@@ -1,9 +1,9 @@
 pub mod backup;
 
 use crate::models::{
-    AudioCacheEntry, Contributor, DislikedItem, FollowedArtist, GeniusCacheEntry, GraphNeighbor,
-    HistoryEntry, LyricsEntry, Playlist, SavedAlbum, SearchHistoryEntry, SourceMapping,
-    TasteArtist, Tombstone, Track, TrackFeatures,
+    AudioCacheEntry, Contributor, DislikedItem, EntityIdentity, FollowedArtist, GeniusCacheEntry,
+    GraphNeighbor, HistoryEntry, IdentityLink, LyricsEntry, MigrationRunRecord, Playlist,
+    SavedAlbum, SearchHistoryEntry, SourceMapping, TasteArtist, Tombstone, Track, TrackFeatures,
 };
 use crate::utils::now_ms;
 use anyhow::{anyhow, Result};
@@ -24,6 +24,19 @@ fn parse_contributors(json: Option<String>) -> Vec<Contributor> {
     serde_json::from_str::<Vec<Contributor>>(&s).unwrap_or_default()
 }
 
+fn source_label_for(source: &str) -> Option<String> {
+    let label = match source {
+        "yandex" => "Яндекс Музыка",
+        "youtube" | "ytmusic" => "YouTube Music",
+        "itunes" => "Apple Music",
+        "soundcloud" => "SoundCloud",
+        "deezer" => "Deezer",
+        "local" => "Локальный файл",
+        _ => return None,
+    };
+    Some(label.to_string())
+}
+
 fn hydrate_track(row: &Row<'_>) -> rusqlite::Result<Track> {
     let contributors_json: Option<String> = row.get("contributors_json").ok();
     let is_cached: i64 = row.get("is_cached").unwrap_or(0);
@@ -31,9 +44,11 @@ fn hydrate_track(row: &Row<'_>) -> rusqlite::Result<Track> {
     let playlist_added_at: Option<i64> = row.get("playlist_added_at").ok().flatten();
     let disc_number: Option<i64> = row.get("disc_number").ok().flatten();
     let track_position: Option<i64> = row.get("track_position").ok().flatten();
+    let source: String = row.get("source")?;
+    let source_label = source_label_for(&source);
     Ok(Track {
         id: row.get("id")?,
-        source: row.get("source")?,
+        source,
         deezer_id: row.get::<_, Option<i64>>("deezer_id")?.unwrap_or(0),
         title: row.get("title")?,
         artist: row.get::<_, Option<String>>("artist")?.unwrap_or_default(),
@@ -56,6 +71,13 @@ fn hydrate_track(row: &Row<'_>) -> rusqlite::Result<Track> {
         track_position,
         last_played_at: row.get("last_played_at")?,
         play_count: row.get::<_, Option<i64>>("play_count")?.unwrap_or(0),
+        canonical_id: None,
+        source_label,
+        release_tier: None,
+        uploader: None,
+        version_tag: None,
+        playable: None,
+        alternate_sources: vec![],
     })
 }
 
@@ -411,6 +433,44 @@ impl MusicDb {
               updated_at INTEGER NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS entity_identities (
+              entity_type TEXT NOT NULL,
+              service TEXT NOT NULL,
+              native_id TEXT NOT NULL,
+              encoded_id INTEGER DEFAULT 0,
+              track_id TEXT DEFAULT '',
+              canonical_id TEXT DEFAULT '',
+              display_name TEXT DEFAULT '',
+              source_url TEXT DEFAULT '',
+              extra_json TEXT DEFAULT '{}',
+              algo_version TEXT NOT NULL DEFAULT '1.1.6',
+              updated_at INTEGER NOT NULL,
+              PRIMARY KEY (entity_type, service, native_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS identity_links (
+              entity_type TEXT NOT NULL,
+              left_key TEXT NOT NULL,
+              right_key TEXT NOT NULL,
+              canonical_id TEXT NOT NULL,
+              confidence REAL NOT NULL,
+              evidence_json TEXT NOT NULL,
+              algo_version TEXT NOT NULL DEFAULT '1.1.6',
+              created_at INTEGER NOT NULL,
+              PRIMARY KEY (entity_type, left_key, right_key)
+            );
+
+            CREATE TABLE IF NOT EXISTS migration_runs (
+              run_id TEXT PRIMARY KEY,
+              algo_version TEXT NOT NULL,
+              status TEXT NOT NULL,
+              backup_path TEXT NOT NULL DEFAULT '',
+              report_json TEXT NOT NULL DEFAULT '{}',
+              changes_json TEXT NOT NULL DEFAULT '[]',
+              created_at INTEGER NOT NULL,
+              updated_at INTEGER NOT NULL
+            );
+
             CREATE INDEX IF NOT EXISTS idx_tracks_fav ON tracks(is_favorite, added_at DESC);
             CREATE INDEX IF NOT EXISTS idx_play_history_at ON play_history(played_at DESC, id DESC);
             CREATE INDEX IF NOT EXISTS idx_playlist_tracks_pos ON playlist_tracks(playlist_id, position ASC);
@@ -420,6 +480,10 @@ impl MusicDb {
             CREATE INDEX IF NOT EXISTS idx_wave_history_artist ON wave_history(artist_id, played_at DESC);
             CREATE INDEX IF NOT EXISTS idx_wave_history_at ON wave_history(played_at DESC);
             CREATE INDEX IF NOT EXISTS idx_artist_graph_src ON artist_graph_cache(artist_id, updated_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_entity_id_encoded ON entity_identities(entity_type, encoded_id) WHERE encoded_id > 0;
+            CREATE INDEX IF NOT EXISTS idx_entity_id_track ON entity_identities(track_id) WHERE track_id != '';
+            CREATE INDEX IF NOT EXISTS idx_entity_id_canonical ON entity_identities(entity_type, canonical_id) WHERE canonical_id != '';
+            CREATE INDEX IF NOT EXISTS idx_identity_links_canon ON identity_links(entity_type, canonical_id);
 
             -- Keep artist subscriptions and favorite taste artists unified
             INSERT OR IGNORE INTO taste_artists (artist_id, name, picture_url, position, added_at)
@@ -490,7 +554,7 @@ impl MusicDb {
         let conn = self.conn.lock();
         let mut out = HashSet::new();
         if let Ok(mut stmt) = conn.prepare(
-            "SELECT job_id FROM tracks WHERE job_id IS NOT NULL AND source IN ('deezer', 'yandex', 'itunes')",
+            "SELECT job_id FROM tracks WHERE job_id IS NOT NULL AND source != 'local'",
         ) {
             if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
                 for id in rows.flatten() {
@@ -2669,6 +2733,385 @@ impl MusicDb {
                 now
             ],
         );
+    }
+
+    // --- Cross-Service Identities, Evidence Links & Reversible Migrations ---
+
+    pub fn upsert_entity_identity(&self, entry: &EntityIdentity) {
+        if entry.entity_type.is_empty() || entry.service.is_empty() || entry.native_id.is_empty() {
+            return;
+        }
+        let ts = if entry.updated_at > 0 {
+            entry.updated_at
+        } else {
+            now_ms()
+        };
+        let extra = if entry.extra_json.trim().is_empty() {
+            "{}"
+        } else {
+            entry.extra_json.as_str()
+        };
+        let algo = if entry.algo_version.trim().is_empty() {
+            "1.1.6"
+        } else {
+            entry.algo_version.as_str()
+        };
+        let conn = self.conn.lock();
+        let _ = conn.execute(
+            r#"
+            INSERT INTO entity_identities (
+              entity_type, service, native_id, encoded_id, track_id, canonical_id,
+              display_name, source_url, extra_json, algo_version, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            ON CONFLICT(entity_type, service, native_id) DO UPDATE SET
+              encoded_id = CASE WHEN excluded.encoded_id > 0 THEN excluded.encoded_id ELSE entity_identities.encoded_id END,
+              track_id = CASE WHEN excluded.track_id != '' THEN excluded.track_id ELSE entity_identities.track_id END,
+              canonical_id = CASE WHEN excluded.canonical_id != '' THEN excluded.canonical_id ELSE entity_identities.canonical_id END,
+              display_name = CASE WHEN excluded.display_name != '' THEN excluded.display_name ELSE entity_identities.display_name END,
+              source_url = CASE WHEN excluded.source_url != '' THEN excluded.source_url ELSE entity_identities.source_url END,
+              extra_json = CASE WHEN excluded.extra_json != '{}' THEN excluded.extra_json ELSE entity_identities.extra_json END,
+              algo_version = excluded.algo_version,
+              updated_at = excluded.updated_at
+            "#,
+            params![
+                entry.entity_type,
+                entry.service,
+                entry.native_id,
+                entry.encoded_id,
+                entry.track_id,
+                entry.canonical_id,
+                entry.display_name,
+                entry.source_url,
+                extra,
+                algo,
+                ts,
+            ],
+        );
+    }
+
+    pub fn get_entity_identity(
+        &self,
+        entity_type: &str,
+        service: &str,
+        native_id: &str,
+    ) -> Option<EntityIdentity> {
+        let conn = self.conn.lock();
+        conn.query_row(
+            r#"
+            SELECT entity_type, service, native_id, encoded_id, track_id, canonical_id,
+                   display_name, source_url, extra_json, algo_version, updated_at
+            FROM entity_identities
+            WHERE entity_type = ?1 AND service = ?2 AND native_id = ?3
+            "#,
+            params![entity_type, service, native_id],
+            Self::row_to_identity,
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    pub fn get_entity_identity_by_encoded(
+        &self,
+        entity_type: &str,
+        encoded_id: i64,
+    ) -> Option<EntityIdentity> {
+        if encoded_id <= 0 {
+            return None;
+        }
+        let conn = self.conn.lock();
+        conn.query_row(
+            r#"
+            SELECT entity_type, service, native_id, encoded_id, track_id, canonical_id,
+                   display_name, source_url, extra_json, algo_version, updated_at
+            FROM entity_identities
+            WHERE entity_type = ?1 AND encoded_id = ?2
+            ORDER BY updated_at DESC
+            LIMIT 1
+            "#,
+            params![entity_type, encoded_id],
+            Self::row_to_identity,
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    pub fn get_entity_identity_by_track_id(&self, track_id: &str) -> Option<EntityIdentity> {
+        let conn = self.conn.lock();
+        conn.query_row(
+            r#"
+            SELECT entity_type, service, native_id, encoded_id, track_id, canonical_id,
+                   display_name, source_url, extra_json, algo_version, updated_at
+            FROM entity_identities
+            WHERE entity_type = 'track' AND track_id = ?1
+            LIMIT 1
+            "#,
+            params![track_id],
+            Self::row_to_identity,
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    pub fn list_entity_identities(&self, entity_type: Option<&str>) -> Vec<EntityIdentity> {
+        let conn = self.conn.lock();
+        let sql = if entity_type.is_some() {
+            "SELECT entity_type, service, native_id, encoded_id, track_id, canonical_id, display_name, source_url, extra_json, algo_version, updated_at FROM entity_identities WHERE entity_type = ?1 ORDER BY updated_at DESC"
+        } else {
+            "SELECT entity_type, service, native_id, encoded_id, track_id, canonical_id, display_name, source_url, extra_json, algo_version, updated_at FROM entity_identities ORDER BY updated_at DESC"
+        };
+        let Ok(mut stmt) = conn.prepare(sql) else {
+            return vec![];
+        };
+        if let Some(et) = entity_type {
+            stmt.query_map(params![et], Self::row_to_identity)
+                .map(|it| it.flatten().collect())
+                .unwrap_or_default()
+        } else {
+            stmt.query_map([], Self::row_to_identity)
+                .map(|it| it.flatten().collect())
+                .unwrap_or_default()
+        }
+    }
+
+    pub fn list_identities_by_canonical(
+        &self,
+        entity_type: &str,
+        canonical_id: &str,
+    ) -> Vec<EntityIdentity> {
+        if canonical_id.is_empty() {
+            return vec![];
+        }
+        let conn = self.conn.lock();
+        let Ok(mut stmt) = conn.prepare(
+            r#"
+            SELECT entity_type, service, native_id, encoded_id, track_id, canonical_id,
+                   display_name, source_url, extra_json, algo_version, updated_at
+            FROM entity_identities
+            WHERE entity_type = ?1 AND canonical_id = ?2
+            ORDER BY updated_at DESC
+            "#,
+        ) else {
+            return vec![];
+        };
+        stmt.query_map(params![entity_type, canonical_id], Self::row_to_identity)
+            .map(|it| it.flatten().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn delete_entity_identity(&self, entity_type: &str, service: &str, native_id: &str) {
+        let conn = self.conn.lock();
+        let _ = conn.execute(
+            "DELETE FROM entity_identities WHERE entity_type = ?1 AND service = ?2 AND native_id = ?3",
+            params![entity_type, service, native_id],
+        );
+    }
+
+    fn row_to_identity(r: &Row<'_>) -> rusqlite::Result<EntityIdentity> {
+        Ok(EntityIdentity {
+            entity_type: r.get(0)?,
+            service: r.get(1)?,
+            native_id: r.get(2)?,
+            encoded_id: r.get::<_, Option<i64>>(3)?.unwrap_or(0),
+            track_id: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+            canonical_id: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+            display_name: r.get::<_, Option<String>>(6)?.unwrap_or_default(),
+            source_url: r.get::<_, Option<String>>(7)?.unwrap_or_default(),
+            extra_json: r.get::<_, Option<String>>(8)?.unwrap_or_else(|| "{}".into()),
+            algo_version: r.get::<_, Option<String>>(9)?.unwrap_or_else(|| "1.1.6".into()),
+            updated_at: r.get::<_, Option<i64>>(10)?.unwrap_or(0),
+        })
+    }
+
+    pub fn save_identity_link(&self, link: &IdentityLink) {
+        if link.entity_type.is_empty() || link.left_key.is_empty() || link.right_key.is_empty() {
+            return;
+        }
+        let (left, right) = if link.left_key <= link.right_key {
+            (link.left_key.as_str(), link.right_key.as_str())
+        } else {
+            (link.right_key.as_str(), link.left_key.as_str())
+        };
+        let ts = if link.created_at > 0 {
+            link.created_at
+        } else {
+            now_ms()
+        };
+        let conn = self.conn.lock();
+        let _ = conn.execute(
+            r#"
+            INSERT INTO identity_links (
+              entity_type, left_key, right_key, canonical_id, confidence, evidence_json, algo_version, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            ON CONFLICT(entity_type, left_key, right_key) DO UPDATE SET
+              canonical_id = excluded.canonical_id,
+              confidence = excluded.confidence,
+              evidence_json = excluded.evidence_json,
+              algo_version = excluded.algo_version,
+              created_at = excluded.created_at
+            "#,
+            params![
+                link.entity_type,
+                left,
+                right,
+                link.canonical_id,
+                link.confidence,
+                link.evidence_json,
+                link.algo_version,
+                ts,
+            ],
+        );
+    }
+
+    pub fn get_identity_links_for_key(&self, entity_type: &str, key: &str) -> Vec<IdentityLink> {
+        let conn = self.conn.lock();
+        let Ok(mut stmt) = conn.prepare(
+            r#"
+            SELECT entity_type, left_key, right_key, canonical_id, confidence, evidence_json, algo_version, created_at
+            FROM identity_links
+            WHERE entity_type = ?1 AND (left_key = ?2 OR right_key = ?2)
+            ORDER BY confidence DESC, created_at DESC
+            "#,
+        ) else {
+            return vec![];
+        };
+        stmt.query_map(params![entity_type, key], Self::row_to_link)
+            .map(|it| it.flatten().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn delete_identity_link(&self, entity_type: &str, left_key: &str, right_key: &str) {
+        let (left, right) = if left_key <= right_key {
+            (left_key, right_key)
+        } else {
+            (right_key, left_key)
+        };
+        let conn = self.conn.lock();
+        let _ = conn.execute(
+            "DELETE FROM identity_links WHERE entity_type = ?1 AND left_key = ?2 AND right_key = ?3",
+            params![entity_type, left, right],
+        );
+    }
+
+    fn row_to_link(r: &Row<'_>) -> rusqlite::Result<IdentityLink> {
+        Ok(IdentityLink {
+            entity_type: r.get(0)?,
+            left_key: r.get(1)?,
+            right_key: r.get(2)?,
+            canonical_id: r.get(3)?,
+            confidence: r.get::<_, Option<f64>>(4)?.unwrap_or(0.0),
+            evidence_json: r.get::<_, Option<String>>(5)?.unwrap_or_else(|| "[]".into()),
+            algo_version: r.get::<_, Option<String>>(6)?.unwrap_or_else(|| "1.1.6".into()),
+            created_at: r.get::<_, Option<i64>>(7)?.unwrap_or(0),
+        })
+    }
+
+    pub fn get_all_tracks(&self) -> Vec<Track> {
+        let conn = self.conn.lock();
+        let Ok(mut stmt) = conn.prepare(
+            r#"
+            SELECT t.*, CASE WHEN ac.track_id IS NOT NULL THEN 1 ELSE 0 END AS is_cached
+            FROM tracks t
+            LEFT JOIN audio_cache ac ON ac.track_id = t.id
+            ORDER BY t.added_at DESC, t.id ASC
+            "#,
+        ) else {
+            return vec![];
+        };
+        stmt.query_map([], hydrate_track)
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn backup_database_to(&self, backup_path: &Path) -> Result<()> {
+        if let Some(parent) = backup_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if backup_path.exists() {
+            std::fs::remove_file(backup_path)?;
+        }
+        let conn = self.conn.lock();
+        conn.execute(
+            "VACUUM INTO ?1",
+            params![backup_path.to_string_lossy().as_ref()],
+        )?;
+        Ok(())
+    }
+
+    pub fn save_migration_run(&self, record: &MigrationRunRecord) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            r#"
+            INSERT INTO migration_runs (
+              run_id, algo_version, status, backup_path, report_json, changes_json, created_at, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            ON CONFLICT(run_id) DO UPDATE SET
+              status = excluded.status,
+              backup_path = excluded.backup_path,
+              report_json = excluded.report_json,
+              changes_json = excluded.changes_json,
+              updated_at = excluded.updated_at
+            "#,
+            params![
+                record.run_id,
+                record.algo_version,
+                record.status,
+                record.backup_path,
+                record.report_json,
+                record.changes_json,
+                record.created_at,
+                record.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_migration_run(&self, run_id: &str) -> Option<MigrationRunRecord> {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT run_id, algo_version, status, backup_path, report_json, changes_json, created_at, updated_at FROM migration_runs WHERE run_id = ?1",
+            params![run_id],
+            Self::row_to_migration,
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    pub fn get_latest_migration_run(&self) -> Option<MigrationRunRecord> {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT run_id, algo_version, status, backup_path, report_json, changes_json, created_at, updated_at FROM migration_runs ORDER BY created_at DESC LIMIT 1",
+            [],
+            Self::row_to_migration,
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    pub fn update_migration_run_status(&self, run_id: &str, status: &str) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE migration_runs SET status = ?1, updated_at = ?2 WHERE run_id = ?3",
+            params![status, now_ms(), run_id],
+        )?;
+        Ok(())
+    }
+
+    fn row_to_migration(r: &Row<'_>) -> rusqlite::Result<MigrationRunRecord> {
+        Ok(MigrationRunRecord {
+            run_id: r.get(0)?,
+            algo_version: r.get(1)?,
+            status: r.get(2)?,
+            backup_path: r.get(3)?,
+            report_json: r.get(4)?,
+            changes_json: r.get(5)?,
+            created_at: r.get(6)?,
+            updated_at: r.get(7)?,
+        })
     }
 }
 

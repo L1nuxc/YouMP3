@@ -1245,6 +1245,9 @@ async fn resolve_artist_any(
                 nb_fan: 0,
                 nb_album: 0,
                 link: String::new(),
+                source: Some("yandex".to_string()),
+                source_label: Some("Яндекс Музыка".to_string()),
+                ..Default::default()
             });
         }
     }

@@ -432,14 +432,28 @@ impl MusicDb {
                             | "rank"
                             | "isrc"
                             | "is_explicit"
+                            | "source_url"
+                            | "cover_url"
+                            | "canonical_id"
+                            | "source_label"
+                            | "release_tier"
+                            | "uploader"
+                            | "version_tag"
                     )
                 });
                 ensure!(
                     obj.get("id")
                         .and_then(Value::as_str)
-                        .is_some_and(|id| id.starts_with("dz:")
-                            || id.starts_with("it:")
-                            || id.starts_with("ym:")),
+                        .is_some_and(|id| {
+                            let valid_prefix = id.starts_with("dz:")
+                                || id.starts_with("it:")
+                                || id.starts_with("ym:")
+                                || id.starts_with("yt:")
+                                || id.starts_with("sc:");
+                            valid_prefix
+                                && id.len() <= 160
+                                && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-'))
+                        }),
                     "local"
                 );
             }
@@ -562,6 +576,77 @@ mod tests {
         assert_eq!(batch, a.cloud_batch()?);
         send(&a, &b)?;
         assert_eq!(b.get_favorites().len(), 199);
+        drop(a);
+        drop(b);
+        std::fs::remove_dir_all(path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn two_devices_sync_preserves_multisource_ids_playlist_order_and_resume_queue() -> Result<()> {
+        let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let a = MusicDb::open(&path, "listener")?;
+        let b = MusicDb::open(&path.join("b"), "listener")?;
+
+        let tracks = vec![
+            crate::models::Track {
+                id: "dz:100".into(),
+                source: "deezer".into(),
+                title: "Legacy Track".into(),
+                artist: "Artist A".into(),
+                ..Default::default()
+            },
+            crate::models::Track {
+                id: "ym:200".into(),
+                source: "yandex".into(),
+                title: "Yandex Track".into(),
+                artist: "Artist A".into(),
+                ..Default::default()
+            },
+            crate::models::Track {
+                id: "yt:dQw4w9WgXcQ".into(),
+                source: "youtube".into(),
+                title: "Rare Demo".into(),
+                artist: "Artist A".into(),
+                source_url: "https://music.youtube.com/watch?v=dQw4w9WgXcQ".into(),
+                ..Default::default()
+            },
+            crate::models::Track {
+                id: "sc:55443322".into(),
+                source: "soundcloud".into(),
+                title: "SC Exclusive".into(),
+                artist: "Artist A".into(),
+                source_url: "https://soundcloud.com/artista/sc-exclusive".into(),
+                ..Default::default()
+            },
+        ];
+
+        for t in &tracks {
+            a.upsert_track(t)?;
+            a.set_favorite(&t.id, true);
+        }
+        let pl = a.create_playlist(None, "MultiSource", "", "", &tracks, &[])?;
+        a.resume_queue(Some(&serde_json::json!({
+            "index": 2,
+            "position": 42.5,
+            "tracks": tracks,
+        })))?;
+
+        send(&a, &b)?;
+        let fav_ids: Vec<String> = b.get_favorites().into_iter().map(|t| t.id).collect();
+        assert!(fav_ids.contains(&"dz:100".to_string()));
+        assert!(fav_ids.contains(&"yt:dQw4w9WgXcQ".to_string()));
+        assert!(fav_ids.contains(&"sc:55443322".to_string()));
+
+        let synced_pl = b.get_playlists().into_iter().find(|p| p.id == pl.id).unwrap();
+        let order: Vec<String> = synced_pl.tracks.into_iter().map(|t| t.id).collect();
+        assert_eq!(order, vec!["dz:100", "ym:200", "yt:dQw4w9WgXcQ", "sc:55443322"]);
+
+        let resumed = b.resume_queue(None)?.expect("resume pref synced");
+        let resumed_raw = resumed.to_string();
+        assert!(resumed_raw.contains("yt:dQw4w9WgXcQ"));
+        assert!(resumed_raw.contains("sc:55443322"));
+
         drop(a);
         drop(b);
         std::fs::remove_dir_all(path)?;

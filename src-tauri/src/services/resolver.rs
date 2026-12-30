@@ -1,5 +1,6 @@
 use crate::db::MusicDb;
 use crate::models::{AudioCacheEntry, SourceMapping, Track};
+use crate::services::identity::{classify_version, versions_compatible};
 use crate::services::prewarm::{
     PrewarmCache, PrewarmEntry, PREWARM_MAX_TRACKS, PREWARM_PREFIX_BYTES, RANGE_CHUNK_BYTES,
 };
@@ -62,6 +63,7 @@ const UNWANTED_KEYWORDS: &[&str] = &[
     "remix",
     "slowed",
     "sped up",
+    "speed up",
     "nightcore",
     "8d",
     "karaoke",
@@ -69,6 +71,16 @@ const UNWANTED_KEYWORDS: &[&str] = &[
     "concert",
     "tutorial",
     "reaction",
+    "кавер",
+    "лайв",
+    "ремикс",
+    "караоке",
+    "концерт",
+    "минусовка",
+    "инструментал",
+    "акустика",
+    "замедленная",
+    "ускоренная",
 ];
 
 static YT_ID_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^[\w-]{11}$").unwrap());
@@ -237,6 +249,12 @@ pub fn score_candidate(cand_title: &str, cand_artist: &str, cand_dur: f64, track
         }
     }
 
+    let track_ver = classify_version(&track.title);
+    let cand_ver = classify_version(cand_title);
+    if !versions_compatible(track_ver, cand_ver) {
+        score -= 55;
+    }
+
     let track_lower = format!("{} {}", track.title, track.artist).to_lowercase();
     let cand_lower = format!("{cand_title} {cand_artist}").to_lowercase();
     for kw in UNWANTED_KEYWORDS {
@@ -276,9 +294,12 @@ pub fn is_acceptable_candidate(
             return false;
         }
     }
+    // A strong artist match cannot turn a cover, remix, slowed/sped-up, or live take into the original.
+    if !versions_compatible(classify_version(&track.title), classify_version(cand_title)) {
+        return false;
+    }
     let track_lower = format!("{} {}", track.title, track.artist).to_lowercase();
     let cand_lower = format!("{cand_title} {cand_artist}").to_lowercase();
-    // A strong artist match cannot turn a cover or a live take into the original.
     if UNWANTED_KEYWORDS.iter().any(|kw| {
         has_keyword(&cand_lower, kw) != has_keyword(&track_lower, kw)
     }) {
@@ -969,7 +990,28 @@ impl AudioResolver {
 
     #[inline]
     fn is_soundcloud_track(track: &Track) -> bool {
-        track.source == "soundcloud" || track.source_url.to_lowercase().contains("soundcloud.com")
+        track.source == "soundcloud"
+            || track.id.starts_with("sc:")
+            || track.source_url.to_lowercase().contains("soundcloud.com")
+    }
+
+    #[inline]
+    fn native_youtube_video_id(track: &Track) -> Option<String> {
+        if let Some(vid) = track.id.strip_prefix("yt:") {
+            if YT_ID_RE.is_match(vid) {
+                return Some(vid.to_string());
+            }
+        }
+        if track.source == "youtube" {
+            if let Ok(u) = Url::parse(&track.source_url) {
+                if let Some((_, v)) = u.query_pairs().find(|(k, _)| k == "v") {
+                    if YT_ID_RE.is_match(&v) {
+                        return Some(v.into_owned());
+                    }
+                }
+            }
+        }
+        None
     }
 
     pub async fn search_yt_music(&self, query: &str) -> Result<Vec<YtCandidate>> {
@@ -1866,7 +1908,14 @@ impl AudioResolver {
         }
 
         let sc = Self::is_soundcloud_track(track);
-        if let Some(pinned) = existing.filter(|m| m.pinned && !m.page_url.is_empty()) {
+        if let Some(pinned) = existing
+            .filter(|m| m.pinned && (!m.page_url.is_empty() || !m.video_id.is_empty()))
+        {
+            let pinned_page = if pinned.page_url.is_empty() && !pinned.video_id.is_empty() {
+                format!("https://www.youtube.com/watch?v={}", pinned.video_id)
+            } else {
+                pinned.page_url.clone()
+            };
             if Self::is_youtube_provider(&pinned.provider) && !pinned.video_id.is_empty() {
                 if let Ok((url, ct, bl, dur, exp, provider)) =
                     self.resolve_yt_innertube(&pinned.video_id).await
@@ -1875,7 +1924,7 @@ impl AudioResolver {
                         track_id: track.id.clone(),
                         provider: provider.into(),
                         video_id: pinned.video_id,
-                        page_url: pinned.page_url,
+                        page_url: pinned_page,
                         stream_url: url,
                         content_type: ct,
                         byte_len: bl,
@@ -1888,48 +1937,112 @@ impl AudioResolver {
                 }
             }
             if pinned.provider == "soundcloud" || sc {
-                if let Ok(m) = soundcloud::resolve_page_url(
-                    &self.client,
-                    &pinned.page_url,
-                    &track.id,
-                    if pinned.score > 0 { pinned.score } else { 100 },
-                    true,
-                )
-                .await
-                {
-                    return Ok(self.db.save_mapping(&m));
+                if !pinned_page.is_empty() {
+                    if let Ok(m) = soundcloud::resolve_page_url(
+                        &self.client,
+                        &pinned_page,
+                        &track.id,
+                        if pinned.score > 0 { pinned.score } else { 100 },
+                        true,
+                    )
+                    .await
+                    {
+                        return Ok(self.db.save_mapping(&m));
+                    }
+                }
+                if let Ok(sc_id) = pinned.video_id.parse::<i64>() {
+                    if let Ok(m) = soundcloud::resolve_track_id(
+                        &self.client,
+                        sc_id,
+                        &track.id,
+                        if pinned.score > 0 { pinned.score } else { 100 },
+                        true,
+                    )
+                    .await
+                    {
+                        return Ok(self.db.save_mapping(&m));
+                    }
                 }
             }
+            // Never silently switch to a different recording/version when a pinned source fails.
             let mut m = self
                 .resolve_with_ytdlp(
-                    &pinned.page_url,
+                    &pinned_page,
                     &pinned.provider,
                     if pinned.score > 0 { pinned.score } else { 100 },
                     true,
                     None,
                 )
+                .await
+                .map_err(|_| anyhow!("Выбранный источник временно недоступен"))?;
+            m.track_id = track.id.clone();
+            m.pinned = true;
+            return Ok(self.db.save_mapping(&m));
+        }
+
+        // Direct native YouTube Music / YouTube recording: play THIS EXACT videoId, never substitute another version.
+        if let Some(vid) = Self::native_youtube_video_id(track) {
+            let page_url = if !track.source_url.is_empty() {
+                track.source_url.clone()
+            } else {
+                format!("https://www.youtube.com/watch?v={vid}")
+            };
+            if let Ok((url, ct, bl, dur, exp, provider)) = self.resolve_yt_innertube(&vid).await {
+                return Ok(self.db.save_mapping(&SourceMapping {
+                    track_id: track.id.clone(),
+                    provider: provider.into(),
+                    video_id: vid,
+                    page_url,
+                    stream_url: url,
+                    content_type: ct,
+                    byte_len: bl,
+                    duration_sec: if dur > 0.0 { dur } else { track.duration_sec },
+                    score: 100,
+                    pinned: false,
+                    expires_at: exp,
+                    updated_at: now_ms(),
+                }));
+            }
+            let mut m = self
+                .resolve_with_ytdlp(&page_url, "youtube", 100, false, None)
                 .await?;
             m.track_id = track.id.clone();
             return Ok(self.db.save_mapping(&m));
         }
 
-        if sc && !track.source_url.is_empty() {
-            if let Ok(m) = soundcloud::resolve_page_url(
-                &self.client,
-                &track.source_url,
-                &track.id,
-                100,
-                false,
-            )
-            .await
+        // Direct native SoundCloud recording: play THIS EXACT SoundCloud track, never substitute another version.
+        if sc {
+            if let Some(sc_num) = track
+                .id
+                .strip_prefix("sc:")
+                .and_then(|s| s.parse::<i64>().ok())
+                .filter(|&n| n > 0)
             {
+                if let Ok(m) =
+                    soundcloud::resolve_track_id(&self.client, sc_num, &track.id, 100, false).await
+                {
+                    return Ok(self.db.save_mapping(&m));
+                }
+            }
+            if !track.source_url.is_empty() {
+                if let Ok(m) = soundcloud::resolve_page_url(
+                    &self.client,
+                    &track.source_url,
+                    &track.id,
+                    100,
+                    false,
+                )
+                .await
+                {
+                    return Ok(self.db.save_mapping(&m));
+                }
+                let mut m = self
+                    .resolve_with_ytdlp(&track.source_url, "soundcloud", 100, false, None)
+                    .await?;
+                m.track_id = track.id.clone();
                 return Ok(self.db.save_mapping(&m));
             }
-            let mut m = self
-                .resolve_with_ytdlp(&track.source_url, "soundcloud", 100, false, None)
-                .await?;
-            m.track_id = track.id.clone();
-            return Ok(self.db.save_mapping(&m));
+            return Err(anyhow!("Запись SoundCloud недоступна для воспроизведения"));
         }
 
         let query = Self::build_search_query(track, false);
@@ -2010,12 +2123,55 @@ impl AudioResolver {
         if query.is_empty() {
             return Ok(vec![]);
         }
-        let mut list = self.search_yt_music(&query).await?;
-        for c in &mut list {
-            c.score = score_candidate(&c.title, &c.artist, c.duration_sec, track);
+        let (yt_res, sc_res) = tokio::join!(
+            self.search_yt_music(&query),
+            soundcloud::search_candidates_for_resolver(&self.client, &query, 8)
+        );
+        let mut list: Vec<YtCandidate> = Vec::new();
+        if let Ok(yt_items) = yt_res {
+            for mut c in yt_items {
+                c.score = score_candidate(&c.title, &c.artist, c.duration_sec, track);
+                list.push(c);
+            }
+            if let Ok(sc_items) = sc_res {
+                for sc in sc_items {
+                    let score = score_candidate(&sc.title, &sc.artist, sc.duration_sec, track);
+                    list.push(YtCandidate {
+                        video_id: sc.id,
+                        title: sc.title,
+                        artist: sc.artist,
+                        duration_sec: sc.duration_sec,
+                        thumbnail: String::new(),
+                        score,
+                        page_url: sc.page_url,
+                        provider: "soundcloud".to_string(),
+                    });
+                }
+            }
+        } else {
+            if let Ok(sc_items) = sc_res {
+                for sc in sc_items {
+                    let score = score_candidate(&sc.title, &sc.artist, sc.duration_sec, track);
+                    list.push(YtCandidate {
+                        video_id: sc.id,
+                        title: sc.title,
+                        artist: sc.artist,
+                        duration_sec: sc.duration_sec,
+                        thumbnail: String::new(),
+                        score,
+                        page_url: sc.page_url,
+                        provider: "soundcloud".to_string(),
+                    });
+                }
+            }
+            if list.is_empty() {
+                if let Err(e) = yt_res {
+                    return Err(e);
+                }
+            }
         }
         list.sort_by(|a, b| b.score.cmp(&a.score));
-        list.truncate(6);
+        list.truncate(10);
         Ok(list)
     }
 
@@ -2075,6 +2231,24 @@ impl AudioResolver {
                     .resolve_with_ytdlp(&page_url, provider, score, true, None)
                     .await?;
                 m.track_id = track.id.clone();
+                m.pinned = true;
+                m
+            }
+        } else if provider == "soundcloud" {
+            if let Ok(m) =
+                soundcloud::resolve_page_url(&self.client, &page_url, &track.id, score, true).await
+            {
+                m
+            } else if let Ok(sc_id) = video_id.parse::<i64>() {
+                soundcloud::resolve_track_id(&self.client, sc_id, &track.id, score, true)
+                    .await
+                    .or(self.resolve_with_ytdlp(&page_url, provider, score, true, None).await)?
+            } else {
+                let mut m = self
+                    .resolve_with_ytdlp(&page_url, provider, score, true, None)
+                    .await?;
+                m.track_id = track.id.clone();
+                m.pinned = true;
                 m
             }
         } else {
@@ -2082,6 +2256,7 @@ impl AudioResolver {
                 .resolve_with_ytdlp(&page_url, provider, score, true, None)
                 .await?;
             m.track_id = track.id.clone();
+            m.pinned = true;
             m
         };
         let _ = self.db.upsert_track(track);
@@ -3269,5 +3444,59 @@ mod tests {
             bound_yt_range(vis_url, Some("bytes=0-65535"), 0).as_deref(),
             Some("bytes=0-65535")
         );
+    }
+
+    #[test]
+    fn test_version_guard_rejects_ru_cover_slowed_live_but_allows_matching_variant() {
+        let orig = Track {
+            id: "ym:101".into(),
+            title: "Группа крови".into(),
+            artist: "Кино".into(),
+            duration_sec: 285.0,
+            ..Default::default()
+        };
+        assert!(is_acceptable_candidate(
+            "Группа крови",
+            "Кино - Topic",
+            285.0,
+            None,
+            &orig
+        ));
+        assert!(!is_acceptable_candidate(
+            "Группа крови (кавер под гитару)",
+            "Кино",
+            285.0,
+            None,
+            &orig
+        ));
+        assert!(!is_acceptable_candidate(
+            "Группа крови (замедленная версия)",
+            "Кино",
+            290.0,
+            None,
+            &orig
+        ));
+        assert!(!is_acceptable_candidate(
+            "Группа крови (лайв концерт)",
+            "Кино",
+            285.0,
+            None,
+            &orig
+        ));
+
+        let slowed = Track {
+            id: "yt:abc12345678".into(),
+            title: "Группа крови (Slowed)".into(),
+            artist: "Кино".into(),
+            duration_sec: 320.0,
+            ..Default::default()
+        };
+        assert!(is_acceptable_candidate(
+            "Группа крови (Slowed + Reverb)",
+            "Кино",
+            320.0,
+            None,
+            &slowed
+        ));
     }
 }

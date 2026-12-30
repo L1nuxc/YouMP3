@@ -1,6 +1,7 @@
 use crate::db::{MusicDb, PlayMeta};
 use crate::models::{Contributor, SeedArtist, TasteArtist, Track, UserProfile};
-use crate::services::catalog::CatalogService;
+use crate::services::catalog_providers::CatalogProviders;
+use crate::services::identity;
 use crate::services::import_external;
 use crate::services::lyrics;
 use crate::services::wave::{self, WaveParams};
@@ -182,6 +183,12 @@ fn track_from_json(v: &Value, fallback_id: Option<&str>) -> Option<Track> {
             .or_else(|| obj.get("disk_number"))
             .and_then(|x| x.as_i64()),
         track_position: obj.get("track_position").and_then(|x| x.as_i64()),
+        canonical_id: obj.get("canonical_id").and_then(|x| x.as_str()).map(|s| s.to_string()),
+        source_label: obj.get("source_label").and_then(|x| x.as_str()).map(|s| s.to_string()),
+        release_tier: obj.get("release_tier").and_then(|x| x.as_str()).map(|s| s.to_string()),
+        uploader: obj.get("uploader").and_then(|x| x.as_str()).map(|s| s.to_string()),
+        version_tag: obj.get("version_tag").and_then(|x| x.as_str()).map(|s| s.to_string()),
+        playable: obj.get("playable").and_then(|x| x.as_bool()),
         ..Default::default()
     })
 }
@@ -245,7 +252,12 @@ async fn resolve_track_record(
             return Some(saved);
         }
     }
-    if id.starts_with("dz:") || id.starts_with("ym:") || id.starts_with("it:") {
+    if id.starts_with("dz:")
+        || id.starts_with("ym:")
+        || id.starts_with("it:")
+        || id.starts_with("yt:")
+        || id.starts_with("sc:")
+    {
         if let Ok(fetched) = state.catalog.get_track(id).await {
             if let Ok(saved) = db.upsert_track(&fetched) {
                 return Some(saved);
@@ -472,11 +484,24 @@ pub async fn catalog_search(
     let profile = get_profile(&state, mode);
     let q = params.get("q").map(|s| s.trim()).unwrap_or("");
     let kind = params.get("type").map(|s| s.as_str()).unwrap_or("all");
+    let saved_sources = state
+        .preferences
+        .read()
+        .get("catalog-sources")
+        .cloned();
+    let providers = CatalogProviders::from_query_or_pref(
+        params.get("sources").map(String::as_str),
+        saved_sources.as_deref(),
+    );
     if kind == "tracks" && params.contains_key("index") {
         let Some(index) = params["index"].parse::<usize>().ok().filter(|n| *n <= 100_000) else {
             return json_err(StatusCode::BAD_REQUEST, "Некорректная позиция поиска".to_string());
         };
-        return match state.catalog.search_track_page(q, index).await {
+        return match state
+            .catalog
+            .search_track_page_with_providers(q, index, providers)
+            .await
+        {
             Ok(page) => Json(page).into_response(),
             Err(e) => json_err(StatusCode::BAD_GATEWAY, e.to_string()),
         };
@@ -484,9 +509,50 @@ pub async fn catalog_search(
     if q.chars().count() >= 2 && params.get("record").map(|s| s.as_str()) != Some("0") {
         profile.db.record_search(q);
     }
-    match state.catalog.search_catalog(q, kind).await {
+    match state
+        .catalog
+        .search_catalog_with_providers(q, kind, providers)
+        .await
+    {
         Ok(v) => Json(v).into_response(),
         Err(e) => json_err(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+pub async fn music_migration_dry_run(
+    Extension(state): Extension<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let profile = get_profile(&state, pick_mode(&headers, &params));
+    let report = identity::dry_run_library_migration(&profile.db);
+    Json(json!(report)).into_response()
+}
+
+pub async fn music_migration_apply(
+    Extension(state): Extension<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let profile = get_profile(&state, pick_mode(&headers, &params));
+    match identity::apply_library_migration(&profile.db) {
+        Ok(res) => Json(json!(res)).into_response(),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+pub async fn music_migration_rollback(
+    Extension(state): Extension<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+    body: axum::body::Bytes,
+) -> Response {
+    let profile = get_profile(&state, pick_mode(&headers, &params));
+    let val = parse_json_body(&body, true).unwrap_or_else(|_| json!({}));
+    let run_id = val.get("run_id").and_then(|v| v.as_str());
+    match identity::rollback_library_migration(&profile.db, run_id) {
+        Ok(id) => Json(json!({ "ok": true, "run_id": id })).into_response(),
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
 
@@ -662,15 +728,18 @@ pub async fn music_taste_artists_put(
             if id <= 0 {
                 continue;
             }
-            if let Ok(raw) = state.catalog.fetch_deezer(format!("/artist/{id}")).await {
-                let a = CatalogService::normalize_deezer_artist_pub(&raw);
-                if a.id > 0 {
-                    list.push(TasteArtist {
-                        id: a.id,
-                        name: a.name,
-                        picture_url: a.picture_url,
-                        position: pos as i64,
-                    });
+            if let Ok(val) = state.catalog.get_artist(&id.to_string()).await {
+                if let Some(a) = val.get("artist") {
+                    let name = a.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let picture_url = a.get("picture_url").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    if !name.is_empty() {
+                        list.push(TasteArtist {
+                            id,
+                            name,
+                            picture_url,
+                            position: pos as i64,
+                        });
+                    }
                 }
             }
         }

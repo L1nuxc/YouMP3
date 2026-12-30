@@ -164,7 +164,7 @@
           <div class="page-heading">
             <h1>Настройки</h1>
             <span id="settings-message" role="status"></span>
-            <span class="version-badge">v1.1.5</span>
+            <span class="version-badge">v1.1.6</span>
           </div>
           <div class="settings-card">
             <section id="account-settings">
@@ -211,6 +211,77 @@
                 </button>
               </div>
               <div id="taste-artists-preview" class="taste-artists-chips"></div>
+
+              <details class="settings-collapsible" id="catalog-sources-collapsible">
+                <summary class="settings-collapsible-summary">
+                  <span class="settings-collapsible-title">
+                    <strong>Источники поиска в каталоге</strong>
+                    <small>Яндекс Музыка, YouTube Music, Apple Music и SoundCloud</small>
+                  </span>
+                  <span class="settings-collapsible-badge" id="catalog-sources-count">4 из 4</span>
+                </summary>
+                <div class="settings-collapsible-body">
+                  <div class="wave-sources-list">
+                    <label class="toggle-row wave-source-row">
+                      <span>
+                        <strong>Яндекс Музыка</strong>
+                        <small>Основной каталог треков, артистов, альбомов и слушателей</small>
+                      </span>
+                      <input
+                        type="checkbox"
+                        id="cat-src-yandex"
+                        data-catalog-source="yandex"
+                        role="switch"
+                        checked
+                      />
+                    </label>
+                    <label class="toggle-row wave-source-row">
+                      <span>
+                        <strong>YouTube Music</strong>
+                        <small>Русская локализация, редкие синглы, демо и статистика артистов</small>
+                      </span>
+                      <input
+                        type="checkbox"
+                        id="cat-src-ytmusic"
+                        data-catalog-source="ytmusic"
+                        role="switch"
+                        checked
+                      />
+                    </label>
+                    <label class="toggle-row wave-source-row">
+                      <span>
+                        <strong>Apple Music (iTunes KZ)</strong>
+                        <small>Международные релизы, точные альбомы и метаданные</small>
+                      </span>
+                      <input
+                        type="checkbox"
+                        id="cat-src-itunes"
+                        data-catalog-source="itunes"
+                        role="switch"
+                        checked
+                      />
+                    </label>
+                    <label class="toggle-row wave-source-row">
+                      <span>
+                        <strong>SoundCloud (публичный каталог)</strong>
+                        <small>Независимые релизы, ранние демо и публикации артистов</small>
+                      </span>
+                      <input
+                        type="checkbox"
+                        id="cat-src-soundcloud"
+                        data-catalog-source="soundcloud"
+                        role="switch"
+                        checked
+                      />
+                    </label>
+                  </div>
+                  <p class="hint catalog-sources-note">
+                    SoundCloud работает через бесплатный публичный веб-каталог без подписки Artist Pro.
+                    VK Музыка не подключена: официальный audio API закрыт для сторонних приложений —
+                    перенести треки можно через импорт TXT, M3U или CSV.
+                  </p>
+                </div>
+              </details>
 
               <details class="settings-collapsible" id="wave-sources-collapsible">
                 <summary class="settings-collapsible-summary">
@@ -414,10 +485,10 @@
               <h2>Хранилище и импорт</h2>
               <div class="pref-row">
                 <div>
-                  <strong>Импорт из Яндекс Музыки и Spotify</strong>
+                  <strong>Импорт из Яндекс Музыки, Spotify и SoundCloud</strong>
                   <p class="hint">
-                    Переведите плейлист в формат TXT и добавьте треки в новый плейлист или
-                    «Любимое».
+                    Переведите публичный плейлист или трек в TXT, либо загрузите свой .txt / .m3u /
+                    .csv и добавьте треки в библиотеку.
                   </p>
                 </div>
                 <button type="button" id="settings-import-external">Импортировать</button>

@@ -1,7 +1,15 @@
-use crate::models::{Contributor, Track, UserProfile};
+use crate::db::MusicDb;
+use crate::models::{Contributor, EntityIdentity, Track, UserProfile};
+use crate::services::catalog_providers::{
+    self, is_ytm_id, CatalogProviders, ProviderSearchResult,
+};
+use crate::services::identity::{
+    classify_version, collapse_same_master_tracks, evaluate_artist_link, match_same_master,
+    source_display_label, ArtistIdentityProfile, IDENTITY_ALGO_VERSION,
+};
+use crate::services::soundcloud;
 use crate::utils::artist_search::{
-    alternate_layout, artist_key, edit_distance, fold_yo, resolve_alias, search_terms,
-    transliterate,
+    alternate_layout, artist_key, edit_distance, fold_yo, resolve_alias, transliterate,
 };
 use crate::utils::now_ms;
 use anyhow::{anyhow, Result};
@@ -26,6 +34,8 @@ const CACHE_MAX_ENTRIES: usize = 500;
 
 pub const YM_ID_OFFSET: i64 = 10_000_000_000_000;
 pub const ITUNES_ID_OFFSET: i64 = 20_000_000_000_000;
+pub const SC_ID_OFFSET: i64 = 30_000_000_000_000;
+pub use crate::services::catalog_providers::{YTM_ID_MAX, YTM_ID_OFFSET};
 
 #[inline]
 pub fn encode_ym_id(ym_id: i64) -> i64 {
@@ -56,8 +66,26 @@ pub fn encode_itunes_id(it_id: i64) -> i64 {
 
 #[inline]
 pub fn decode_itunes_id(id: i64) -> Option<i64> {
-    if id > ITUNES_ID_OFFSET {
+    if (ITUNES_ID_OFFSET + 1..SC_ID_OFFSET).contains(&id) {
         Some(id - ITUNES_ID_OFFSET)
+    } else {
+        None
+    }
+}
+
+#[inline]
+pub fn encode_sc_id(sc_id: i64) -> i64 {
+    if sc_id > 0 && sc_id < YM_ID_OFFSET {
+        SC_ID_OFFSET + sc_id
+    } else {
+        sc_id
+    }
+}
+
+#[inline]
+pub fn decode_sc_id(id: i64) -> Option<i64> {
+    if (SC_ID_OFFSET + 1..YTM_ID_OFFSET).contains(&id) {
+        Some(id - SC_ID_OFFSET)
     } else {
         None
     }
@@ -140,7 +168,7 @@ fn itunes_artwork_url(raw: &str, size: &str) -> String {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct CatalogArtist {
     pub id: i64,
     pub name: String,
@@ -148,9 +176,23 @@ pub struct CatalogArtist {
     pub nb_fan: i64,
     pub nb_album: i64,
     pub link: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monthly_listeners: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monthly_listeners_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monthly_listeners_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct CatalogAlbum {
     pub id: i64,
     pub title: String,
@@ -161,6 +203,12 @@ pub struct CatalogAlbum {
     pub nb_tracks: i64,
     pub record_type: String,
     pub link: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -486,6 +534,7 @@ static RU_INDEX: Lazy<(HashMap<i64, Vec<i64>>, HashSet<i64>, HashMap<i64, &'stat
         (genres, ids, names)
     });
 
+#[allow(dead_code)]
 fn map_deezer_genre(raw: i64) -> Option<i64> {
     match raw {
         116..=118 => Some(116),
@@ -758,6 +807,9 @@ fn extract_albums_from_tracks(tracks: &[Track]) -> Vec<CatalogAlbum> {
             } else {
                 String::new()
             },
+            source: Some(t.source.clone()),
+            source_label: Some(source_display_label(&t.source)),
+            native_id: None,
         });
         if albums.len() >= 12 {
             break;
@@ -778,6 +830,7 @@ fn rotate_slice<T: Copy>(list: &[T], count: usize, offset: usize) -> Vec<T> {
 
 pub struct CatalogService {
     client: Client,
+    db: Option<Arc<MusicDb>>,
     semaphore: Arc<Semaphore>,
     yandex_sem: Arc<Semaphore>,
     itunes_sem: Arc<Semaphore>,
@@ -788,12 +841,19 @@ pub struct CatalogService {
     pub artist_likes: DashMap<i64, i64>,
     curated_cache: Mutex<HashMap<String, (CatalogPlaylist, Vec<Track>, i64)>>,
     recent_wave_served: Mutex<Vec<(String, i64)>>,
+    ytm_native_ids: DashMap<(String, i64), String>,
+    ytm_continuations: Mutex<HashMap<(String, usize), (String, i64)>>,
 }
 
 impl CatalogService {
     pub fn new(client: Client) -> Arc<Self> {
+        Self::with_db(client, None)
+    }
+
+    pub fn with_db(client: Client, db: Option<Arc<MusicDb>>) -> Arc<Self> {
         Arc::new(Self {
             client,
+            db,
             semaphore: Arc::new(Semaphore::new(6)),
             yandex_sem: Arc::new(Semaphore::new(6)),
             itunes_sem: Arc::new(Semaphore::new(4)),
@@ -804,7 +864,82 @@ impl CatalogService {
             artist_likes: DashMap::new(),
             curated_cache: Mutex::new(HashMap::new()),
             recent_wave_served: Mutex::new(Vec::new()),
+            ytm_native_ids: DashMap::new(),
+            ytm_continuations: Mutex::new(HashMap::new()),
         })
+    }
+
+    pub fn register_ytm_entity(
+        &self,
+        entity_type: &str,
+        native_id: &str,
+        encoded_id: i64,
+        display_name: &str,
+        source_url: &str,
+    ) {
+        if native_id.is_empty() || encoded_id <= 0 {
+            return;
+        }
+        if self.ytm_native_ids.len() > 12_000 {
+            self.ytm_native_ids.clear();
+        }
+        self.ytm_native_ids
+            .insert((entity_type.to_string(), encoded_id), native_id.to_string());
+        if let Some(ref db) = self.db {
+            db.upsert_entity_identity(&EntityIdentity {
+                entity_type: entity_type.to_string(),
+                service: "ytmusic".to_string(),
+                native_id: native_id.to_string(),
+                encoded_id,
+                track_id: String::new(),
+                canonical_id: String::new(),
+                display_name: display_name.to_string(),
+                source_url: source_url.to_string(),
+                extra_json: "{}".to_string(),
+                algo_version: IDENTITY_ALGO_VERSION.to_string(),
+                updated_at: now_ms(),
+            });
+        }
+    }
+
+    pub fn resolve_ytm_native_id(&self, entity_type: &str, encoded_id: i64) -> Option<String> {
+        if let Some(val) = self.ytm_native_ids.get(&(entity_type.to_string(), encoded_id)) {
+            return Some(val.clone());
+        }
+        if let Some(ref db) = self.db {
+            if let Some(id) = db.get_entity_identity_by_encoded(entity_type, encoded_id) {
+                if id.service == "ytmusic" && !id.native_id.is_empty() {
+                    self.ytm_native_ids
+                        .insert((entity_type.to_string(), encoded_id), id.native_id.clone());
+                    return Some(id.native_id);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn store_ytm_continuation(&self, query: &str, page: usize, token: String) {
+        let mut map = self.ytm_continuations.lock();
+        if map.len() > 200 {
+            let now = now_ms();
+            map.retain(|_, (_, exp)| *exp > now);
+            if map.len() > 200 {
+                map.clear();
+            }
+        }
+        map.insert((query.to_lowercase(), page), (token, now_ms() + CACHE_TTL_MS));
+    }
+
+    pub fn get_ytm_continuation(&self, query: &str, page: usize) -> Option<String> {
+        let mut map = self.ytm_continuations.lock();
+        let key = (query.to_lowercase(), page);
+        if let Some((tok, exp)) = map.get(&key) {
+            if now_ms() < *exp {
+                return Some(tok.clone());
+            }
+            map.remove(&key);
+        }
+        None
     }
 
     pub fn http_client(&self) -> &Client {
@@ -899,6 +1034,13 @@ impl CatalogService {
             nb_fan,
             nb_album,
             link: format!("https://music.yandex.ru/artist/{raw_id}"),
+            source: Some("yandex".into()),
+            source_label: Some("Яндекс Музыка".into()),
+            monthly_listeners: None,
+            monthly_listeners_label: None,
+            monthly_listeners_source: None,
+            verified: None,
+            native_id: (raw_id > 0).then(|| raw_id.to_string()),
         }
     }
 
@@ -954,6 +1096,9 @@ impl CatalogService {
             nb_tracks: raw.get("trackCount").and_then(|v| v.as_i64()).unwrap_or(0),
             record_type,
             link: format!("https://music.yandex.ru/album/{raw_id}"),
+            source: Some("yandex".into()),
+            source_label: Some("Яндекс Музыка".into()),
+            native_id: (raw_id > 0).then(|| raw_id.to_string()),
         }
     }
 
@@ -1104,6 +1249,7 @@ impl CatalogService {
             }
         }
 
+        let ver = classify_version(&title);
         Track {
             id,
             source: "yandex".to_string(),
@@ -1121,6 +1267,10 @@ impl CatalogService {
             source_url: format!("https://music.yandex.ru/track/{raw_id}"),
             disc_number,
             track_position,
+            source_label: Some("Яндекс Музыка".into()),
+            release_tier: Some("official".into()),
+            version_tag: ver.as_tag().map(|s| s.to_string()),
+            playable: Some(true),
             ..Default::default()
         }
     }
@@ -1166,15 +1316,17 @@ impl CatalogService {
                 },
             );
         }
+        let title = raw
+            .get("trackName")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let ver = classify_version(&title);
         Track {
             id,
             source: "itunes".to_string(),
             deezer_id: 0,
-            title: raw
-                .get("trackName")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
+            title,
             artist: artist_name.clone(),
             artist_id: encode_itunes_id(artist_raw_id),
             contributors: if !artist_name.is_empty() {
@@ -1206,6 +1358,10 @@ impl CatalogService {
                 .to_string(),
             disc_number: raw.get("discNumber").and_then(|v| v.as_i64()),
             track_position: raw.get("trackNumber").and_then(|v| v.as_i64()),
+            source_label: Some("Apple Music".into()),
+            release_tier: Some("official".into()),
+            version_tag: ver.as_tag().map(|s| s.to_string()),
+            playable: Some(true),
             ..Default::default()
         }
     }
@@ -1248,6 +1404,9 @@ impl CatalogService {
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string(),
+            source: Some("itunes".into()),
+            source_label: Some("Apple Music".into()),
+            native_id: (raw_id > 0).then(|| raw_id.to_string()),
         }
     }
 
@@ -1381,44 +1540,7 @@ impl CatalogService {
             .ok()
             .filter(|&n| n > 0)
             .ok_or_else(|| anyhow!("Invalid artist id"))?;
-        if let Some(ym_id) = decode_ym_id(id) {
-            if let Ok(val) = self.fetch_yandex(format!("/artists/{ym_id}/brief-info")).await {
-                let mut seen = HashSet::new();
-                let artists: Vec<CatalogArtist> = val
-                    .pointer("/result/similarArtists")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .map(|r| self.normalize_yandex_artist(r))
-                            .filter(|a| a.id > 0 && !a.name.is_empty() && seen.insert(a.id))
-                            .take(12)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                if !artists.is_empty() {
-                    return Ok(json!({ "artists": artists }));
-                }
-            }
-            return Ok(json!({ "artists": [] }));
-        }
-        if decode_itunes_id(id).is_some() {
-            return Ok(json!({ "artists": [] }));
-        }
-        let val = self
-            .fetch_deezer(format!("/artist/{id}/related?limit=10"))
-            .await
-            .unwrap_or_else(|_| json!({ "data": [] }));
-        let mut seen = HashSet::new();
-        let artists: Vec<CatalogArtist> = val
-            .get("data")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .map(Self::normalize_deezer_artist)
-                    .filter(|a| a.id > 0 && !a.name.is_empty() && seen.insert(a.id))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let artists = self.fetch_artist_related_any(id, 12).await;
         Ok(json!({ "artists": artists }))
     }
 
@@ -1558,6 +1680,13 @@ impl CatalogService {
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| format!("https://www.deezer.com/artist/{id}")),
+            source: Some("deezer".into()),
+            source_label: Some("Deezer".into()),
+            monthly_listeners: None,
+            monthly_listeners_label: None,
+            monthly_listeners_source: None,
+            verified: None,
+            native_id: (id > 0).then(|| id.to_string()),
         }
     }
 
@@ -1598,6 +1727,9 @@ impl CatalogService {
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| format!("https://www.deezer.com/album/{id}")),
+            source: Some("deezer".into()),
+            source_label: Some("Deezer".into()),
+            native_id: (id > 0).then(|| id.to_string()),
         }
     }
 
@@ -1723,22 +1855,47 @@ impl CatalogService {
             }
             return vec![];
         }
-        let fetch_limit = limit.max(10);
-        let Ok(res) = self
-            .fetch_deezer(&format!("/artist/{artist_id}/top?limit={fetch_limit}"))
-            .await
-        else {
+        if let Some(sc_id) = decode_sc_id(artist_id) {
+            if let Ok(res) = soundcloud::fetch_user_tracks(&self.client, sc_id, limit.max(10)).await
+            {
+                return res
+                    .get("collection")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().take(limit).cloned().collect())
+                    .unwrap_or_default();
+            }
             return vec![];
-        };
-        res.get("data")
-            .and_then(|v| v.as_array())
-            .map(|a| a.iter().take(limit).cloned().collect())
-            .unwrap_or_default()
+        }
+        if is_ytm_id(artist_id) {
+            if let Some(bid) = self.resolve_ytm_native_id("artist", artist_id) {
+                if let Ok(val) =
+                    catalog_providers::fetch_ytmusic_artist(&self.client, self, &bid, artist_id)
+                        .await
+                {
+                    return val
+                        .get("topTracks")
+                        .and_then(|v| v.as_array())
+                        .map(|a| a.iter().take(limit).cloned().collect())
+                        .unwrap_or_default();
+                }
+            }
+            return vec![];
+        }
+        vec![]
     }
 
     pub fn normalize_any_track(&self, raw: &Value) -> Track {
+        if raw.get("source").and_then(Value::as_str).is_some()
+            && raw.get("id").and_then(Value::as_str).is_some()
+        {
+            if let Ok(t) = serde_json::from_value::<Track>(raw.clone()) {
+                return t;
+            }
+        }
         if raw.get("durationMs").is_some() || raw.get("albums").is_some() {
             self.normalize_yandex_track(raw)
+        } else if raw.get("permalink_url").is_some() && raw.get("user").is_some() {
+            catalog_providers::normalize_sc_track(raw).unwrap_or_default()
         } else if raw.get("trackId").is_some() {
             self.normalize_itunes_track(raw)
         } else {
@@ -1749,6 +1906,8 @@ impl CatalogService {
     pub fn normalize_any_artist(&self, raw: &Value) -> CatalogArtist {
         if raw.get("cover").is_some() || raw.get("counts").is_some() {
             self.normalize_yandex_artist(raw)
+        } else if raw.get("username").is_some() && raw.get("permalink_url").is_some() {
+            catalog_providers::normalize_sc_artist(raw).unwrap_or_default()
         } else {
             Self::normalize_deezer_artist(raw)
         }
@@ -1771,15 +1930,27 @@ impl CatalogService {
             }
             return vec![];
         }
-        if decode_itunes_id(artist_id).is_some() {
+        if is_ytm_id(artist_id) {
+            if let Some(bid) = self.resolve_ytm_native_id("artist", artist_id) {
+                if let Ok(val) =
+                    catalog_providers::fetch_ytmusic_artist(&self.client, self, &bid, artist_id)
+                        .await
+                {
+                    return val
+                        .get("related")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| serde_json::from_value::<CatalogArtist>(v.clone()).ok())
+                                .take(limit)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                }
+            }
             return vec![];
         }
-        self.fetch_deezer(format!("/artist/{artist_id}/related?limit={limit}"))
-            .await
-            .ok()
-            .and_then(|v| v.get("data").and_then(|d| d.as_array()).cloned())
-            .map(|arr| arr.iter().map(Self::normalize_deezer_artist).collect())
-            .unwrap_or_default()
+        vec![]
     }
 
     async fn fetch_artist_albums_any(&self, artist_id: i64, limit: usize) -> Vec<CatalogAlbum> {
@@ -1803,15 +1974,27 @@ impl CatalogService {
             }
             return vec![];
         }
-        if decode_itunes_id(artist_id).is_some() {
+        if is_ytm_id(artist_id) {
+            if let Some(bid) = self.resolve_ytm_native_id("artist", artist_id) {
+                if let Ok(val) =
+                    catalog_providers::fetch_ytmusic_artist(&self.client, self, &bid, artist_id)
+                        .await
+                {
+                    return val
+                        .get("albums")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| serde_json::from_value::<CatalogAlbum>(v.clone()).ok())
+                                .take(limit)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                }
+            }
             return vec![];
         }
-        self.fetch_deezer(format!("/artist/{artist_id}/albums?limit={limit}"))
-            .await
-            .ok()
-            .and_then(|v| v.get("data").and_then(|d| d.as_array()).cloned())
-            .map(|arr| arr.iter().map(Self::normalize_deezer_album).collect())
-            .unwrap_or_default()
+        vec![]
     }
 
     async fn fetch_artist_detail_any(&self, artist_id: i64) -> Option<CatalogArtist> {
@@ -1823,14 +2006,18 @@ impl CatalogService {
             let raw = val.pointer("/result/artist")?;
             return Some(self.normalize_yandex_artist(raw));
         }
-        if decode_itunes_id(artist_id).is_some() {
-            return None;
+        if let Some(sc_id) = decode_sc_id(artist_id) {
+            let raw = soundcloud::fetch_user(&self.client, sc_id).await.ok()?;
+            return catalog_providers::normalize_sc_artist(&raw);
         }
-        let raw = self
-            .fetch_deezer(format!("/artist/{artist_id}"))
-            .await
-            .ok()?;
-        Some(Self::normalize_deezer_artist(&raw))
+        if is_ytm_id(artist_id) {
+            let bid = self.resolve_ytm_native_id("artist", artist_id)?;
+            let val = catalog_providers::fetch_ytmusic_artist(&self.client, self, &bid, artist_id)
+                .await
+                .ok()?;
+            return serde_json::from_value::<CatalogArtist>(val.get("artist")?.clone()).ok();
+        }
+        None
     }
 
     fn score_artist(artist: &CatalogArtist, forms: &[QueryForm], query_is_ru: bool) -> f64 {
@@ -1967,6 +2154,7 @@ impl CatalogService {
         candidates.into_iter().next().map(|(_, v)| v)
     }
 
+    #[allow(dead_code)]
     async fn search_exact(
         &self,
         query: &str,
@@ -2036,20 +2224,29 @@ impl CatalogService {
         &self,
         q: &str,
         kind: &str,
-    ) -> Result<(Vec<Track>, Vec<CatalogArtist>, Vec<CatalogAlbum>)> {
+    ) -> Result<(Vec<Track>, Vec<CatalogArtist>, Vec<CatalogAlbum>, bool)> {
         let encoded = urlencoding::encode(q.trim());
-        let data = self
-            .fetch_yandex(format!("/search?type=all&text={encoded}&page=0"))
-            .await?;
+        let data = tokio::time::timeout(
+            Duration::from_millis(4500),
+            self.fetch_yandex(format!("/search?type=all&text={encoded}&page=0")),
+        )
+        .await
+        .map_err(|_| anyhow!("timeout"))??;
         let k = kind.to_lowercase();
         let want_t = matches!(k.as_str(), "all" | "tracks" | "track");
         let want_a = matches!(k.as_str(), "all" | "artists" | "artist");
         let want_al = matches!(k.as_str(), "all" | "albums" | "album");
 
+        let mut has_more_tracks = false;
         let tracks = if want_t {
+            let total = data
+                .pointer("/result/tracks/total")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
             data.pointer("/result/tracks/results")
                 .and_then(|v| v.as_array())
                 .map(|arr| {
+                    has_more_tracks = total > arr.len() as u64 || arr.len() >= 20;
                     arr.iter()
                         .filter(|r| {
                             r.get("type").and_then(|t| t.as_str()).unwrap_or("music") == "music"
@@ -2068,9 +2265,7 @@ impl CatalogService {
                 .map(|arr| {
                     arr.iter()
                         .map(|r| self.normalize_yandex_artist(r))
-                        .filter(|a| {
-                            !a.name.is_empty()
-                        })
+                        .filter(|a| !a.name.is_empty())
                         .collect()
                 })
                 .unwrap_or_default()
@@ -2090,14 +2285,14 @@ impl CatalogService {
         } else {
             vec![]
         };
-        Ok((tracks, artists, albums))
+        Ok((tracks, artists, albums, has_more_tracks))
     }
 
     async fn search_itunes_supplement(
         &self,
         q: &str,
         kind: &str,
-    ) -> (Vec<Track>, Vec<CatalogAlbum>) {
+    ) -> (Vec<Track>, Vec<CatalogAlbum>, &'static str) {
         let encoded = urlencoding::encode(q.trim());
         let k = kind.to_lowercase();
         let want_t = matches!(k.as_str(), "all" | "tracks" | "track");
@@ -2106,29 +2301,48 @@ impl CatalogService {
         let (t_res, al_res) = tokio::join!(
             async {
                 if want_t {
-                    self.fetch_itunes(format!(
-                        "/search?term={encoded}&country=KZ&entity=song&limit=12"
-                    ))
+                    tokio::time::timeout(
+                        Duration::from_millis(4500),
+                        self.fetch_itunes(format!(
+                            "/search?term={encoded}&country=KZ&entity=song&limit=14"
+                        )),
+                    )
                     .await
-                    .ok()
+                    .map_err(|_| anyhow!("timeout"))
+                    .and_then(|r| r)
                 } else {
-                    None
+                    Ok(json!({ "results": [] }))
                 }
             },
             async {
                 if want_al {
-                    self.fetch_itunes(format!(
-                        "/search?term={encoded}&country=KZ&entity=album&limit=10"
-                    ))
+                    tokio::time::timeout(
+                        Duration::from_millis(4500),
+                        self.fetch_itunes(format!(
+                            "/search?term={encoded}&country=KZ&entity=album&limit=10"
+                        )),
+                    )
                     .await
-                    .ok()
+                    .map_err(|_| anyhow!("timeout"))
+                    .and_then(|r| r)
                 } else {
-                    None
+                    Ok(json!({ "results": [] }))
                 }
             }
         );
 
-        let tracks = t_res
+        let any_ok = t_res.is_ok() || al_res.is_ok();
+        let any_timeout = t_res
+            .as_ref()
+            .err()
+            .is_some_and(|e| e.to_string().contains("timeout"))
+            || al_res
+                .as_ref()
+                .err()
+                .is_some_and(|e| e.to_string().contains("timeout"));
+
+        let tracks: Vec<Track> = t_res
+            .ok()
             .and_then(|v| v.get("results").and_then(|r| r.as_array()).cloned())
             .map(|arr| {
                 arr.iter()
@@ -2138,7 +2352,8 @@ impl CatalogService {
                     .collect()
             })
             .unwrap_or_default();
-        let albums = al_res
+        let albums: Vec<CatalogAlbum> = al_res
+            .ok()
             .and_then(|v| v.get("results").and_then(|r| r.as_array()).cloned())
             .map(|arr| {
                 arr.iter()
@@ -2148,17 +2363,37 @@ impl CatalogService {
                     .collect()
             })
             .unwrap_or_default();
-        (tracks, albums)
+
+        let status = if !any_ok {
+            if any_timeout {
+                "timeout"
+            } else {
+                "error"
+            }
+        } else if tracks.is_empty() && albums.is_empty() {
+            "empty"
+        } else {
+            "ok"
+        };
+        (tracks, albums, status)
     }
 
-    async fn search_variants(
+    async fn search_variants_with_providers(
         &self,
         query: &str,
         kind: &str,
-    ) -> Result<(Vec<Track>, Vec<CatalogArtist>, Vec<CatalogAlbum>)> {
+        providers: CatalogProviders,
+    ) -> Result<(
+        Vec<Track>,
+        Vec<Track>,
+        Vec<CatalogArtist>,
+        Vec<CatalogAlbum>,
+        Value,
+        bool,
+    )> {
         let q = query.trim();
         if q.is_empty() {
-            return Ok((vec![], vec![], vec![]));
+            return Ok((vec![], vec![], vec![], vec![], json!({}), false));
         }
         let alias = resolve_alias(q);
         let search_q = if !alias.is_empty() && alias != q {
@@ -2167,25 +2402,73 @@ impl CatalogService {
             q
         };
 
-        let (ym_primary, ym_alias, (it_tracks, it_albums)) = tokio::join!(
-            self.search_yandex_all(q, kind),
-            async {
-                if search_q != q {
-                    self.search_yandex_all(search_q, kind).await.ok()
-                } else {
-                    None
+        let ym_fut = async {
+            if !providers.yandex {
+                return (None, None, "disabled");
+            }
+            let (p1, p2) = tokio::join!(
+                self.search_yandex_all(q, kind),
+                async {
+                    if search_q != q {
+                        self.search_yandex_all(search_q, kind).await.ok()
+                    } else {
+                        None
+                    }
                 }
-            },
-            self.search_itunes_supplement(search_q, kind)
-        );
+            );
+            let status = match (&p1, &p2) {
+                (Ok((t, a, al, _)), _) if !t.is_empty() || !a.is_empty() || !al.is_empty() => "ok",
+                (_, Some((t, a, al, _))) if !t.is_empty() || !a.is_empty() || !al.is_empty() => "ok",
+                (Ok(_), _) | (_, Some(_)) => "empty",
+                (Err(e), None) if e.to_string().contains("timeout") => "timeout",
+                (Err(_), None) => "error",
+            };
+            (p1.ok(), p2, status)
+        };
+
+        let ytm_fut = async {
+            if !providers.ytmusic {
+                return ProviderSearchResult {
+                    status: "disabled",
+                    ..Default::default()
+                };
+            }
+            catalog_providers::search_ytmusic(&self.client, self, search_q, kind, 0).await
+        };
+
+        let it_fut = async {
+            if !providers.itunes {
+                return (vec![], vec![], "disabled");
+            }
+            self.search_itunes_supplement(search_q, kind).await
+        };
+
+        let sc_fut = async {
+            if !providers.soundcloud {
+                return ProviderSearchResult {
+                    status: "disabled",
+                    ..Default::default()
+                };
+            }
+            catalog_providers::search_soundcloud(&self.client, search_q, kind, 0).await
+        };
+
+        let ((ym_primary, ym_alias, ym_status), ytm_res, (it_tracks, it_albums, it_status), sc_res) =
+            tokio::join!(ym_fut, ytm_fut, it_fut, sc_fut);
 
         let mut track_map: HashMap<String, Track> = HashMap::new();
+        let mut unverified_map: HashMap<String, Track> = HashMap::new();
         let mut artist_map: HashMap<i64, CatalogArtist> = HashMap::new();
         let mut album_map: HashMap<i64, CatalogAlbum> = HashMap::new();
-        let mut ok_any = false;
+        let mut has_more_tracks = ytm_res.has_more_tracks || sc_res.has_more_tracks;
 
-        if let Ok((ts, ars, als)) = ym_primary {
-            ok_any = true;
+        let ok_any = matches!(ym_status, "ok" | "empty")
+            || matches!(ytm_res.status, "ok" | "empty")
+            || matches!(it_status, "ok" | "empty")
+            || matches!(sc_res.status, "ok" | "empty");
+
+        if let Some((ts, ars, als, more)) = ym_primary {
+            has_more_tracks |= more;
             for t in ts {
                 track_map.entry(t.id.clone()).or_insert(t);
             }
@@ -2196,8 +2479,8 @@ impl CatalogService {
                 album_map.entry(al.id).or_insert(al);
             }
         }
-        if let Some((ts, ars, als)) = ym_alias {
-            ok_any = true;
+        if let Some((ts, ars, als, more)) = ym_alias {
+            has_more_tracks |= more;
             for t in ts {
                 track_map.entry(t.id.clone()).or_insert(t);
             }
@@ -2209,53 +2492,45 @@ impl CatalogService {
             }
         }
 
-        // Fallback to Deezer only if Yandex Music returned nothing at all
-        if !ok_any || (track_map.is_empty() && artist_map.is_empty() && album_map.is_empty()) {
-            let mut terms = search_terms(q);
-            terms.truncate(2);
-            let futs: Vec<_> = terms.iter().map(|t| self.search_exact(t, kind)).collect();
-            for res in futures_util::future::join_all(futs).await {
-                if let Ok((ts, ars, als)) = res {
-                    ok_any = true;
-                    for t in ts {
-                        track_map.entry(t.id.clone()).or_insert(t);
-                    }
-                    for a in ars {
-                        artist_map.entry(a.id).or_insert(a);
-                    }
-                    for al in als {
-                        album_map.entry(al.id).or_insert(al);
-                    }
-                }
-            }
+        for t in ytm_res.tracks {
+            track_map.entry(t.id.clone()).or_insert(t);
+        }
+        for t in ytm_res.unverified_tracks {
+            unverified_map.entry(t.id.clone()).or_insert(t);
+        }
+        for a in ytm_res.artists {
+            artist_map.entry(a.id).or_insert(a);
+        }
+        for al in ytm_res.albums {
+            album_map.entry(al.id).or_insert(al);
         }
 
-        // Merge non-duplicate official Western releases from iTunes (e.g. Travis Scott UTOPIA)
-        let existing_track_sigs: HashSet<String> = track_map
-            .values()
-            .map(|t| format!("{}|{}", artist_key(&t.artist), norm_text(&t.title)))
-            .collect();
         for t in it_tracks {
-            ok_any = true;
-            let sig = format!("{}|{}", artist_key(&t.artist), norm_text(&t.title));
-            if !existing_track_sigs.contains(&sig) {
-                track_map.entry(t.id.clone()).or_insert(t);
-            }
+            track_map.entry(t.id.clone()).or_insert(t);
         }
-        let existing_album_sigs: HashSet<String> = album_map
-            .values()
-            .map(|a| format!("{}|{}", artist_key(&a.artist), norm_text(&a.title)))
-            .collect();
         for al in it_albums {
-            ok_any = true;
-            let sig = format!("{}|{}", artist_key(&al.artist), norm_text(&al.title));
-            if !existing_album_sigs.contains(&sig) {
-                album_map.entry(al.id).or_insert(al);
-            }
+            album_map.entry(al.id).or_insert(al);
         }
+
+        for t in sc_res.tracks {
+            track_map.entry(t.id.clone()).or_insert(t);
+        }
+        for t in sc_res.unverified_tracks {
+            unverified_map.entry(t.id.clone()).or_insert(t);
+        }
+        for a in sc_res.artists {
+            artist_map.entry(a.id).or_insert(a);
+        }
+
+        let provider_status = json!({
+            "yandex": ym_status,
+            "ytmusic": ytm_res.status,
+            "itunes": it_status,
+            "soundcloud": sc_res.status
+        });
 
         if !ok_any {
-            return Err(anyhow!("Search failed across all catalog providers"));
+            return Err(anyhow!("Поиск недоступен во всех выбранных источниках каталога"));
         }
 
         let forms = build_query_forms(q);
@@ -2264,11 +2539,23 @@ impl CatalogService {
 
         let mut artists: Vec<CatalogArtist> = artist_map.into_values().collect();
         artists.sort_by(|a, b| {
-            Self::score_artist(b, &forms, query_is_ru)
-                .total_cmp(&Self::score_artist(a, &forms, query_is_ru))
+            let sa = Self::score_artist(a, &forms, query_is_ru)
+                + match a.source.as_deref() {
+                    Some("yandex") => 5.0,
+                    Some("ytmusic") => 4.0,
+                    Some("soundcloud") => if a.verified == Some(true) { 3.0 } else { 0.5 },
+                    _ => 0.0,
+                };
+            let sb = Self::score_artist(b, &forms, query_is_ru)
+                + match b.source.as_deref() {
+                    Some("yandex") => 5.0,
+                    Some("ytmusic") => 4.0,
+                    Some("soundcloud") => if b.verified == Some(true) { 3.0 } else { 0.5 },
+                    _ => 0.0,
+                };
+            sb.total_cmp(&sa)
         });
-        // artist_map already deduplicates by provider ID. Keep namesakes visible
-        // and only boost an unambiguous exact match, before truncating results.
+        // Never merge namesake artists across services without proof; only boost an unambiguous exact match.
         let matched_artist_id = {
             let mut matches = artists.iter().filter(|a| {
                 forms.iter().any(|f| !f.key.is_empty() && artist_key(&a.name) == f.key)
@@ -2278,47 +2565,80 @@ impl CatalogService {
                 _ => 0,
             }
         };
-        artists.truncate(14);
+        artists.truncate(18);
+
+        let score_any_track = |t: &Track| -> f64 {
+            let provider_pref = match t.source.as_str() {
+                "yandex" => 5.0,
+                "youtube" => 4.5,
+                "itunes" => 3.5,
+                "soundcloud" => 3.0,
+                _ => 0.0,
+            };
+            let tier_pref = match t.release_tier.as_deref() {
+                Some("official") => 6.0,
+                Some("rare") => 2.0,
+                Some("unverified") => -10.0,
+                _ => 3.0,
+            };
+            let playable_pref = if t.playable.unwrap_or(true) { 3.0 } else { -6.0 };
+            let ym_avail = self
+                .track_meta
+                .get(&t.id)
+                .map(|m| if m.available { 3.0 } else { -12.0 })
+                .unwrap_or(0.0);
+            self.score_track(t, &forms, &query_lower, query_is_ru, matched_artist_id)
+                + provider_pref
+                + tier_pref
+                + playable_pref
+                + ym_avail
+                + if t.contributors.len() > 1 { 2.0 } else { 0.0 }
+        };
 
         let mut tracks: Vec<Track> = track_map.into_values().collect();
-        tracks.sort_by(|a, b| {
-            let sa = self.score_track(a, &forms, &query_lower, query_is_ru, matched_artist_id)
-                + if a.source == "yandex" { 6.0 } else { 0.0 }
-                + if a.contributors.len() > 1 { 2.0 } else { 0.0 }
-                + self
-                    .track_meta
-                    .get(&a.id)
-                    .map(|m| if m.available { 4.0 } else { -20.0 })
-                    .unwrap_or(0.0);
-            let sb = self.score_track(b, &forms, &query_lower, query_is_ru, matched_artist_id)
-                + if b.source == "yandex" { 6.0 } else { 0.0 }
-                + if b.contributors.len() > 1 { 2.0 } else { 0.0 }
-                + self
-                    .track_meta
-                    .get(&b.id)
-                    .map(|m| if m.available { 4.0 } else { -20.0 })
-                    .unwrap_or(0.0);
-            sb.total_cmp(&sa)
-        });
-        let tracks: Vec<Track> = deduplicate_tracks_smart(tracks).into_iter().take(40).collect();
+        tracks.sort_by(|a, b| score_any_track(b).total_cmp(&score_any_track(a)));
+        let tracks: Vec<Track> = collapse_same_master_tracks(tracks)
+            .into_iter()
+            .take(40)
+            .collect();
+
+        let mut unverified_tracks: Vec<Track> = unverified_map.into_values().collect();
+        unverified_tracks.sort_by(|a, b| score_any_track(b).total_cmp(&score_any_track(a)));
+        unverified_tracks.truncate(20);
 
         let mut albums: Vec<CatalogAlbum> = album_map.into_values().collect();
         albums.sort_by(|a, b| {
             let sa = Self::score_album(a, &forms, query_is_ru, matched_artist_id)
-                + if decode_ym_id(a.id).is_some() { 5.0 } else { 0.0 };
+                + match a.source.as_deref() {
+                    Some("yandex") => 5.0,
+                    Some("ytmusic") => 4.0,
+                    Some("itunes") => 3.0,
+                    _ => 0.0,
+                };
             let sb = Self::score_album(b, &forms, query_is_ru, matched_artist_id)
-                + if decode_ym_id(b.id).is_some() { 5.0 } else { 0.0 };
+                + match b.source.as_deref() {
+                    Some("yandex") => 5.0,
+                    Some("ytmusic") => 4.0,
+                    Some("itunes") => 3.0,
+                    _ => 0.0,
+                };
             sb.total_cmp(&sa)
         });
-        // Deduplicate albums by artist_key + norm title
         let mut seen_al_sig = HashSet::new();
         albums.retain(|al| {
-            let sig = (al.artist_id, norm_text(&al.title));
-            al.artist_id <= 0 || sig.1.is_empty() || seen_al_sig.insert(sig)
+            let sig = (artist_key(&al.artist), norm_text(&al.title));
+            sig.0.is_empty() || sig.1.is_empty() || seen_al_sig.insert(sig)
         });
         albums.truncate(20);
 
-        Ok((tracks, artists, albums))
+        Ok((
+            tracks,
+            unverified_tracks,
+            artists,
+            albums,
+            provider_status,
+            has_more_tracks,
+        ))
     }
 
     fn contains_query(
@@ -2353,72 +2673,159 @@ impl CatalogService {
             })
     }
 
-    // Continue the original query after the ranked first page (Yandex Music primary, Deezer fallback).
+    // Continue the original query after the ranked first page using the SAME active providers.
     pub async fn search_track_page(&self, query: &str, index: usize) -> Result<Value> {
+        self.search_track_page_with_providers(query, index, CatalogProviders::default())
+            .await
+    }
+
+    pub async fn search_track_page_with_providers(
+        &self,
+        query: &str,
+        index: usize,
+        providers: CatalogProviders,
+    ) -> Result<Value> {
         let q_raw = query.trim();
         let alias = resolve_alias(q_raw);
         let q = if !alias.is_empty() { alias.as_str() } else { q_raw };
         let encoded = urlencoding::encode(q);
         let page = index / 20;
-        if let Ok(result) = self
-            .fetch_yandex(format!("/search?type=track&text={encoded}&page={page}"))
-            .await
-        {
-            if let Some(rows) = result
-                .pointer("/result/tracks/results")
-                .and_then(|v| v.as_array())
-            {
-                let tracks: Vec<Track> = rows
-                    .iter()
-                    .filter(|r| {
-                        r.get("type").and_then(|t| t.as_str()).unwrap_or("music") == "music"
-                    })
-                    .map(|r| self.normalize_yandex_track(r))
-                    .collect();
-                let total = result
-                    .pointer("/result/tracks/total")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
-                let next = (page + 1) * 20;
-                let more = !rows.is_empty() && (total > next as u64 || rows.len() >= 20);
-                return Ok(json!({ "tracks": tracks, "nextIndex": more.then_some(next) }));
+
+        let ym_fut = async {
+            if !providers.yandex {
+                return (vec![], false, "disabled");
             }
-        }
-        let result = self
-            .fetch_deezer(format!("/search/track?q={encoded}&limit=25&index={index}"))
-            .await?;
-        let rows = result["data"].as_array().ok_or_else(|| anyhow::anyhow!("Нет данных поиска"))?;
-        let tracks: Vec<_> = rows.iter().map(|r| self.normalize_deezer_track(r)).collect();
-        let next = index + rows.len();
-        let more = !rows.is_empty() && (result["next"].as_str().is_some()
-            || result["total"].as_u64().is_some_and(|total| total > next as u64));
-        Ok(json!({ "tracks": tracks, "nextIndex": more.then_some(next) }))
+            match tokio::time::timeout(
+                Duration::from_millis(4500),
+                self.fetch_yandex(format!("/search?type=track&text={encoded}&page={page}")),
+            )
+            .await
+            {
+                Ok(Ok(result)) => {
+                    let rows = result
+                        .pointer("/result/tracks/results")
+                        .and_then(|v| v.as_array());
+                    let total = result
+                        .pointer("/result/tracks/total")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    let next = (page + 1) * 20;
+                    if let Some(arr) = rows {
+                        let tracks: Vec<Track> = arr
+                            .iter()
+                            .filter(|r| {
+                                r.get("type").and_then(|t| t.as_str()).unwrap_or("music") == "music"
+                            })
+                            .map(|r| self.normalize_yandex_track(r))
+                            .collect();
+                        let more = !arr.is_empty() && (total > next as u64 || arr.len() >= 20);
+                        let st = if tracks.is_empty() { "empty" } else { "ok" };
+                        (tracks, more, st)
+                    } else {
+                        (vec![], false, "empty")
+                    }
+                }
+                Err(_) => (vec![], false, "timeout"),
+                Ok(Err(_)) => (vec![], false, "error"),
+            }
+        };
+
+        let ytm_fut = async {
+            if !providers.ytmusic {
+                return ProviderSearchResult {
+                    status: "disabled",
+                    ..Default::default()
+                };
+            }
+            catalog_providers::search_ytmusic(&self.client, self, q, "tracks", page).await
+        };
+
+        let sc_fut = async {
+            if !providers.soundcloud {
+                return ProviderSearchResult {
+                    status: "disabled",
+                    ..Default::default()
+                };
+            }
+            catalog_providers::search_soundcloud(&self.client, q, "tracks", index).await
+        };
+
+        let ((ym_tracks, ym_more, ym_st), ytm_res, sc_res) = tokio::join!(ym_fut, ytm_fut, sc_fut);
+
+        let mut tracks: Vec<Track> = Vec::new();
+        tracks.extend(ym_tracks);
+        tracks.extend(ytm_res.tracks);
+        tracks.extend(sc_res.tracks);
+        let tracks = collapse_same_master_tracks(tracks);
+
+        let mut unverified_tracks: Vec<Track> = Vec::new();
+        unverified_tracks.extend(ytm_res.unverified_tracks);
+        unverified_tracks.extend(sc_res.unverified_tracks);
+
+        let more = ym_more || ytm_res.has_more_tracks || sc_res.has_more_tracks;
+        let next = (page + 1) * 20;
+        Ok(json!({
+            "tracks": tracks,
+            "unverifiedTracks": unverified_tracks,
+            "nextIndex": (more && (!tracks.is_empty() || !unverified_tracks.is_empty())).then_some(next),
+            "providerStatus": {
+                "yandex": ym_st,
+                "ytmusic": ytm_res.status,
+                "itunes": if providers.itunes { "empty" } else { "disabled" },
+                "soundcloud": sc_res.status
+            }
+        }))
     }
 
     pub async fn search_catalog(&self, query: &str, kind: &str) -> Result<Value> {
+        self.search_catalog_with_providers(query, kind, CatalogProviders::default())
+            .await
+    }
+
+    pub async fn search_catalog_with_providers(
+        &self,
+        query: &str,
+        kind: &str,
+        providers: CatalogProviders,
+    ) -> Result<Value> {
         let q = query.trim();
         if q.is_empty() {
             return Ok(json!({
                 "query": "",
                 "topResult": null,
                 "tracks": [],
+                "unverifiedTracks": [],
                 "artists": [],
-                "albums": []
+                "albums": [],
+                "activeProviders": providers.active_names(),
+                "providerStatus": {}
             }));
         }
-        let (tracks, artists, albums) = self.search_variants(q, kind).await?;
+        let (tracks, unverified_tracks, artists, albums, provider_status, has_more) =
+            self.search_variants_with_providers(q, kind, providers).await?;
         let alt = alternate_layout(q);
-        if !alt.is_empty() && !Self::contains_query(&tracks, &artists, &albums, q) {
-            if let Ok((ct, ca, cal)) = self.search_variants(&alt, kind).await {
-                if Self::contains_query(&ct, &ca, &cal, &alt) {
+        if !alt.is_empty()
+            && !Self::contains_query(&tracks, &artists, &albums, q)
+            && !Self::contains_query(&unverified_tracks, &[], &[], q)
+        {
+            if let Ok((ct, cu, ca, cal, pst, c_more)) =
+                self.search_variants_with_providers(&alt, kind, providers).await
+            {
+                if Self::contains_query(&ct, &ca, &cal, &alt)
+                    || Self::contains_query(&cu, &[], &[], &alt)
+                {
                     let top = Self::pick_top_result(&alt, &ct, &ca, &cal);
                     return Ok(json!({
                         "query": q,
                         "correctedQuery": alt,
                         "topResult": top,
                         "tracks": ct,
+                        "unverifiedTracks": cu,
                         "artists": ca,
                         "albums": cal,
+                        "nextIndex": c_more.then_some(20usize),
+                        "activeProviders": providers.active_names(),
+                        "providerStatus": pst
                     }));
                 }
             }
@@ -2428,8 +2835,12 @@ impl CatalogService {
             "query": q,
             "topResult": top,
             "tracks": tracks,
+            "unverifiedTracks": unverified_tracks,
             "artists": artists,
             "albums": albums,
+            "nextIndex": has_more.then_some(20usize),
+            "activeProviders": providers.active_names(),
+            "providerStatus": provider_status
         }))
     }
 
@@ -2444,31 +2855,28 @@ impl CatalogService {
                     }
                 }
             }
-        }
-        let album_futs: Vec<_> = profile
-            .seed_album_ids
-            .iter()
-            .take(4)
-            .map(|&aid| self.fetch_deezer(format!("/album/{aid}")))
-            .collect();
-        for res in futures_util::future::join_all(album_futs).await {
-            if let Ok(raw) = res {
-                if let Some(gid) = raw
-                    .get("genre_id")
-                    .and_then(|v| v.as_i64())
-                    .and_then(map_deezer_genre)
-                {
-                    *weights.entry(gid).or_insert(0) += 3;
-                }
-                if let Some(arr) = raw.pointer("/genres/data").and_then(|v| v.as_array()) {
-                    for g in arr {
-                        if let Some(gid) = g
-                            .get("id")
-                            .and_then(|v| v.as_i64())
-                            .and_then(map_deezer_genre)
-                        {
-                            *weights.entry(gid).or_insert(0) += 2;
-                        }
+            for genre_name in self.get_artist_genres(sa.id) {
+                let mapped = match genre_name.as_str() {
+                    "rusrap" | "rap" | "foreignrap" | "hiphop" | "trap" => Some(116),
+                    "ruspop" | "pop" | "rusestrada" => Some(132),
+                    "rusrock" | "rock" | "hardrock" | "metal" | "rusmetal" | "punk" | "ruspunk" => {
+                        Some(152)
+                    }
+                    "alternative" | "rusalternative" | "indie" | "rusindie" | "postpunk" => {
+                        Some(85)
+                    }
+                    "electronics" | "electronic" | "ruselec" | "phonk" | "ambient" | "house" => {
+                        Some(106)
+                    }
+                    "dance" | "disco" | "club" => Some(113),
+                    "rnb" | "soul" | "russoul" => Some(165),
+                    "jazz" | "smoothjazz" => Some(129),
+                    "classical" | "classicalmasterpieces" | "neoclassical" => Some(98),
+                    _ => None,
+                };
+                if let Some(gid) = mapped {
+                    if valid_genre(gid) {
+                        *weights.entry(gid).or_insert(0) += sa.weight.max(1);
                     }
                 }
             }
@@ -3040,6 +3448,23 @@ impl CatalogService {
             }
         }
 
+        // If user has only retired legacy IDs that yield 0 live tracks, gracefully fall back to Yandex Music chart
+        // so Home is never empty or dependent on dead Deezer IDs.
+        if ru_tracks.is_empty() {
+            if let Ok(chart) = self.get_charts(profile).await {
+                let chart_tracks: Vec<Track> = chart
+                    .get("tracks")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|t| serde_json::from_value(t.clone()).ok())
+                    .collect();
+                if !chart_tracks.is_empty() {
+                    return Ok(self.editorial_feed(gid, profile, chart_tracks));
+                }
+            }
+        }
+
         Ok(json!({
             "genreId": gid,
             "genres": ordered_genres,
@@ -3092,54 +3517,65 @@ impl CatalogService {
                 }
             }
             if let Some(bp) = CURATED_RU_PLAYLISTS.iter().find(|p| p.id == raw_id) {
-                let futs: Vec<_> = bp
-                    .artist_ids
-                    .iter()
-                    .map(|&aid| async move {
-                        let list = self.fetch_artist_top_tracks(aid, 10).await;
-                        (
-                            aid,
-                            list.iter()
-                                .map(|r| self.normalize_deezer_track(r))
-                                .collect::<Vec<_>>(),
-                        )
-                    })
-                    .collect();
-                let pool: HashMap<i64, Vec<Track>> =
-                    futures_util::future::join_all(futs).await.into_iter().collect();
-                if let Some((pl, tracks)) = self.build_curated_from_pool(
-                    bp.id,
-                    bp.title,
-                    bp.description,
-                    bp.creator,
-                    bp.artist_ids,
-                    None,
-                    &pool,
-                ) {
-                    return Ok(json!({ "playlist": pl, "tracks": tracks }));
+                // Curated Russian shelves use live Yandex Music search instead of retired Deezer IDs.
+                let encoded_title = urlencoding::encode(bp.title);
+                if let Ok(val) = self
+                    .fetch_yandex(format!("/search?type=track&text={encoded_title}&page=0"))
+                    .await
+                {
+                    let tracks: Vec<Track> = val
+                        .pointer("/result/tracks/results")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter(|r| {
+                                    r.get("type").and_then(|t| t.as_str()).unwrap_or("music")
+                                        == "music"
+                                })
+                                .map(|r| self.normalize_yandex_track(r))
+                                .filter(|t| !t.title.is_empty())
+                                .take(24)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if !tracks.is_empty() {
+                        let cover_url = tracks
+                            .iter()
+                            .find_map(|t| (!t.cover_url.is_empty()).then(|| t.cover_url.clone()))
+                            .unwrap_or_default();
+                        let pl = CatalogPlaylist {
+                            id: json!(bp.id),
+                            title: bp.title.to_string(),
+                            description: bp.description.to_string(),
+                            creator: bp.creator.to_string(),
+                            nb_tracks: tracks.len() as i64,
+                            cover_url,
+                            link: String::new(),
+                        };
+                        self.curated_cache.lock().insert(
+                            bp.id.to_string(),
+                            (pl.clone(), tracks.clone(), now_ms() + CACHE_TTL_MS * 3),
+                        );
+                        return Ok(json!({ "playlist": pl, "tracks": tracks }));
+                    }
                 }
             }
             if let Some(rest) = raw_id.strip_prefix("ru:artist-wave:") {
                 if let Ok(aid) = rest.parse::<i64>() {
                     if aid > 0 {
                         let (art, rel) = tokio::join!(
-                            self.fetch_deezer(format!("/artist/{aid}")),
-                            self.fetch_deezer(format!("/artist/{aid}/related?limit=6"))
+                            self.fetch_artist_detail_any(aid),
+                            self.fetch_artist_related_any(aid, 6)
                         );
                         let name = art
-                            .ok()
-                            .and_then(|v| v.get("name").and_then(|s| s.as_str()).map(|s| s.to_string()))
+                            .as_ref()
+                            .map(|a| a.name.clone())
+                            .filter(|s| !s.is_empty())
                             .unwrap_or_else(|| "артиста".into());
                         let mut ids = vec![aid];
-                        if let Ok(rv) = rel {
-                            if let Some(arr) = rv.get("data").and_then(|v| v.as_array()) {
-                                for a in arr {
-                                    if let Some(rid) = a.get("id").and_then(|v| v.as_i64()) {
-                                        if rid > 0 {
-                                            ids.push(rid);
-                                        }
-                                    }
-                                }
+                        for a in rel {
+                            if a.id > 0 && !ids.contains(&a.id) {
+                                ids.push(a.id);
                             }
                         }
                         let futs: Vec<_> = ids
@@ -3150,7 +3586,7 @@ impl CatalogService {
                                 (
                                     id,
                                     list.iter()
-                                        .map(|r| self.normalize_deezer_track(r))
+                                        .map(|r| self.normalize_any_track(r))
                                         .collect::<Vec<_>>(),
                                 )
                             })
@@ -3217,19 +3653,14 @@ impl CatalogService {
         }
         let rel_futs: Vec<_> = ids
             .iter()
-            .map(|&id| self.fetch_deezer(format!("/artist/{id}/related?limit=6")))
+            .map(|&id| self.fetch_artist_related_any(id, 6))
             .collect();
         let mut seen: HashSet<i64> = ids.iter().copied().collect();
         let mut related = Vec::new();
-        for res in futures_util::future::join_all(rel_futs).await {
-            if let Ok(val) = res {
-                if let Some(arr) = val.get("data").and_then(|v| v.as_array()) {
-                    for raw in arr {
-                        let a = Self::normalize_deezer_artist(raw);
-                        if a.id > 0 && seen.insert(a.id) {
-                            related.push(a);
-                        }
-                    }
+        for list in futures_util::future::join_all(rel_futs).await {
+            for a in list {
+                if a.id > 0 && seen.insert(a.id) {
+                    related.push(a);
                 }
             }
         }
@@ -3242,7 +3673,7 @@ impl CatalogService {
         let mut raw_tracks = Vec::new();
         for (list, artist) in top_lists.into_iter().zip(sample.iter()) {
             for item in list {
-                let mut t = self.normalize_deezer_track(&item);
+                let mut t = self.normalize_any_track(&item);
                 if t.artist.is_empty() {
                     t.artist = artist.name.clone();
                     t.artist_id = artist.id;
@@ -3284,12 +3715,6 @@ impl CatalogService {
             .cloned()
             .collect();
 
-        let mood_genres: &[i64] = match mood {
-            "chill" => &[129, 98, 165, 85],
-            "energy" => &[106, 113, 116, 152],
-            _ => &[],
-        };
-
         let mut pool_ids: Vec<i64> = Vec::new();
         if mood == "familiar" && !seed_artists.is_empty() {
             pool_ids.extend(seed_artists.iter().take(8).map(|a| a.id));
@@ -3297,61 +3722,32 @@ impl CatalogService {
             let futs: Vec<_> = seed_artists
                 .iter()
                 .take(3)
-                .map(|sa| self.fetch_deezer(format!("/artist/{}/related?limit=6", sa.id)))
+                .map(|sa| self.fetch_artist_related_any(sa.id, 6))
                 .collect();
             let seed_set: HashSet<i64> = seed_artists.iter().map(|a| a.id).collect();
-            for res in futures_util::future::join_all(futs).await {
-                if let Ok(val) = res {
-                    if let Some(arr) = val.get("data").and_then(|v| v.as_array()) {
-                        for raw in arr {
-                            let aid = raw.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
-                            if aid > 0 && !seed_set.contains(&aid) && !disliked_artists.contains(&aid) {
-                                pool_ids.push(aid);
-                            }
-                        }
-                    }
-                }
-            }
-        } else if !mood_genres.is_empty() {
-            for &gid in mood_genres {
-                if let Some(&(_, list)) = RU_GENRE_ARTISTS.iter().find(|(id, _)| *id == gid) {
-                    for &(aid, _) in list.iter().take(4) {
-                        if !disliked_artists.contains(&aid) {
-                            pool_ids.push(aid);
-                        }
+            for list in futures_util::future::join_all(futs).await {
+                for a in list {
+                    if a.id > 0 && !seed_set.contains(&a.id) && !disliked_artists.contains(&a.id) {
+                        pool_ids.push(a.id);
                     }
                 }
             }
         } else {
             let futs: Vec<_> = seed_artists
                 .iter()
-                .take(2)
-                .map(|sa| self.fetch_deezer(format!("/artist/{}/related?limit=6", sa.id)))
+                .take(3)
+                .map(|sa| self.fetch_artist_related_any(sa.id, 6))
                 .collect();
             let mut rel_ids = Vec::new();
-            for res in futures_util::future::join_all(futs).await {
-                if let Ok(val) = res {
-                    if let Some(arr) = val.get("data").and_then(|v| v.as_array()) {
-                        for raw in arr {
-                            let aid = raw.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
-                            if aid > 0 && !disliked_artists.contains(&aid) {
-                                rel_ids.push(aid);
-                            }
-                        }
+            for list in futures_util::future::join_all(futs).await {
+                for a in list {
+                    if a.id > 0 && !disliked_artists.contains(&a.id) {
+                        rel_ids.push(a.id);
                     }
                 }
             }
             pool_ids.extend(seed_artists.iter().take(4).map(|a| a.id));
-            pool_ids.extend(rel_ids.into_iter().take(5));
-            for &(gid, take_n) in &[(116, 3usize), (132, 3), (152, 2), (85, 2)] {
-                if let Some(&(_, list)) = RU_GENRE_ARTISTS.iter().find(|(id, _)| *id == gid) {
-                    for &(aid, _) in list.iter().take(take_n) {
-                        if !disliked_artists.contains(&aid) {
-                            pool_ids.push(aid);
-                        }
-                    }
-                }
-            }
+            pool_ids.extend(rel_ids.into_iter().take(6));
         }
 
         let mut dedup_ids = Vec::new();
@@ -3373,9 +3769,10 @@ impl CatalogService {
                 self.fetch_artist_top_tracks(aid, 10)
                     .await
                     .iter()
-                    .map(|r| self.normalize_deezer_track(r))
+                    .map(|r| self.normalize_any_track(r))
                     .filter(|t| {
                         !t.id.is_empty()
+                            && t.release_tier.as_deref() != Some("unverified")
                             && !disliked_tracks_ref.contains(t.id.as_str())
                             && !disliked_artists_ref.contains(&t.artist_id)
                             && !exclude_ref.contains(t.id.as_str())
@@ -3402,6 +3799,157 @@ impl CatalogService {
         Ok(json!({ "mood": mood, "tracks": tracks }))
     }
 
+    async fn confirm_yandex_artist_exclusives(
+        &self,
+        ym_id: i64,
+        artist_name: &str,
+        ym_tracks: &[Track],
+        ym_albums: &[CatalogAlbum],
+    ) -> (Vec<Track>, Vec<Value>) {
+        let name = artist_name.trim();
+        if name.is_empty() || ym_tracks.is_empty() {
+            return (vec![], vec![]);
+        }
+        let ym_profile = ArtistIdentityProfile {
+            service: "yandex".into(),
+            native_id: ym_id.to_string(),
+            encoded_id: encode_ym_id(ym_id),
+            name: name.to_string(),
+            external_urls: vec![format!("https://music.yandex.ru/artist/{ym_id}")],
+            tracks: ym_tracks.to_vec(),
+            album_titles: ym_albums.iter().map(|a| a.title.clone()).collect(),
+        };
+
+        let mut exclusives: Vec<Track> = Vec::new();
+        let mut linked_sources: Vec<Value> = Vec::new();
+        let target_key = artist_key(name);
+
+        // Evaluate SoundCloud & YouTube Music candidates under a tight timeout so artist pages stay fast.
+        let sc_fut = tokio::time::timeout(Duration::from_millis(2600), async {
+            let users_val = soundcloud::search_users_catalog(&self.client, name, 4).await.ok()?;
+            let cand = users_val
+                .get("collection")
+                .and_then(|v| v.as_array())?
+                .iter()
+                .filter_map(catalog_providers::normalize_sc_artist)
+                .find(|a| artist_key(&a.name) == target_key)?;
+            let sc_raw_id = decode_sc_id(cand.id)?;
+            let (tracks_val, web_profiles) = tokio::join!(
+                soundcloud::fetch_user_tracks(&self.client, sc_raw_id, 30),
+                soundcloud::fetch_user_web_profiles(&self.client, sc_raw_id)
+            );
+            let sc_tracks: Vec<Track> = tracks_val
+                .ok()
+                .and_then(|v| v.get("collection").and_then(|c| c.as_array()).cloned())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(catalog_providers::normalize_sc_track)
+                        .filter(|t| t.release_tier.as_deref() != Some("unverified"))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut ext_urls = web_profiles;
+            if !cand.link.is_empty() {
+                ext_urls.push(cand.link.clone());
+            }
+            let sc_profile = ArtistIdentityProfile {
+                service: "soundcloud".into(),
+                native_id: sc_raw_id.to_string(),
+                encoded_id: cand.id,
+                name: cand.name.clone(),
+                external_urls: ext_urls,
+                tracks: sc_tracks.clone(),
+                album_titles: vec![],
+            };
+            let link = evaluate_artist_link(&ym_profile, &sc_profile)?;
+            Some((link, cand, sc_tracks))
+        });
+
+        let ytm_fut = tokio::time::timeout(Duration::from_millis(2600), async {
+            let res = catalog_providers::search_ytmusic(&self.client, self, name, "artists", 0).await;
+            let cand = res
+                .artists
+                .into_iter()
+                .find(|a| artist_key(&a.name) == target_key)?;
+            let bid = cand.native_id.clone()?;
+            let detail =
+                catalog_providers::fetch_ytmusic_artist(&self.client, self, &bid, cand.id)
+                    .await
+                    .ok()?;
+            let ytm_tracks: Vec<Track> = detail
+                .get("topTracks")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| serde_json::from_value::<Track>(v.clone()).ok())
+                        .filter(|t| t.release_tier.as_deref() != Some("unverified"))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let ytm_album_titles: Vec<String> = detail
+                .get("albums")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|a| a.get("title").and_then(Value::as_str).map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let ytm_profile = ArtistIdentityProfile {
+                service: "ytmusic".into(),
+                native_id: bid,
+                encoded_id: cand.id,
+                name: cand.name.clone(),
+                external_urls: vec![cand.link.clone()],
+                tracks: ytm_tracks.clone(),
+                album_titles: ytm_album_titles,
+            };
+            let link = evaluate_artist_link(&ym_profile, &ytm_profile)?;
+            Some((link, cand, ytm_tracks))
+        });
+
+        let (sc_confirmed, ytm_confirmed) = tokio::join!(sc_fut, ytm_fut);
+
+        for confirmed in [
+            sc_confirmed.ok().flatten(),
+            ytm_confirmed.ok().flatten(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let (link, cand, ext_tracks) = confirmed;
+            if let Some(ref db) = self.db {
+                db.save_identity_link(&link);
+            }
+            let evidence: Value =
+                serde_json::from_str(&link.evidence_json).unwrap_or_else(|_| json!([]));
+            linked_sources.push(json!({
+                "service": cand.source.clone().unwrap_or_default(),
+                "source_label": cand.source_label.clone().unwrap_or_default(),
+                "artist_id": cand.id,
+                "link": cand.link,
+                "confidence": link.confidence,
+                "evidence": evidence
+            }));
+            for t in ext_tracks {
+                let already_in_ym = ym_tracks
+                    .iter()
+                    .any(|yt| match_same_master(yt, &t).is_some());
+                let already_in_ex = exclusives
+                    .iter()
+                    .any(|et| match_same_master(et, &t).is_some());
+                if !already_in_ym && !already_in_ex {
+                    exclusives.push(t);
+                    if exclusives.len() >= 16 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        (exclusives, linked_sources)
+    }
+
     async fn get_yandex_artist_data(&self, ym_id: i64) -> Result<Value> {
         let (brief_res, tracks_res, albums_res) = tokio::join!(
             self.fetch_yandex(format!("/artists/{ym_id}/brief-info")),
@@ -3414,15 +3962,19 @@ impl CatalogService {
         let artist_raw = brief
             .pointer("/result/artist")
             .ok_or_else(|| anyhow!("Yandex artist missing"))?;
-        let normalized = self.normalize_yandex_artist(artist_raw);
+        let mut normalized = self.normalize_yandex_artist(artist_raw);
         if decode_ym_id(normalized.id) != Some(ym_id) {
             return Err(anyhow!("Yandex artist ID mismatch"));
         }
-        let mut artist = json!(normalized);
-        if let Some(count) = brief.pointer("/result/stats/lastMonthListeners")
-            .and_then(Value::as_u64).filter(|n| *n > 0) {
-            artist["monthly_listeners"] = json!(count);
+        if let Some(count) = brief
+            .pointer("/result/stats/lastMonthListeners")
+            .and_then(Value::as_u64)
+            .filter(|n| *n > 0)
+        {
+            normalized.monthly_listeners = Some(count);
+            normalized.monthly_listeners_source = Some("Яндекс Музыка".into());
         }
+        let artist = json!(normalized);
 
         let mut combined_tracks: Vec<Track> = Vec::new();
         if let Some(arr) = brief
@@ -3440,7 +3992,7 @@ impl CatalogService {
                 }
             }
         }
-        let tracks = deduplicate_tracks_smart(combined_tracks);
+        let tracks = collapse_same_master_tracks(deduplicate_tracks_smart(combined_tracks));
 
         let mut albums: Vec<CatalogAlbum> = Vec::new();
         let mut seen_alb_ids = HashSet::new();
@@ -3462,9 +4014,12 @@ impl CatalogService {
                 }
             }
         }
-
-        // Keep external releases separate until a cross-service identity is confirmed.
         albums.sort_by(|a, b| b.release_date.cmp(&a.release_date));
+
+        // Only add cross-service exclusive releases when artist identity is strictly confirmed by proof.
+        let (exclusive_tracks, linked_sources) = self
+            .confirm_yandex_artist_exclusives(ym_id, &normalized.name, &tracks, &albums)
+            .await;
 
         let related: Vec<CatalogArtist> = brief
             .pointer("/result/similarArtists")
@@ -3481,6 +4036,8 @@ impl CatalogService {
         Ok(json!({
             "artist": artist,
             "topTracks": tracks,
+            "exclusiveTracks": exclusive_tracks,
+            "linkedSources": linked_sources,
             "albums": albums,
             "related": related
         }))
@@ -3495,6 +4052,23 @@ impl CatalogService {
 
         if let Some(ym_id) = decode_ym_id(id) {
             return self.get_yandex_artist_data(ym_id).await;
+        }
+
+        if let Some(sc_id) = decode_sc_id(id) {
+            let val = catalog_providers::fetch_soundcloud_artist(&self.client, sc_id, id).await?;
+            if let (Some(ref db), Some(name)) = (&self.db, val.pointer("/artist/name").and_then(Value::as_str)) {
+                let link = val.pointer("/artist/link").and_then(Value::as_str).unwrap_or("");
+                db.upsert_entity_identity(&catalog_providers::sc_identity_entry(sc_id, name, link));
+            }
+            return Ok(val);
+        }
+
+        if is_ytm_id(id) {
+            let browse_id = self
+                .resolve_ytm_native_id("artist", id)
+                .ok_or_else(|| anyhow!("YouTube Music artist identity not cached locally"))?;
+            return catalog_providers::fetch_ytmusic_artist(&self.client, self, &browse_id, id)
+                .await;
         }
 
         if let Some(it_id) = decode_itunes_id(id) {
@@ -3512,6 +4086,13 @@ impl CatalogService {
                 nb_fan: 0,
                 nb_album: 0,
                 link: String::new(),
+                source: Some("itunes".into()),
+                source_label: Some("Apple Music".into()),
+                monthly_listeners: None,
+                monthly_listeners_label: None,
+                monthly_listeners_source: None,
+                verified: None,
+                native_id: Some(it_id.to_string()),
             };
             let mut albums = Vec::new();
             let mut tracks = Vec::new();
@@ -3543,106 +4124,13 @@ impl CatalogService {
             albums.sort_by(|a, b| b.release_date.cmp(&a.release_date));
             return Ok(json!({
                 "artist": artist,
-                "topTracks": deduplicate_tracks_smart(tracks),
+                "topTracks": collapse_same_master_tracks(deduplicate_tracks_smart(tracks)),
                 "albums": albums,
                 "related": []
             }));
         }
 
-        // Legacy Deezer artist ID -> fetch Deezer profile AND cross-lookup Yandex Music by exact name!
-        let artist_raw = self.fetch_deezer(&format!("/artist/{id}")).await?;
-        let mut artist = Self::normalize_deezer_artist(&artist_raw);
-        if !artist.name.is_empty() {
-            if let Some((ym_id, _, _)) = self.resolve_ym_artist_id(&artist.name).await {
-                if let Ok(mut ym_data) = self.get_yandex_artist_data(ym_id).await {
-                    // Keep the legacy ID on the artist header so followed_artists toggle matches
-                    if let Some(obj) = ym_data.get_mut("artist").and_then(|v| v.as_object_mut()) {
-                        obj.insert("id".into(), json!(artist.id));
-                        if artist.picture_url.is_empty() {
-                            if let Some(pic) = obj.get("picture_url").and_then(|v| v.as_str()) {
-                                artist.picture_url = pic.to_string();
-                            }
-                        } else {
-                            obj.insert("picture_url".into(), json!(artist.picture_url));
-                        }
-                    }
-                    return Ok(ym_data);
-                }
-            }
-        }
-
-        let (top_raw, albums_raw, related_raw, search_raw) = tokio::join!(
-            self.fetch_deezer(format!("/artist/{id}/top?limit=25")),
-            self.fetch_deezer(format!("/artist/{id}/albums?limit=100")),
-            self.fetch_deezer(format!("/artist/{id}/related?limit=10")),
-            self.fetch_deezer(format!(
-                "/search/track?q={}&limit=100",
-                urlencoding::encode(&artist.name)
-            ))
-        );
-
-        let top_tracks: Vec<Track> = top_raw
-            .ok()
-            .and_then(|v| v.get("data").and_then(|d| d.as_array()).cloned())
-            .map(|a| {
-                a.iter()
-                    .map(|r| {
-                        let mut t = self.normalize_deezer_track(r);
-                        if t.artist.is_empty() {
-                            t.artist = artist.name.clone();
-                            t.artist_id = artist.id;
-                        }
-                        t
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let mut albums: Vec<CatalogAlbum> = albums_raw
-            .ok()
-            .and_then(|v| v.get("data").and_then(|d| d.as_array()).cloned())
-            .map(|a| {
-                a.iter()
-                    .map(|r| {
-                        let mut al = Self::normalize_deezer_album(r);
-                        if al.artist.is_empty() {
-                            al.artist = artist.name.clone();
-                            al.artist_id = artist.id;
-                        }
-                        al
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        albums.sort_by(|a, b| b.release_date.cmp(&a.release_date));
-
-        let related: Vec<CatalogArtist> = related_raw
-            .ok()
-            .and_then(|v| v.get("data").and_then(|d| d.as_array()).cloned())
-            .map(|a| a.iter().map(Self::normalize_deezer_artist).collect())
-            .unwrap_or_default();
-
-        let found: Vec<Track> = search_raw
-            .ok()
-            .and_then(|v| v.get("data").and_then(|d| d.as_array()).cloned())
-            .map(|a| a.iter().map(|r| self.normalize_deezer_track(r)).collect())
-            .unwrap_or_default();
-
-        let belongs =
-            |t: &Track| t.artist_id == id || t.contributors.iter().any(|c| c.id == id);
-        let mut extra: Vec<Track> = found.into_iter().filter(|t| belongs(t)).collect();
-        extra.sort_by(|a, b| self.get_track_rank(b).cmp(&self.get_track_rank(a)));
-
-        let mut combined = top_tracks;
-        combined.extend(extra);
-        let tracks = unique_recordings(combined);
-
-        Ok(json!({
-            "artist": artist,
-            "topTracks": tracks,
-            "albums": albums,
-            "related": related
-        }))
+        Err(anyhow!("Доступны только данные из локальной медиатеки"))
     }
 
     pub async fn get_album(&self, album_id: &str) -> Result<Value> {
@@ -3689,6 +4177,14 @@ impl CatalogService {
             return Ok(json!({ "album": album, "tracks": tracks }));
         }
 
+        if is_ytm_id(id) {
+            let browse_id = self
+                .resolve_ytm_native_id("album", id)
+                .ok_or_else(|| anyhow!("YouTube Music album identity not cached locally"))?;
+            return catalog_providers::fetch_ytmusic_album(&self.client, self, &browse_id, id)
+                .await;
+        }
+
         if let Some(it_id) = decode_itunes_id(id) {
             let val = self
                 .fetch_itunes(format!("/lookup?id={it_id}&entity=song&limit=200"))
@@ -3716,73 +4212,7 @@ impl CatalogService {
             return Ok(json!({ "album": album, "tracks": tracks }));
         }
 
-        let raw = self.fetch_deezer(&format!("/album/{id}")).await?;
-        let album = Self::normalize_deezer_album(&raw);
-        let mut tracks: Vec<Track> = raw
-            .pointer("/tracks/data")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .enumerate()
-                    .map(|(idx, item)| {
-                        let mut t = self.normalize_deezer_track(item);
-                        if t.album_id <= 0 {
-                            t.album_id = album.id;
-                        }
-                        if t.album.is_empty() {
-                            t.album = album.title.clone();
-                        }
-                        if t.cover_url.is_empty() {
-                            t.cover_url = album.cover_url.clone();
-                        }
-                        if t.artist.is_empty() {
-                            t.artist = album.artist.clone();
-                            t.artist_id = album.artist_id;
-                        }
-                        if t.disc_number.is_none() {
-                            t.disc_number = Some(1);
-                        }
-                        if t.track_position.is_none() {
-                            t.track_position = Some((idx + 1) as i64);
-                        }
-                        t
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        // Follow pagination on large Deezer albums/compilations
-        if raw.pointer("/tracks/next").and_then(|v| v.as_str()).is_some() {
-            let mut idx = tracks.len();
-            while idx < 500 {
-                let Ok(page) = self
-                    .fetch_deezer(format!("/album/{id}/tracks?limit=100&index={idx}"))
-                    .await
-                else {
-                    break;
-                };
-                let Some(arr) = page.get("data").and_then(|v| v.as_array()) else {
-                    break;
-                };
-                if arr.is_empty() {
-                    break;
-                }
-                for item in arr {
-                    let mut t = self.normalize_deezer_track(item);
-                    t.album_id = album.id;
-                    t.album = album.title.clone();
-                    if t.cover_url.is_empty() {
-                        t.cover_url = album.cover_url.clone();
-                    }
-                    t.track_position.get_or_insert((tracks.len() + 1) as i64);
-                    tracks.push(t);
-                }
-                idx += arr.len();
-                if page.get("next").and_then(|v| v.as_str()).is_none() {
-                    break;
-                }
-            }
-        }
-        Ok(json!({ "album": album, "tracks": tracks }))
+        Err(anyhow!("Доступны только данные из локальной медиатеки"))
     }
 
     pub async fn get_track(&self, raw_id: &str) -> Result<Track> {
@@ -3811,6 +4241,19 @@ impl CatalogService {
                 .pointer("/results/0")
                 .ok_or_else(|| anyhow!("iTunes track not found"))?;
             return Ok(self.normalize_itunes_track(raw));
+        }
+        if let Some(rest) = trimmed.strip_prefix("yt:") {
+            return catalog_providers::fetch_ytmusic_track(&self.client, rest).await;
+        }
+        if let Some(rest) = trimmed.strip_prefix("sc:") {
+            let num: i64 = rest
+                .parse()
+                .ok()
+                .filter(|&n| n > 0)
+                .ok_or_else(|| anyhow!("Invalid SoundCloud track id"))?;
+            let raw = soundcloud::fetch_track_by_id(&self.client, num).await?;
+            return catalog_providers::normalize_sc_track(&raw)
+                .ok_or_else(|| anyhow!("SoundCloud track not found"));
         }
         let clean = trimmed.strip_prefix("dz:").unwrap_or(trimmed);
         let num: i64 = clean

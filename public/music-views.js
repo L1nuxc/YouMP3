@@ -7,6 +7,7 @@ import { createQuickSearchPalette } from './quick-search.js';
 import { WaveVisualizer } from './ym-wave.js';
 import { openArtistPicker } from './artist-picker.js';
 import { openExternalImportModal } from './external-import.js';
+import { openCoverViewer } from './cover-viewer.js';
 
 function esc(value) {
   return String(value ?? '')
@@ -84,6 +85,7 @@ export function createMusicPlatformController({
   onModeChanged,
   onLikesChanged,
   onLyricsOffsetsSynced,
+  onOpenOriginal,
 }) {
   const state = {
     mode: 'listener',
@@ -985,6 +987,92 @@ export function createMusicPlatformController({
     hour: '2-digit',
     minute: '2-digit',
   });
+
+  function activeCatalogSourcesParam() {
+    try {
+      const raw = (localStorage.getItem('catalog-sources') || '').trim();
+      if (!raw) return '';
+      const all = ['yandex', 'ytmusic', 'itunes', 'soundcloud'];
+      if (raw.startsWith('{')) {
+        const parsed = JSON.parse(raw);
+        const enabled = all.filter((k) => parsed[k] !== false);
+        return enabled.length && enabled.length < all.length ? enabled.join(',') : '';
+      }
+      const enabled = raw
+        .split(',')
+        .map((s) => s.trim().toLowerCase())
+        .filter((k) => all.includes(k));
+      return enabled.length && enabled.length < all.length ? [...new Set(enabled)].join(',') : '';
+    } catch {
+      return '';
+    }
+  }
+
+  function sourceShortLabel(source, explicitLabel = '') {
+    switch (String(source || '').toLowerCase()) {
+      case 'yandex':
+        return 'Яндекс';
+      case 'youtube':
+      case 'ytmusic':
+        return 'YT Music';
+      case 'itunes':
+      case 'apple':
+        return 'Apple Music';
+      case 'soundcloud':
+        return 'SoundCloud';
+      case 'deezer':
+        return 'Deezer';
+      default:
+        return explicitLabel || '';
+    }
+  }
+
+  function getPlaylistCoverViewerSpec(playlist) {
+    if (!playlist) return null;
+    if (playlist.cover_url) {
+      return {
+        src: playlist.cover_url,
+        previewSrc: artworkSize(playlist.cover_url, 250),
+      };
+    }
+    const covers = [];
+    const seen = new Set();
+    for (const t of playlist.tracks || []) {
+      if (t?.cover_url && !seen.has(t.cover_url)) {
+        seen.add(t.cover_url);
+        covers.push(t.cover_url);
+        if (covers.length === 4) break;
+      }
+    }
+    if (covers.length >= 4) return { collage: covers };
+    if (covers[0]) return { src: covers[0], previewSrc: artworkSize(covers[0], 250) };
+    return null;
+  }
+
+  function bindDetailCoverTrigger(coverEl, spec) {
+    if (!coverEl || !spec || (!spec.src && !(spec.collage && spec.collage.length))) return;
+    coverEl.classList.add('is-zoomable');
+    coverEl.setAttribute('role', 'button');
+    coverEl.setAttribute('tabindex', '0');
+    coverEl.setAttribute('aria-label', 'Открыть обложку на весь экран');
+    coverEl.title = 'Открыть обложку';
+    if (!coverEl.querySelector('.detail-cover-zoom-hint')) {
+      coverEl.insertAdjacentHTML(
+        'beforeend',
+        `<span class="detail-cover-zoom-hint" aria-hidden="true">${iconMarkup('maximize-2')}</span>`,
+      );
+    }
+    const triggerOpen = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      openCoverViewer({ ...spec, triggerEl: coverEl });
+    };
+    coverEl.addEventListener('click', triggerOpen);
+    coverEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') triggerOpen(e);
+    });
+  }
+
   function renderTrackRow(
     track,
     index,
@@ -994,6 +1082,11 @@ export function createMusicPlatformController({
     const liked = isTrackLiked(track);
     const storageState = getTrackStorageState(track);
     const missingFile = track.source === 'local' && storageState === 'library';
+    const unplayable = track.playable === false;
+    const playDisabled = missingFile || unplayable;
+    const playDisabledTitle = missingFile
+      ? 'Файл недоступен на этом устройстве'
+      : 'Проигрывание недоступно в приложении — откройте оригинал';
     const playing = engine.current?.id === track.id;
     const cover = track.cover_url
       ? `<img src="${esc(artworkSize(track.cover_url, 56))}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" />`
@@ -1014,20 +1107,42 @@ export function createMusicPlatformController({
         : storageState === 'cached'
           ? '<span class="offline-dot is-cached" title="Во временном кеше"></span>'
           : '';
+    const versionBadge = track.version_tag
+      ? `<span class="track-version-tag">${esc(track.version_tag)}</span>`
+      : '';
+    const altSources = Array.isArray(track.alternate_sources) ? track.alternate_sources : [];
+    const srcShort = sourceShortLabel(track.source, track.source_label);
+    const sourceChip =
+      altSources.length > 1
+        ? `<button type="button" class="track-source-chip is-multi" data-open-alt-sources="${esc(track.id)}" title="Доступно в ${altSources.length} источниках — выберите нужный">${esc(srcShort || 'Источник')} +${altSources.length - 1}</button>`
+        : srcShort && !['yandex', 'local', 'deezer', 'unknown'].includes(String(track.source || '').toLowerCase())
+          ? `<span class="track-source-chip">${esc(srcShort)}</span>`
+          : '';
+    const unverifiedMeta =
+      track.release_tier === 'unverified'
+        ? [
+            track.uploader ? `Загрузил: ${esc(track.uploader)}` : '',
+            track.source_label ? esc(track.source_label) : '',
+          ]
+            .filter(Boolean)
+            .join(' · ')
+        : '';
 
-    return `<div class="music-track-row${compact ? ' compact' : ''}${playing ? ' is-playing' : ''}" data-track-id="${esc(track.id)}" draggable="true">
+    return `<div class="music-track-row${compact ? ' compact' : ''}${playing ? ' is-playing' : ''}${unplayable ? ' is-unplayable' : ''}" data-track-id="${esc(track.id)}" draggable="true">
       ${compact ? '' : `<span class="music-track-num">${index + 1}</span>`}
-      <button type="button" class="music-track-cover" data-play-track="${esc(track.id)}" ${missingFile ? 'disabled title="Файл недоступен на этом устройстве"' : ''} aria-label="Слушать ${esc(track.title)}">
+      <button type="button" class="music-track-cover" data-play-track="${esc(track.id)}" ${playDisabled ? `disabled title="${esc(playDisabledTitle)}"` : ''} aria-label="Слушать ${esc(track.title)}">
         ${cover}
-        <span class="cover-overlay">${iconMarkup('play')}</span>
+        <span class="cover-overlay">${iconMarkup(unplayable ? 'circle-alert' : 'play')}</span>
       </button>
       <div class="music-track-main">
         <div class="music-track-title">
-          <button type="button" data-play-track="${esc(track.id)}" ${missingFile ? 'disabled title="Файл недоступен на этом устройстве"' : ''}>${esc(track.title)}</button>
+          <button type="button" data-play-track="${esc(track.id)}" ${playDisabled ? `disabled title="${esc(playDisabledTitle)}"` : ''}>${esc(track.title)}</button>
+          ${versionBadge}
           ${track.is_explicit ? '<span class="explicit-tag" title="Explicit">E</span>' : ''}
+          ${sourceChip}
           ${storageDot}
         </div>
-        <div class="music-track-sub">${missingFile ? 'Нет файла на этом ПК · ' : ''}${artistHtml}</div>
+        <div class="music-track-sub">${missingFile ? 'Нет файла на этом ПК · ' : ''}${artistHtml}${unverifiedMeta ? ` <span class="track-unverified-meta">· ${unverifiedMeta}</span>` : ''}</div>
       </div>
       ${
         compact
@@ -1040,6 +1155,11 @@ export function createMusicPlatformController({
       }
       <span class="music-track-dur">${fmtDur(track.duration_sec)}</span>
       <div class="music-track-actions">
+        ${
+          unplayable && track.source_url
+            ? `<button type="button" class="music-row-btn" data-open-original="${esc(track.id)}" aria-label="Открыть исходную страницу" title="Открыть исходную страницу">${iconMarkup('arrow-up-right')}</button>`
+            : ''
+        }
         <button type="button" class="music-row-btn${liked ? ' liked' : ''}" data-like-id="${esc(track.id)}" aria-label="${liked ? 'Убрать из любимого' : 'В любимое'}" aria-pressed="${liked}" title="${liked ? 'Убрать из любимого' : 'В любимое'}">${iconMarkup('heart')}</button>
         <button type="button" class="music-row-btn${inAnyCollection ? ' in-playlist' : ''}" data-add-playlist="${esc(track.id)}" data-glyph="${addGlyph}" aria-label="Сохранить трек" title="${esc(addTitle)}">${iconMarkup(addGlyph)}</button>
         ${
@@ -1126,6 +1246,20 @@ export function createMusicPlatformController({
         catalogRoot.querySelector('[data-catalog-type="' + more.dataset.resultsTab + '"]')?.click();
         return;
       }
+      const altBtn = event.target.closest('[data-open-alt-sources]');
+      if (altBtn) {
+        event.stopPropagation();
+        const track = trackRegistry.get(altBtn.dataset.openAltSources);
+        if (track) openAlternateSourcesPanel(track, altBtn);
+        return;
+      }
+      const origBtn = event.target.closest('[data-open-original]');
+      if (origBtn) {
+        event.stopPropagation();
+        const track = trackRegistry.get(origBtn.dataset.openOriginal);
+        if (track) onOpenOriginal?.(track);
+        return;
+      }
       // A checkbox click must not fall through to the row's playback shortcut.
       if (event.target.closest('input,select,textarea')) return;
       const playBtn =
@@ -1135,6 +1269,14 @@ export function createMusicPlatformController({
       if (playBtn) {
         event.stopPropagation();
         const track = trackRegistry.get(playBtn.dataset.playTrack);
+        if (track?.playable === false) {
+          onToast?.(
+            track.source_url
+              ? 'Проигрывание недоступно в приложении — откройте оригинал по кнопке справа'
+              : 'Проигрывание этой записи сейчас недоступно',
+          );
+          return;
+        }
         if (track && track.id === engine.current?.id) engine.toggle();
         else if (track) {
           if (state.offlineMode) {
@@ -1308,8 +1450,9 @@ export function createMusicPlatformController({
       if (body) body.innerHTML = `<div class="music-empty-box"><p>Ищем «${esc(q)}»…</p></div>`;
     }
     try {
+      const srcParam = activeCatalogSourcesParam();
       const res = await fetch(
-        `/api/catalog/search?q=${encodeURIComponent(q)}&type=${encodeURIComponent(state.catalogType)}&record=${record ? '1' : '0'}`,
+        `/api/catalog/search?q=${encodeURIComponent(q)}&type=${encodeURIComponent(state.catalogType)}&record=${record ? '1' : '0'}${srcParam ? '&sources=' + encodeURIComponent(srcParam) : ''}`,
         { signal, headers: { 'X-YouMP3-Mode': state.mode } },
       );
       if (!res.ok) throw new Error('Не удалось выполнить поиск');
@@ -1317,6 +1460,7 @@ export function createMusicPlatformController({
       if (signal.aborted) return;
       state.searchData = data;
       registerTracks(data.tracks || []);
+      registerTracks(data.unverifiedTracks || []);
       // Immediately pre-warm Top-2 search results into RAM ring buffer
       const topTwo = [];
       if (data.topResult?.kind === 'track' && data.topResult.item) {
@@ -1409,17 +1553,27 @@ export function createMusicPlatformController({
   }
 
   function renderArtistCard(artist) {
+    const srcTag =
+      artist.source && !['yandex', 'deezer', 'local', 'unknown'].includes(String(artist.source).toLowerCase())
+        ? sourceShortLabel(artist.source, artist.source_label)
+        : '';
     return `<div class="collection-tile is-artist"><button type="button" class="catalog-card is-artist" data-open-artist="${esc(artist.id)}">
       <span class="catalog-card-art">${artist.picture_url ? `<img src="${esc(artworkSize(artist.picture_url, 250))}" alt="" loading="lazy" referrerpolicy="no-referrer" />` : iconMarkup('circle-user-round')}</span>
       <strong>${esc(artist.name)}</strong>
+      ${srcTag ? `<span class="card-source-badge">${esc(srcTag)}</span>` : ''}
     </button>${quickPlay('artist', artist.id, artist.name)}</div>`;
   }
 
   function renderAlbumCard(album) {
+    const srcTag =
+      album.source && !['yandex', 'deezer', 'local', 'unknown'].includes(String(album.source).toLowerCase())
+        ? sourceShortLabel(album.source, album.source_label)
+        : '';
+    const subParts = [album.artist || album.release_date || 'Альбом', srcTag].filter(Boolean);
     return `<div class="collection-tile"><button type="button" class="catalog-card" data-open-album="${esc(album.id)}">
       <span class="catalog-card-art">${album.cover_url ? `<img src="${esc(artworkSize(album.cover_url, 250))}" alt="" loading="lazy" referrerpolicy="no-referrer" />` : iconMarkup('disc-3')}</span>
       <strong>${esc(album.title)}</strong>
-      <span>${esc(album.artist || album.release_date || 'Альбом')}</span>
+      <span>${esc(subParts.join(' · '))}</span>
     </button>${quickPlay('album', album.id, album.title)}</div>`;
   }
 
@@ -2246,10 +2400,11 @@ export function createMusicPlatformController({
     const d = state.searchData;
     if (!d) return;
     const tracks = d.tracks || [];
+    const unverified = d.unverifiedTracks || [];
     const artists = d.artists || [];
     const albums = d.albums || [];
 
-    if (!tracks.length && !artists.length && !albums.length) {
+    if (!tracks.length && !unverified.length && !artists.length && !albums.length) {
       if (catalogRoot.querySelector('#device-matches')) {
         body.replaceChildren();
         return;
@@ -2258,27 +2413,46 @@ export function createMusicPlatformController({
       return;
     }
 
+    const unverifiedSectionHtml =
+      unverified.length && ['all', 'tracks'].includes(state.catalogType)
+        ? `<section class="unverified-search-section" id="catalog-unverified-section">
+            <div class="music-section-head">
+              <h2>Загрузки пользователей и непроверенные записи <span class="track-total">${unverified.length}</span></h2>
+            </div>
+            <p class="hint unverified-section-hint">Показываются отдельно от официального каталога с указанием источника и автора загрузки.</p>
+            <div class="music-track-list" id="catalog-unverified-list">${unverified
+              .map((t, i) => renderTrackRow(t, i))
+              .join('')}</div>
+          </section>`
+        : '';
+
     let html = '';
     if (state.catalogType === 'all') {
       const top4 = tracks.slice(0, 4);
-      html += `<div class="search-hero-grid">
-        <div>
-          <div class="music-section-head"><h2>Лучший результат</h2></div>
-          ${renderTopResultCard(d.topResult || (tracks[0] ? { kind: 'track', item: tracks[0] } : null))}
-        </div>
-        <div>
-          <div class="music-section-head"><h2>Треки</h2>${resultLink('tracks', 'Все треки')}</div>
-          <div class="music-track-list">${top4.map((t, i) => renderTrackRow(t, i, { compact: true })).join('')}</div>
-        </div>
-      </div>`;
+      if (d.topResult || top4.length) {
+        html += `<div class="search-hero-grid">
+          <div>
+            <div class="music-section-head"><h2>Лучший результат</h2></div>
+            ${renderTopResultCard(d.topResult || (tracks[0] ? { kind: 'track', item: tracks[0] } : null))}
+          </div>
+          <div>
+            <div class="music-section-head"><h2>Треки</h2>${resultLink('tracks', 'Все треки')}</div>
+            <div class="music-track-list">${top4.map((t, i) => renderTrackRow(t, i, { compact: true })).join('')}</div>
+          </div>
+        </div>`;
+      }
       if (artists.length) {
         html += `<div><div class="music-section-head"><h2>Артисты</h2>${resultLink('artists', 'Показать всех')}</div><div class="music-rail">${artists.map(renderArtistCard).join('')}</div></div>`;
       }
       if (albums.length) {
         html += `<div><div class="music-section-head"><h2>Альбомы</h2>${resultLink('albums', 'Все альбомы')}</div><div class="music-rail">${albums.map(renderAlbumCard).join('')}</div></div>`;
       }
+      html += unverifiedSectionHtml;
     } else if (state.catalogType === 'tracks') {
-      html = `<div class="music-track-list">${tracks.map((t, i) => renderTrackRow(t, i)).join('')}</div>`;
+      html =
+        (tracks.length
+          ? `<div class="music-track-list" id="catalog-official-list">${tracks.map((t, i) => renderTrackRow(t, i)).join('')}</div>`
+          : '') + unverifiedSectionHtml;
     } else if (state.catalogType === 'artists') {
       html = `<div class="music-grid">${artists.map(renderArtistCard).join('')}</div>`;
     } else if (state.catalogType === 'albums') {
@@ -2296,7 +2470,9 @@ export function createMusicPlatformController({
       void runCatalogSearch(input.value);
     });
     wireTrackContainer(body, tracks);
-    if (state.catalogType === 'tracks' && tracks.length) continueTracks(body, d);
+    const unverifiedBox = body.querySelector('#catalog-unverified-list');
+    if (unverifiedBox && unverified.length) wireTrackContainer(unverifiedBox, unverified);
+    if (state.catalogType === 'tracks' && (tracks.length || unverified.length)) continueTracks(body, d);
   }
 
   function resultLink(type, label) {
@@ -2304,13 +2480,15 @@ export function createMusicPlatformController({
   }
 
   function continueTracks(body, data) {
-    const list = body.querySelector('.music-track-list');
+    const list = body.querySelector('#catalog-official-list') || body.querySelector('.music-track-list');
     const signal = searchAbort?.signal;
     const more = document.createElement('button');
     more.type = 'button';
     more.className = 'more-tracks';
     more.textContent = 'Показать ещё';
-    body.append(more);
+    const unverifiedSec = body.querySelector('#catalog-unverified-section');
+    if (unverifiedSec) unverifiedSec.before(more);
+    else body.append(more);
     const query = data.correctedQuery || state.query;
     const mode = state.mode;
     const active = () =>
@@ -2329,22 +2507,51 @@ export function createMusicPlatformController({
       more.textContent = 'Загрузка…';
       const index = data.nextIndex ?? 25;
       try {
+        const srcParam = activeCatalogSourcesParam();
         const result = await fetch(
           '/api/catalog/search?type=tracks&record=0&index=' +
             index +
             '&q=' +
-            encodeURIComponent(query),
+            encodeURIComponent(query) +
+            (srcParam ? '&sources=' + encodeURIComponent(srcParam) : ''),
           { signal, headers: { 'X-YouMP3-Mode': mode } },
         );
         if (!result.ok) throw new Error();
         const page = await result.json();
         if (!active()) return;
-        const ids = new Set(data.tracks.map((t) => t.id));
-        for (const track of page.tracks) {
-          if (!track.id || ids.has(track.id)) continue;
-          ids.add(track.id);
-          list.insertAdjacentHTML('beforeend', renderTrackRow(track, data.tracks.length));
-          data.tracks.push(track);
+        const ids = new Set((data.tracks || []).map((t) => t.id));
+        if (list) {
+          for (const track of page.tracks || []) {
+            if (!track.id || ids.has(track.id)) continue;
+            ids.add(track.id);
+            list.insertAdjacentHTML('beforeend', renderTrackRow(track, data.tracks.length));
+            data.tracks.push(track);
+          }
+        }
+        if (Array.isArray(page.unverifiedTracks) && page.unverifiedTracks.length) {
+          data.unverifiedTracks = data.unverifiedTracks || [];
+          const uIds = new Set(data.unverifiedTracks.map((t) => t.id));
+          let uList = body.querySelector('#catalog-unverified-list');
+          for (const track of page.unverifiedTracks) {
+            if (!track.id || uIds.has(track.id)) continue;
+            uIds.add(track.id);
+            if (!uList) {
+              body.insertAdjacentHTML(
+                'beforeend',
+                `<section class="unverified-search-section" id="catalog-unverified-section">
+                  <div class="music-section-head"><h2>Загрузки пользователей и непроверенные записи <span class="track-total">0</span></h2></div>
+                  <p class="hint unverified-section-hint">Показываются отдельно от официального каталога с указанием источника и автора загрузки.</p>
+                  <div class="music-track-list" id="catalog-unverified-list"></div>
+                </section>`,
+              );
+              uList = body.querySelector('#catalog-unverified-list');
+            }
+            uList.insertAdjacentHTML('beforeend', renderTrackRow(track, data.unverifiedTracks.length));
+            data.unverifiedTracks.push(track);
+          }
+          const uTotal = body.querySelector('#catalog-unverified-section .track-total');
+          if (uTotal) uTotal.textContent = String(data.unverifiedTracks.length);
+          if (uList) wireTrackContainer(uList, data.unverifiedTracks);
         }
         data.nextIndex = page.nextIndex > index ? page.nextIndex : null;
         if (data.nextIndex === null) return more.remove();
@@ -2445,12 +2652,15 @@ export function createMusicPlatformController({
         id: artistId,
         data: {
           ...data.artist,
-          topTracks: data.topTracks,
-          albums: data.albums,
-          related: data.related,
+          topTracks: data.topTracks || [],
+          exclusiveTracks: data.exclusiveTracks || [],
+          linkedSources: data.linkedSources || [],
+          albums: data.albums || [],
+          related: data.related || [],
         },
       };
       registerTracks(data.topTracks || []);
+      registerTracks(data.exclusiveTracks || []);
       renderDetail();
     } catch (err) {
       if (state.detail?.kind === 'artist' && state.detail.id === artistId)
@@ -2970,11 +3180,25 @@ export function createMusicPlatformController({
         (a) => Number(a.artist_id) === Number(data.id),
       );
       const tracks = data.topTracks || [];
+      const exclusiveTracks = data.exclusiveTracks || [];
       const topFive = tracks.slice(0, 5);
-      const sourceName = Number(data.id) >= 20000000000000 ? 'Apple Music'
-        : Number(data.id) >= 10000000000000 ? 'Яндекс Музыка' : '';
-      const audience = Number.isSafeInteger(data.monthly_listeners) && data.monthly_listeners > 0
-        ? 'Слушателей за месяц — ' + data.monthly_listeners.toLocaleString('ru-RU') : '';
+      const idNum = Number(data.id);
+      const derivedSource =
+        idNum >= 40000000000000
+          ? 'YouTube Music'
+          : idNum >= 30000000000000
+            ? 'SoundCloud'
+            : idNum >= 20000000000000
+              ? 'Apple Music'
+              : idNum >= 10000000000000
+                ? 'Яндекс Музыка'
+                : '';
+      const sourceName = data.monthly_listeners_source || data.source_label || derivedSource;
+      const audience = data.monthly_listeners_label
+        ? data.monthly_listeners_label
+        : Number.isSafeInteger(data.monthly_listeners) && data.monthly_listeners > 0
+          ? 'Слушателей за месяц — ' + data.monthly_listeners.toLocaleString('ru-RU')
+          : '';
       const subtitle = [sourceName, audience].filter(Boolean).join(' · ');
       const canOpenAll = tracks.length > 5 || (data.albums?.length || 0) > 0;
       detailRoot.innerHTML = `<div class="detail-back-bar"><button type="button" class="detail-back-btn" id="detail-back">${iconMarkup('chevron-left')}Назад</button></div>
@@ -2992,9 +3216,26 @@ export function createMusicPlatformController({
           </div>
         </div>
         ${tracks.length ? `<div class="music-section-head"><h2>Популярные треки <span class="track-total">${tracks.length}</span></h2>${canOpenAll ? '<button type="button" class="pill-chip" id="artist-more">Все треки</button>' : ''}</div><div class="music-track-list" id="detail-tracks">${topFive.map((t, i) => renderTrackRow(t, i)).join('')}</div>` : '<p class="hint">Треки не найдены. Проверьте релизы ниже.</p>'}
+        ${
+          exclusiveTracks.length
+            ? `<div style="margin-top:24px">
+                <div class="music-section-head"><h2>Редкие и эксклюзивные записи <span class="track-total">${exclusiveTracks.length}</span></h2></div>
+                <p class="hint unverified-section-hint">Подтверждённые публикации артиста на других площадках.</p>
+                <div class="music-track-list" id="detail-exclusive-tracks">${exclusiveTracks.map((t, i) => renderTrackRow(t, i)).join('')}</div>
+              </div>`
+            : ''
+        }
         ${data.albums?.length ? `<div style="margin-top:24px"><div class="music-section-head"><h2>Дискография</h2></div><div class="music-rail">${data.albums.map(renderAlbumCard).join('')}</div></div>` : ''}
         ${data.related?.length ? `<div style="margin-top:24px"><div class="music-section-head"><h2>Похожие исполнители</h2></div><div class="music-rail">${data.related.map(renderArtistCard).join('')}</div></div>` : ''}`;
 
+      if (data.picture_url) {
+        bindDetailCoverTrigger(detailRoot.querySelector('.detail-cover'), {
+          src: data.picture_url,
+          previewSrc: artworkSize(data.picture_url, 250),
+          title: data.name,
+          subtitle: subtitle || 'Исполнитель',
+        });
+      }
       const playAll = detailRoot.querySelector('#detail-play-all');
       playAll.disabled = !tracks.length;
       detailRoot.querySelector('#artist-more')?.addEventListener('click', () => {
@@ -3037,6 +3278,8 @@ export function createMusicPlatformController({
         }
       });
       wireTrackContainer(detailRoot, tracks);
+      const exclBox = detailRoot.querySelector('#detail-exclusive-tracks');
+      if (exclBox && exclusiveTracks.length) wireTrackContainer(exclBox, exclusiveTracks);
       return;
     }
 
@@ -3080,6 +3323,14 @@ export function createMusicPlatformController({
         ${hasReleases ? `<button type="button" class="pill-chip release-tracks" id="release-tracks"${data.loadingReleases ? ' disabled' : ''}>${data.loadingReleases ? 'Ищем треки в релизах…' : 'Загрузить ещё из релизов'}</button>` : ''}`;
 
       detailRoot.querySelector('#detail-back')?.addEventListener('click', backFromDetail);
+      if (data.picture_url) {
+        bindDetailCoverTrigger(detailRoot.querySelector('.detail-cover'), {
+          src: data.picture_url,
+          previewSrc: artworkSize(data.picture_url, 250),
+          title: data.name,
+          subtitle: 'Исполнитель',
+        });
+      }
       detailRoot.querySelector('#detail-play-all')?.addEventListener('click', () => {
         if (isCollectionLoaded(filtered)) {
           engine.toggle();
@@ -3135,6 +3386,16 @@ export function createMusicPlatformController({
         <div class="music-track-list">${tracks.map((t, i) => renderTrackRow(t, i)).join('')}</div>`;
 
       detailRoot.querySelector('#detail-back')?.addEventListener('click', backFromDetail);
+      if (data.cover_url) {
+        bindDetailCoverTrigger(detailRoot.querySelector('.detail-cover'), {
+          src: data.cover_url,
+          previewSrc: artworkSize(data.cover_url, 250),
+          title: data.title,
+          subtitle: [data.artist, data.release_date ? data.release_date.slice(0, 4) : '']
+            .filter(Boolean)
+            .join(' · '),
+        });
+      }
       detailRoot.querySelector('#detail-play-all')?.addEventListener('click', () => {
         if (isCollectionLoaded(tracks)) {
           engine.toggle();
@@ -3216,6 +3477,14 @@ export function createMusicPlatformController({
         <div class="music-track-list">${tracks.length ? tracks.map((t, i) => renderTrackRow(t, i)).join('') : `<div class="music-empty-box">${iconMarkup('music-2')}<h3>В подборке пока нет треков</h3></div>`}</div>`;
 
       detailRoot.querySelector('#detail-back')?.addEventListener('click', backFromDetail);
+      if (cover) {
+        bindDetailCoverTrigger(detailRoot.querySelector('.detail-cover'), {
+          src: cover,
+          previewSrc: artworkSize(cover, 250),
+          title: data.title,
+          subtitle: data.creator || 'Подборка',
+        });
+      }
       detailRoot.querySelector('#detail-play-all')?.addEventListener('click', () => {
         if (isCollectionLoaded(tracks)) {
           engine.toggle();
@@ -3355,6 +3624,14 @@ export function createMusicPlatformController({
           }
         </div>`;
 
+      const playlistCoverSpec = getPlaylistCoverViewerSpec(data);
+      if (playlistCoverSpec) {
+        bindDetailCoverTrigger(detailRoot.querySelector('.detail-cover'), {
+          ...playlistCoverSpec,
+          title: data.title,
+          subtitle: `Плейлист · ${pluralTracks(allTracks.length)}`,
+        });
+      }
       detailRoot.querySelector('#detail-back')?.addEventListener('click', () => {
         state.activePlaylistId = '';
         state.playlistSelectMode = false;
@@ -3447,6 +3724,7 @@ export function createMusicPlatformController({
           anchor,
           'playlist-more-menu',
           `<div class="action-list">
+            ${playlistCoverSpec ? `<button type="button" data-pl-act="open-cover">${iconMarkup('image')}<span>Открыть обложку</span></button>` : ''}
             <button type="button" data-pl-act="wave"${allTracks.length ? '' : ' disabled'}>${iconMarkup('sparkles')}<span>Моя волна по плейлисту</span></button>
             <button type="button" data-pl-act="play-next"${hasTracks ? '' : ' disabled'}>${iconMarkup('next')}<span>Играть следующим</span></button>
             <button type="button" data-pl-act="queue-end"${hasTracks ? '' : ' disabled'}>${iconMarkup('list-plus')}<span>Добавить в конец очереди</span></button>
@@ -3462,7 +3740,14 @@ export function createMusicPlatformController({
           if (!btn || btn.disabled) return;
           const act = btn.dataset.plAct;
           panel.hidePopover();
-          if (act === 'wave') {
+          if (act === 'open-cover' && playlistCoverSpec) {
+            openCoverViewer({
+              ...playlistCoverSpec,
+              title: data.title,
+              subtitle: `Плейлист · ${pluralTracks(allTracks.length)}`,
+              triggerEl: anchor,
+            });
+          } else if (act === 'wave') {
             void startPersonalWave({ seedPlaylistId: data.id, seedPlaylistTitle: data.title });
           } else if (act === 'play-next') {
             const added = engine.enqueueTracks?.(tracks, true) || 0;
@@ -4606,6 +4891,58 @@ export function createMusicPlatformController({
     }
   }
 
+  function openAlternateSourcesPanel(track, anchor) {
+    const alts = Array.isArray(track?.alternate_sources) ? track.alternate_sources : [];
+    if (!alts.length || !anchor?.isConnected) return;
+    const panel = showPanel(
+      anchor,
+      'source-switcher-panel',
+      `<header><h2>Источники записи</h2><button type="button" class="music-row-btn" data-dismiss aria-label="Закрыть">${iconMarkup('close')}</button></header>
+      <p>${esc(track.artist)} — ${esc(track.title)} · одна запись найдена на ${alts.length} площадках</p>
+      <div class="source-candidate-list">
+        ${alts
+          .map((src, idx) => {
+            const srcId = src.id || src.track_id || '';
+            const srcKind = src.source || src.service || '';
+            const isCurrent = srcId === track.id;
+            return `<button type="button" class="source-candidate-btn${isCurrent ? ' is-current-source' : ''}" data-alt-idx="${idx}">
+              <span class="source-candidate-info">
+                <strong>${esc(src.source_label || sourceShortLabel(srcKind))}${isCurrent ? ' · активный' : ''}</strong>
+                <small>${esc(src.title || track.title)}${src.duration_sec ? ' · ' + fmtDur(src.duration_sec) : ''}${src.playable === false ? ' · только оригинал' : ''}</small>
+              </span>
+              ${iconMarkup(src.playable === false ? 'arrow-up-right' : 'play')}
+            </button>`;
+          })
+          .join('')}
+      </div>`,
+    );
+    panel.querySelector('.source-candidate-list').onclick = (ev) => {
+      const btn = ev.target.closest('[data-alt-idx]');
+      if (!btn) return;
+      const picked = alts[Number(btn.dataset.altIdx)];
+      if (!picked) return;
+      panel.hidePopover();
+      if (picked.playable === false) {
+        if (picked.source_url) onOpenOriginal?.({ ...track, source_url: picked.source_url });
+        else onToast?.('Проигрывание в этом источнике недоступно');
+        return;
+      }
+      const pickedId = picked.id || picked.track_id || track.id;
+      const pickedSource = picked.source || picked.service || track.source;
+      const chosenTrack = {
+        ...track,
+        id: pickedId,
+        source: pickedSource,
+        source_label: picked.source_label || sourceShortLabel(pickedSource) || track.source_label,
+        source_url: picked.source_url || track.source_url,
+        duration_sec: picked.duration_sec || track.duration_sec,
+        playable: picked.playable !== false,
+      };
+      registerTracks([chosenTrack]);
+      onPlayTrack?.(chosenTrack, [chosenTrack]);
+    };
+  }
+
   async function openSourceSwitcher(track, anchor) {
     if (!track || track.source === 'local' || !anchor?.isConnected) return;
     const mode = state.mode;
@@ -4620,7 +4957,7 @@ export function createMusicPlatformController({
           .map((a) => a.name)
           .join(', '),
       )} — ${esc(track.title)} · ${fmtDur(track.duration_sec)}</p>
-      <p role="status">Ищем другие записи на YouTube Music…</p>
+      <p role="status">Ищем другие записи на YouTube Music и SoundCloud…</p>
       <div class="source-candidate-list"></div>`,
       () => controller.abort(),
     );
@@ -4643,12 +4980,13 @@ export function createMusicPlatformController({
       }
       status.textContent = 'Выберите версию, если сейчас звучит другая песня.';
       box.innerHTML = list
-        .map(
-          (c, idx) => `<button type="button" class="source-candidate-btn" data-cand="${idx}">
+        .map((c, idx) => {
+          const prov = c.provider === 'soundcloud' ? 'SoundCloud' : 'YouTube Music';
+          return `<button type="button" class="source-candidate-btn" data-cand="${idx}">
         ${c.thumbnail ? `<img src="${esc(c.thumbnail)}" alt="" referrerpolicy="no-referrer" />` : iconMarkup('disc-3')}
-        <span class="source-candidate-info"><strong>${esc(c.title)}</strong><small>${esc(c.artist || 'YouTube')} · ${fmtDur(c.duration_sec)}</small></span>
-      </button>`,
-        )
+        <span class="source-candidate-info"><strong>${esc(c.title)}</strong><small>${esc(prov)} · ${esc(c.artist || prov)} · ${fmtDur(c.duration_sec)}</small></span>
+      </button>`;
+        })
         .join('');
       box.onclick = async (event) => {
         const button = event.target.closest('[data-cand]');

@@ -1,3 +1,4 @@
+use crate::services::soundcloud;
 use anyhow::{anyhow, Result};
 use once_cell::sync::Lazy;
 use regex::Regex;
@@ -430,6 +431,104 @@ async fn parse_spotify_url(client: &Client, kind: &str, id: &str) -> Result<Exte
     })
 }
 
+fn sc_item_to_imported(item: &Value) -> Option<ImportedTrackLine> {
+    let title = item.get("title").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if title.is_empty() {
+        return None;
+    }
+    let artist = item
+        .pointer("/publisher_metadata/artist")
+        .and_then(|v| v.as_str())
+        .or_else(|| item.pointer("/user/username").and_then(|v| v.as_str()))
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    Some(ImportedTrackLine {
+        artist,
+        title: title.to_string(),
+    })
+}
+
+async fn parse_soundcloud_url(client: &Client, parsed: &Url) -> Result<ExternalImportResult> {
+    let resolved = soundcloud::resolve_public_url(client, parsed.as_str())
+        .await
+        .map_err(|_| {
+            anyhow!("Не удалось загрузить ссылку SoundCloud. Убедитесь, что трек, плейлист или профиль открыты.")
+        })?;
+    let kind = resolved.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+    let mut title = resolved
+        .get("title")
+        .or_else(|| resolved.get("username"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let mut tracks: Vec<ImportedTrackLine> = Vec::new();
+
+    match kind {
+        "track" => {
+            if let Some(line) = sc_item_to_imported(&resolved) {
+                tracks.push(line);
+            }
+        }
+        "playlist" => {
+            if let Some(arr) = resolved.get("tracks").and_then(|v| v.as_array()) {
+                let mut stub_ids = Vec::new();
+                for item in arr.iter().take(200) {
+                    if let Some(line) = sc_item_to_imported(item) {
+                        tracks.push(line);
+                    } else if let Some(id) = item.get("id").and_then(|v| v.as_i64()) {
+                        stub_ids.push(id);
+                    }
+                }
+                for chunk in stub_ids.chunks(50) {
+                    if let Ok(full_items) = soundcloud::fetch_tracks_by_ids(client, chunk).await {
+                        for item in full_items {
+                            if let Some(line) = sc_item_to_imported(&item) {
+                                tracks.push(line);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        "user" => {
+            if let Some(uid) = resolved.get("id").and_then(|v| v.as_i64()) {
+                if let Ok(list) = soundcloud::fetch_user_tracks(client, uid, 50).await {
+                    if let Some(arr) = list.get("collection").and_then(|v| v.as_array()) {
+                        for item in arr {
+                            if let Some(line) = sc_item_to_imported(item) {
+                                tracks.push(line);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ => {
+            return Err(anyhow!(
+                "Неподдерживаемая ссылка SoundCloud. Поддерживаются треки, плейлисты и профили артистов."
+            ));
+        }
+    }
+
+    if tracks.is_empty() {
+        return Err(anyhow!(
+            "По этой ссылке SoundCloud не найдено доступных публичных треков."
+        ));
+    }
+    if title.is_empty() {
+        title = "Импорт из SoundCloud".to_string();
+    }
+    let txt = format_tracks_as_txt(&tracks);
+    Ok(ExternalImportResult {
+        source: "soundcloud".to_string(),
+        title,
+        tracks,
+        txt,
+    })
+}
+
 pub async fn parse_external_import(
     client: &Client,
     url_raw: Option<&str>,
@@ -459,9 +558,13 @@ pub async fn parse_external_import(
                     )
                 })?;
                 parse_spotify_url(client, &caps[1].to_ascii_lowercase(), &caps[2]).await?
+            } else if host == "soundcloud.com"
+                || host.ends_with(".soundcloud.com")
+            {
+                parse_soundcloud_url(client, &parsed).await?
             } else {
                 return Err(anyhow!(
-                    "Поддерживаются ссылки Яндекс Музыки (music.yandex.*) и Spotify (open.spotify.com)."
+                    "Поддерживаются публичные ссылки Яндекс Музыки, Spotify и SoundCloud, а также списки TXT/CSV/M3U."
                 ));
             }
         }

@@ -1,5 +1,7 @@
 pub mod catalog;
+pub mod catalog_providers;
 pub mod firebase_sync;
+pub mod identity;
 pub mod import_external;
 pub mod jobs;
 pub mod lyrics;

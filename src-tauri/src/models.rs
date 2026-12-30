@@ -9,6 +9,26 @@ pub struct Contributor {
     pub name: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct AlternateSource {
+    pub id: String,
+    pub source: String,
+    #[serde(default)]
+    pub source_label: String,
+    #[serde(default)]
+    pub source_url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub video_id: String,
+    #[serde(default)]
+    pub duration_sec: f64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub uploader: String,
+    #[serde(default = "default_true")]
+    pub playable: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub isrc: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Track {
     pub id: String,
@@ -58,6 +78,67 @@ pub struct Track {
     pub last_played_at: Option<i64>,
     #[serde(default)]
     pub play_count: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uploader: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alternate_sources: Vec<AlternateSource>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct EntityIdentity {
+    pub entity_type: String,
+    pub service: String,
+    pub native_id: String,
+    #[serde(default)]
+    pub encoded_id: i64,
+    #[serde(default)]
+    pub track_id: String,
+    #[serde(default)]
+    pub canonical_id: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub source_url: String,
+    #[serde(default)]
+    pub extra_json: String,
+    #[serde(default)]
+    pub algo_version: String,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct IdentityLink {
+    pub entity_type: String,
+    pub left_key: String,
+    pub right_key: String,
+    pub canonical_id: String,
+    pub confidence: f64,
+    pub evidence_json: String,
+    pub algo_version: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct MigrationRunRecord {
+    pub run_id: String,
+    pub algo_version: String,
+    pub status: String,
+    pub backup_path: String,
+    pub report_json: String,
+    pub changes_json: String,
+    pub created_at: i64,
+    pub updated_at: i64,
 }
 
 fn default_source() -> String {

@@ -46,7 +46,7 @@ rules_version = '2';
 //     - albumId: int (optional, >= 0)
 //     - durationSec: number (optional, >= 0 and <= 864000)
 //     - coverUrl: string (optional, <= 2048 chars, empty or http(s) URL)
-//     - source: string (optional, enum: 'deezer'|'youtube'|'soundcloud'|'local')
+//     - source: string (optional, enum: 'deezer'|'yandex'|'itunes'|'youtube'|'soundcloud'|'local'|'unknown')
 //     - sourceUrl: string (optional, <= 2048 chars, empty or http(s) URL)
 //     - isFavorite: bool (required)
 //     - addedAt: int (optional, epoch ms)
@@ -307,7 +307,7 @@ service cloud.firestore {
              isValidOptionalUrl(data, 'coverUrl', 2048) &&
              (!('source' in data) ||
               (data.source is string &&
-               data.source in ['deezer', 'youtube', 'soundcloud', 'local'])) &&
+               data.source in ['deezer', 'yandex', 'itunes', 'youtube', 'soundcloud', 'local', 'unknown'])) &&
              isValidOptionalUrl(data, 'sourceUrl', 2048) &&
              data.isFavorite is bool &&
              isValidOptionalTimestampMs(data, 'addedAt') &&

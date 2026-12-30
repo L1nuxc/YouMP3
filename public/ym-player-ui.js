@@ -1,4 +1,5 @@
 import { iconMarkup } from './icons.js';
+import { isCoverViewerOpen, openCoverViewer } from './cover-viewer.js';
 import {
   animateDropdown,
   interfaceMotion,
@@ -197,6 +198,9 @@ function safeSourceUrl(track) {
 function originalLinkLabel(url) {
   try {
     const host = new URL(url).hostname.toLowerCase();
+    if (host.includes('music.yandex.')) return 'Открыть в Яндекс Музыке';
+    if (host.includes('music.apple.com')) return 'Открыть в Apple Music';
+    if (host === 'music.youtube.com') return 'Открыть в YouTube Music';
     if (host.includes('youtube.com') || host === 'youtu.be') return 'Открыть на YouTube';
     if (host.includes('soundcloud.com')) return 'Открыть на SoundCloud';
     if (host.includes('deezer.com')) return 'Открыть на Deezer';
@@ -1103,6 +1107,7 @@ export function createYaMusicPlayerUI({
     const liked = Boolean(callbacks.isLiked?.(t));
     const local = isLocalTrack(t);
     const sourceUrl = safeSourceUrl(t);
+    const coverSrc = getTrackCover(t);
 
     (dialogEl.open ? dialogEl : hostEl).append(songActions);
     songActionsTrigger = trigger;
@@ -1133,6 +1138,7 @@ export function createYaMusicPlayerUI({
         <button type="button" data-action="add-playlist-menu" data-id="${escapeHtml(id)}">${iconMarkup('list-plus')}Добавить в плейлист</button>
         ${t.artist_id && callbacks.onOpenArtist ? `<button type="button" data-action="artist" data-id="${escapeHtml(t.artist_id)}">${iconMarkup('circle-user-round')}К исполнителю</button>` : ''}
         ${t.album_id > 0 && callbacks.onOpenAlbum ? `<button type="button" data-action="album" data-id="${escapeHtml(t.album_id)}">${iconMarkup('disc-3')}К альбому</button>` : ''}
+        ${coverSrc ? `<button type="button" data-action="open-cover" data-id="${escapeHtml(id)}">${iconMarkup('image')}Открыть обложку</button>` : ''}
         ${!local && callbacks.onDownloadTrack ? `<button type="button" data-action="download-track" data-id="${escapeHtml(id)}">${iconMarkup('download')}Скачать MP3/FLAC</button>` : ''}
         ${!local && callbacks.onSwitchSource ? `<button type="button" data-action="switch-source" data-id="${escapeHtml(id)}">${iconMarkup('layers')}Сменить источник аудио</button>` : ''}
         ${local && callbacks.onDeleteLocal ? `<button type="button" class="danger-text" data-action="delete-local" data-id="${escapeHtml(id)}">${iconMarkup('trash-2')}Удалить из библиотеки</button>` : ''}
@@ -1421,19 +1427,15 @@ export function createYaMusicPlayerUI({
     return (paragraphs || (ann?.body ? `<p>${escapeHtml(ann.body)}</p>` : '')) + imgsHtml;
   }
 
-  function openGeniusImageLightbox(src) {
+  function openGeniusImageLightbox(src, triggerEl = null) {
     const clean = safeImage(src);
     if (!clean) return;
-    dialogEl.querySelector('.genius-lightbox')?.remove();
-    const box = document.createElement('div');
-    box.className = 'genius-lightbox';
-    box.innerHTML = `<button type="button" class="icon-button genius-lightbox-close" data-action="close-genius-lightbox" aria-label="Закрыть фото">${iconMarkup('x')}</button><img src="${escapeHtml(clean)}" alt="" referrerpolicy="no-referrer" />`;
-    box.addEventListener('click', (e) => {
-      if (e.target === box || e.target.closest('[data-action="close-genius-lightbox"]')) {
-        box.remove();
-      }
+    openCoverViewer({
+      src: clean,
+      title: 'Изображение из Genius',
+      subtitle: engine.current ? `${engine.current.title} — ${engine.current.artist}` : '',
+      triggerEl,
     });
-    dialogEl.append(box);
   }
 
   function openGeniusAnnotation(referentId) {
@@ -1847,6 +1849,11 @@ export function createYaMusicPlayerUI({
             <div class="expanded-cover-frame">
               <div class="expanded-cover-card">
                 <div class="expanded-cover-art">${imageMarkup(cover, '', 'expanded-cover', true)}</div>
+                ${
+                  cover
+                    ? `<button type="button" class="expanded-cover-zoom-btn" data-action="open-cover" data-id="${escapeHtml(id)}" aria-label="Открыть обложку на весь экран" data-tooltip="Открыть обложку">${iconMarkup('maximize-2')}</button>`
+                    : ''
+                }
                 <div class="expanded-metadata">
                   <h1>${
                     t.album_id > 0 && callbacks.onOpenAlbum
@@ -1918,6 +1925,37 @@ export function createYaMusicPlayerUI({
     const coverStage = dialogEl.querySelector('.expanded-cover-frame');
     mountCoverParallax(coverStage);
     disposeCoverRipple = mountCoverRipple(coverStage);
+    const coverArtEl = dialogEl.querySelector('.expanded-cover-art');
+    if (coverArtEl && cover) {
+      const openExpandedCover = (ev) => {
+        if (ev.target instanceof Element && ev.target.closest('.expanded-metadata, a, button')) {
+          return;
+        }
+        const cur = engine.current;
+        const curCover = getTrackCover(cur);
+        if (!curCover) return;
+        const artistsText = getTrackArtists(cur)
+          .map((a) => a.name)
+          .join(', ');
+        openCoverViewer({
+          src: curCover,
+          previewSrc: curCover,
+          title: cur?.title || 'Обложка',
+          subtitle: [artistsText, cur?.album].filter(Boolean).join(' · '),
+          triggerEl: dialogEl.querySelector('.expanded-cover-zoom-btn') || coverArtEl,
+        });
+      };
+      coverArtEl.addEventListener('dblclick', openExpandedCover);
+      coverArtEl.addEventListener('click', (ev) => {
+        // In compact/mobile show-lyrics header, the 44x44 cover thumbnail has no ripple, so single click opens cover.
+        if (
+          dialogEl.classList.contains('show-lyrics') &&
+          window.matchMedia('(max-width: 900px)').matches
+        ) {
+          openExpandedCover(ev);
+        }
+      });
+    }
     lastElapsedText = lastDurationText = lastBufferSig = '';
     mountPlayerRanges(dialogEl);
     updatePlayerControls();
@@ -2219,7 +2257,25 @@ export function createYaMusicPlayerUI({
       } else if (action === 'genius-annotation') {
         openGeniusAnnotation(target.dataset.referentId || '');
       } else if (action === 'genius-image-zoom') {
-        openGeniusImageLightbox(target.dataset.src || target.getAttribute('src') || '');
+        openGeniusImageLightbox(target.dataset.src || target.getAttribute('src') || '', target);
+      } else if (action === 'open-cover') {
+        event.stopPropagation();
+        const track = resolveTrack(id) || engine.current;
+        const cover = getTrackCover(track);
+        if (!cover) {
+          toast('У этого трека нет обложки');
+        } else {
+          const artistsText = getTrackArtists(track)
+            .map((a) => a.name)
+            .join(', ');
+          openCoverViewer({
+            src: cover,
+            previewSrc: cover,
+            title: track?.title || 'Обложка',
+            subtitle: [artistsText, track?.album].filter(Boolean).join(' · '),
+            triggerEl: fromSongActions && menuAnchor ? menuAnchor : target,
+          });
+        }
       } else if (action === 'close-genius-annotation') {
         closeGeniusAnnotation();
       } else if (action === 'retry-genius') {
@@ -2530,6 +2586,7 @@ export function createYaMusicPlayerUI({
     'keydown',
     (event) => {
       if (event.key === 'Escape') {
+        if (isCoverViewerOpen()) return;
         hideTooltip();
         if (playlistMenu.matches(':popover-open')) {
           event.preventDefault();

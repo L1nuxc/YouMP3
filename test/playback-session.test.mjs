@@ -67,3 +67,61 @@ test('corrupt sessions are ignored and very large queues keep the current track'
   assert.equal(session.queue[session.index].id, 'dz:3001');
   assert.equal(session.queue[session.index + 1].id, 'dz:3002');
 });
+
+test('multi-source tracks (ym, it, yt, sc) and metadata survive restart without defaulting to deezer', () => {
+  const items = [
+    {
+      id: 'ym:551122',
+      source: 'yandex',
+      title: 'Яндекс Трек',
+      artist: 'Артист',
+      duration_sec: 190,
+      cover_url: 'https://avatars.yandex.net/get-music-content/1/a.1/200x200',
+      canonical_id: 'canon:abc',
+      source_label: 'Яндекс Музыка',
+    },
+    {
+      id: 'yt:dQw4w9WgXcQ',
+      source: 'youtube',
+      title: 'Rare Demo (Demo)',
+      artist: 'Artist',
+      duration_sec: 155,
+      cover_url: 'https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg',
+      source_url: 'https://music.youtube.com/watch?v=dQw4w9WgXcQ',
+      release_tier: 'rare',
+      version_tag: 'Demo',
+    },
+    {
+      id: 'sc:987654321',
+      source: 'soundcloud',
+      title: 'Unreleased Beat',
+      artist: 'Indie Artist',
+      duration_sec: 142,
+      cover_url: 'https://i1.sndcdn.com/artworks-0001-t500x500.jpg',
+      source_url: 'https://soundcloud.com/indie/unreleased-beat',
+      uploader: 'Indie Artist',
+      release_tier: 'rare',
+    },
+    {
+      id: 'it:123456',
+      title: 'Unknown Source Field',
+      artist: 'Someone',
+      duration_sec: 200,
+    },
+  ];
+  const raw = snapshot(items, 2);
+  const session = parsePlayback(raw, [], local);
+  assert.ok(session);
+  assert.deepEqual(
+    session.queue.map((t) => t.id),
+    ['ym:551122', 'yt:dQw4w9WgXcQ', 'sc:987654321', 'it:123456'],
+  );
+  assert.equal(session.queue[0].canonical_id, 'canon:abc');
+  assert.equal(session.queue[1].source, 'youtube');
+  assert.equal(session.queue[1].version_tag, 'Demo');
+  assert.equal(session.queue[2].source, 'soundcloud');
+  assert.equal(session.queue[2].cover_url, 'https://i1.sndcdn.com/artworks-0001-t500x500.jpg');
+  assert.equal(session.queue[2].uploader, 'Indie Artist');
+  // Never default an omitted source on an iTunes ID to deezer!
+  assert.equal(session.queue[3].source, 'itunes');
+});

@@ -12,6 +12,7 @@ const keys = new Set([
   'seek-step',
   'sidebar-collapsed',
   'music-crossfade',
+  'catalog-sources',
   'wave-sources',
   'wave-settings',
   'genius-api-token',

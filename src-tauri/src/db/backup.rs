@@ -189,7 +189,7 @@ pub fn validate_collections(snapshot: Option<&CollectionsSnapshot>) -> Result<()
                     && track_ids.insert(t.id.as_str())
                     && matches!(
                         t.source.as_str(),
-                        "local" | "deezer" | "yandex" | "itunes" | "youtube" | "soundcloud"
+                        "local" | "deezer" | "yandex" | "itunes" | "youtube" | "soundcloud" | "unknown"
                     )
                     && t.title.len() <= 16384
                     && t.artist.len() <= 16384

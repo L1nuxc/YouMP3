@@ -136,6 +136,7 @@ fn asset_relative_path(url_path: &str) -> Option<&'static str> {
         "/window-controls.js" => Some("public/window-controls.js"),
         "/ym-sidebar.js" => Some("public/ym-sidebar.js"),
         "/artist-search.js" => Some("public/artist-search.js"),
+        "/cover-viewer.js" => Some("public/cover-viewer.js"),
         "/playback-session.js" => Some("public/playback-session.js"),
         "/music-views.js" => Some("public/music-views.js"),
         "/motion.js" => Some("public/motion.js"),
@@ -377,6 +378,18 @@ fn router_with_routes(state: Arc<AppState>, routes: Router<Arc<AppState>>) -> Ro
         .route(
             "/api/music/import-external/parse",
             post(music_routes::music_import_external_parse),
+        )
+        .route(
+            "/api/music/migration/dry-run",
+            get(music_routes::music_migration_dry_run),
+        )
+        .route(
+            "/api/music/migration/apply",
+            post(music_routes::music_migration_apply),
+        )
+        .route(
+            "/api/music/migration/rollback",
+            post(music_routes::music_migration_rollback),
         )
         // Studio & system routes
         .route("/api/health", get(studio_routes::get_health))

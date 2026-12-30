@@ -4,21 +4,38 @@ const number = (value) => (Number.isFinite(value) && value > 0 ? value : 0);
 const maxTracks = 250;
 const maxBytes = 160 * 1024;
 
+const CATALOG_ID_RE = /^(?:(?:dz|ym|it|sc):[0-9]{1,16}|yt:[a-zA-Z0-9_-]{6,32})$/;
+const ALLOWED_COVER_RE =
+  /^https:\/\/(?:[^/]*\.dzcdn\.net|avatars\.yandex\.net|is1-ssl\.mzstatic\.com|i\.ytimg\.com|lh3\.googleusercontent\.com|i1\.sndcdn\.com)\//i;
+const ALLOWED_SOURCE_URL_RE =
+  /^https:\/\/(?:(?:www\.|music\.|m\.)?youtube\.com|youtu\.be|(?:www\.|m\.|on\.)?soundcloud\.com|music\.yandex\.(?:ru|com|kz|by|ua)|music\.apple\.com|(?:www\.)?deezer\.com)\//i;
+
+function sourceFromId(id, declared) {
+  if (id.startsWith('ym:')) return 'yandex';
+  if (id.startsWith('dz:')) return 'deezer';
+  if (id.startsWith('it:')) return 'itunes';
+  if (id.startsWith('yt:')) return 'youtube';
+  if (id.startsWith('sc:')) return 'soundcloud';
+  return typeof declared === 'string' && declared.trim() ? declared.trim() : 'unknown';
+}
+
+function defaultSourceUrl(id, rawUrl) {
+  const safeRaw = ALLOWED_SOURCE_URL_RE.test(rawUrl || '') ? text(rawUrl, 500) : '';
+  if (safeRaw) return safeRaw;
+  if (id.startsWith('ym:')) return 'https://music.yandex.ru/track/' + id.slice(3);
+  if (id.startsWith('dz:')) return 'https://www.deezer.com/track/' + id.slice(3);
+  if (id.startsWith('yt:')) return 'https://music.youtube.com/watch?v=' + id.slice(3);
+  return '';
+}
+
 function metadata(track) {
   if (!track || typeof track.id !== 'string' || !track.id) return null;
   if (track.source === 'local') return { id: text(track.id, 100), source: 'local' };
-  if (!/^(?:dz|ym|it):[0-9]{1,16}$/.test(track.id) || !track.title) return null;
+  if (!CATALOG_ID_RE.test(track.id) || !track.title) return null;
   const isDz = track.id.startsWith('dz:');
-  const isYm = track.id.startsWith('ym:');
-  const rawId = Number(track.id.slice(3));
-  const deezer_id = isDz ? rawId : 0;
-  const source = isYm ? 'yandex' : isDz ? 'deezer' : 'itunes';
-  const defaultUrl = isYm
-    ? 'https://music.yandex.ru/track/' + rawId
-    : isDz
-      ? 'https://www.deezer.com/track/' + rawId
-      : text(track.source_url, 500);
-  return {
+  const deezer_id = isDz ? Number(track.id.slice(3)) : 0;
+  const source = sourceFromId(track.id, track.source);
+  const entry = {
     id: track.id,
     source,
     deezer_id,
@@ -33,18 +50,19 @@ function metadata(track) {
           .map((a) => ({ id: number(a?.id), name: text(a?.name, 120) }))
           .filter((a) => a.name)
       : [],
-    cover_url:
-      /^https:\/\/(?:[^/]*\.dzcdn\.net|avatars\.yandex\.net|is1-ssl\.mzstatic\.com)\//i.test(
-        track.cover_url,
-      )
-        ? text(track.cover_url, 500)
-        : '',
-    source_url: defaultUrl,
+    cover_url: ALLOWED_COVER_RE.test(track.cover_url || '') ? text(track.cover_url, 500) : '',
+    source_url: defaultSourceUrl(track.id, track.source_url),
     duration_sec: number(track.duration_sec),
     isrc: text(track.isrc, 32),
     is_explicit: !!track.is_explicit,
     job_id: text(track.job_id, 100) || null,
   };
+  if (track.source_label) entry.source_label = text(track.source_label, 64);
+  if (track.canonical_id) entry.canonical_id = text(track.canonical_id, 120);
+  if (track.release_tier) entry.release_tier = text(track.release_tier, 32);
+  if (track.uploader) entry.uploader = text(track.uploader, 120);
+  if (track.version_tag) entry.version_tag = text(track.version_tag, 40);
+  return entry;
 }
 
 export function serializePlayback(engine) {

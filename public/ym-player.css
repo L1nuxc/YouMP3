@@ -2712,3 +2712,262 @@ button.compact-track:hover:not(:disabled),
     animation: none;
   }
 }
+
+/* --- 1.1.6: Expanded Cover Zoom Button & Shared Fullscreen Cover Viewer --- */
+.expanded-cover-zoom-btn {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  z-index: 5;
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(14, 15, 18, 0.62);
+  color: rgba(255, 255, 255, 0.92);
+  backdrop-filter: blur(10px);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  opacity: 0;
+  transform: scale(0.94);
+  transition:
+    opacity 0.18s ease,
+    transform 0.18s ease,
+    background-color 0.18s ease;
+}
+.expanded-cover-card:hover .expanded-cover-zoom-btn,
+.expanded-cover-card:focus-within .expanded-cover-zoom-btn,
+.expanded-cover-zoom-btn:focus-visible {
+  opacity: 1;
+  transform: scale(1);
+}
+.expanded-cover-zoom-btn:hover {
+  background: rgba(24, 26, 31, 0.86);
+}
+.expanded-cover-zoom-btn .icon {
+  width: 15px;
+  height: 15px;
+}
+@media (hover: none) {
+  .expanded-cover-zoom-btn {
+    opacity: 0.82;
+    transform: none;
+  }
+}
+@media (max-width: 900px) {
+  .show-lyrics .expanded-cover-zoom-btn {
+    display: none;
+  }
+}
+
+.cover-viewer-dialog {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100dvh;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: #f4f4f3;
+  overflow: hidden;
+  animation: cover-viewer-in 0.18s ease;
+}
+.cover-viewer-dialog::backdrop {
+  background: rgba(7, 8, 11, 0.86);
+  backdrop-filter: blur(14px);
+}
+.cover-viewer-stage {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  padding: 58px 28px 28px;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+}
+.cover-viewer-close {
+  position: fixed;
+  top: 18px;
+  right: 20px;
+  z-index: 4;
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(24, 25, 29, 0.84);
+  color: #f4f4f3;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  transition: background-color 0.16s ease, transform 0.16s ease;
+}
+.cover-viewer-close:hover {
+  background: rgba(42, 44, 51, 0.96);
+  transform: scale(1.04);
+}
+.cover-viewer-close:focus-visible {
+  outline: 2px solid #f4f4f3;
+  outline-offset: 2px;
+}
+.cover-viewer-close .icon {
+  width: 18px;
+  height: 18px;
+}
+.cover-viewer-media-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  max-width: min(92vw, 1080px);
+  max-height: calc(88dvh - 76px);
+  min-width: 120px;
+  min-height: 120px;
+}
+.cover-viewer-canvas {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  max-width: 100%;
+  max-height: 100%;
+}
+.cover-viewer-img {
+  display: block;
+  max-width: min(92vw, 1080px);
+  max-height: calc(88dvh - 76px);
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  border-radius: 14px;
+  box-shadow: 0 26px 80px rgba(0, 0, 0, 0.72);
+  background: rgba(18, 19, 23, 0.7);
+}
+.cover-viewer-img.is-preview {
+  filter: blur(4px);
+  opacity: 0.72;
+}
+.cover-viewer-collage {
+  width: min(84vw, calc(84dvh - 80px), 720px);
+  height: min(84vw, calc(84dvh - 80px), 720px);
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  grid-template-rows: 1fr 1fr;
+  gap: 2px;
+  border-radius: 14px;
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.08);
+  box-shadow: 0 26px 80px rgba(0, 0, 0, 0.72);
+}
+.cover-viewer-collage-tile {
+  position: relative;
+  background: #17181c;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+}
+.cover-viewer-collage-tile img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.cover-viewer-tile-fallback {
+  color: rgba(255, 255, 255, 0.35);
+}
+.cover-viewer-tile-fallback .icon {
+  width: 34px;
+  height: 34px;
+}
+.cover-viewer-loader {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+  z-index: 2;
+}
+.cover-viewer-loader[hidden] {
+  display: none;
+}
+.cover-viewer-spinner {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  border: 3px solid rgba(255, 255, 255, 0.2);
+  border-top-color: #f4f4f3;
+  animation: audio-spin 0.8s linear infinite;
+}
+.cover-viewer-error {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 8px;
+  padding: 28px 30px;
+  border-radius: 16px;
+  background: rgba(24, 25, 29, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  max-width: 340px;
+}
+.cover-viewer-error[hidden] {
+  display: none;
+}
+.cover-viewer-error .icon {
+  width: 36px;
+  height: 36px;
+  color: rgba(255, 255, 255, 0.56);
+}
+.cover-viewer-error strong {
+  font-size: 15px;
+  font-weight: 600;
+}
+.cover-viewer-error p {
+  margin: 0 0 6px;
+  font-size: 13px;
+  color: rgba(255, 255, 255, 0.65);
+}
+.cover-viewer-caption {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 2px;
+  max-width: min(88vw, 680px);
+}
+.cover-viewer-caption strong {
+  font-size: 14px;
+  font-weight: 600;
+  color: #f4f4f3;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+.cover-viewer-caption span {
+  font-size: 12.5px;
+  color: rgba(255, 255, 255, 0.62);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+@keyframes cover-viewer-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .cover-viewer-dialog,
+  .cover-viewer-spinner {
+    animation: none;
+  }
+}

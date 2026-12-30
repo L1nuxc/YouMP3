@@ -129,8 +129,8 @@ export function openExternalImportModal({
     <div class="ext-import-shell">
       <header class="ext-import-head">
         <div>
-          <h2>Импорт из Яндекс Музыки и Spotify</h2>
-          <p>Вставьте ссылку на публичный плейлист или альбом, либо загрузите .txt — переведём в TXT и добавим треки в библиотеку.</p>
+          <h2>Импорт из Яндекс Музыки, Spotify и SoundCloud</h2>
+          <p>Вставьте ссылку на публичный плейлист, альбом или трек, либо загрузите .txt / .m3u / .csv — переведём в список и добавим в библиотеку.</p>
         </div>
         <button type="button" class="artist-picker-close" id="ext-import-close" aria-label="Закрыть">${iconMarkup('close')}</button>
       </header>
@@ -140,10 +140,10 @@ export function openExternalImportModal({
           <input
             type="url"
             id="ext-import-url"
-            placeholder="https://music.yandex.ru/users/.../playlists/... или https://open.spotify.com/playlist/..."
+            placeholder="https://music.yandex.ru/..., https://open.spotify.com/... или https://soundcloud.com/..."
             autocomplete="off"
             spellcheck="false"
-            aria-label="Ссылка на плейлист Яндекс Музыки или Spotify"
+            aria-label="Ссылка на плейлист Яндекс Музыки, Spotify или SoundCloud"
           />
           <button type="button" class="music-btn-primary" id="ext-import-parse-btn">${iconMarkup('sparkles')}В TXT</button>
         </div>
@@ -281,7 +281,7 @@ export function openExternalImportModal({
     const url = urlInput.value.trim();
     if (!url) {
       urlInput.focus();
-      onToast?.('Вставьте ссылку Яндекс Музыки или Spotify');
+      onToast?.('Вставьте ссылку Яндекс Музыки, Spotify или SoundCloud');
       return;
     }
     parseBtn.disabled = true;
@@ -298,7 +298,13 @@ export function openExternalImportModal({
       if (res.title) titleInput.value = res.title;
       const count = updateCounts().length;
       const srcName =
-        res.source === 'yandex' ? 'Яндекс Музыки' : res.source === 'spotify' ? 'Spotify' : 'текста';
+        res.source === 'yandex'
+          ? 'Яндекс Музыки'
+          : res.source === 'spotify'
+            ? 'Spotify'
+            : res.source === 'soundcloud'
+              ? 'SoundCloud'
+              : 'текста';
       summaryEl.textContent = `Распознано из ${srcName}: ${count} треков (можно отредактировать или скачать .txt)`;
       onToast?.(`Готово! Распознано треков: ${count}`);
     } catch (err) {

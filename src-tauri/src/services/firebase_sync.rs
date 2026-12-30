@@ -275,8 +275,8 @@ pub fn from_firestore_doc(doc: &Value) -> Option<Map<String, Value>> {
     Some(out)
 }
 
-// Older Firestore rules only allow four source names. Restore catalog
-// provenance from the provider-qualified ID when reading these documents.
+// Restore catalog provenance from provider-qualified IDs when reading legacy
+// Firestore documents. Never default an unknown record to "deezer".
 fn cloud_source(id: &str, doc: &Map<String, Value>) -> String {
     if id.starts_with("ym:") {
         return "yandex".into();
@@ -284,9 +284,20 @@ fn cloud_source(id: &str, doc: &Map<String, Value>) -> String {
     if id.starts_with("it:") {
         return "itunes".into();
     }
+    if id.starts_with("yt:") {
+        return "youtube".into();
+    }
+    if id.starts_with("sc:") {
+        return "soundcloud".into();
+    }
+    if id.starts_with("dz:") {
+        return "deezer".into();
+    }
     doc.get("source")
         .and_then(Value::as_str)
-        .unwrap_or("deezer")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown")
         .into()
 }
 
@@ -1644,5 +1655,19 @@ mod transport_tests {
         drop(b);
         std::fs::remove_dir_all(dir)?;
         Ok(())
+    }
+
+    #[test]
+    fn cloud_source_maps_all_prefixes_and_never_defaults_unknown_to_deezer() {
+        let empty = serde_json::Map::new();
+        assert_eq!(cloud_source("ym:123", &empty), "yandex");
+        assert_eq!(cloud_source("it:456", &empty), "itunes");
+        assert_eq!(cloud_source("yt:dQw4w9WgXcQ", &empty), "youtube");
+        assert_eq!(cloud_source("sc:987654", &empty), "soundcloud");
+        assert_eq!(cloud_source("dz:777", &empty), "deezer");
+        assert_eq!(cloud_source("custom:999", &empty), "unknown");
+        let mut with_src = serde_json::Map::new();
+        with_src.insert("source".into(), json!("soundcloud"));
+        assert_eq!(cloud_source("custom:999", &with_src), "soundcloud");
     }
 }

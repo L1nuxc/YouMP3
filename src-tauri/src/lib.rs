@@ -247,9 +247,9 @@ impl AppState {
         let http_client = build_http_client_with_proxy(manual_proxy);
         let no_redirect_client = build_no_redirect_client_with_proxy(manual_proxy);
         let media_client = build_media_client_with_proxy(manual_proxy);
-        let catalog = CatalogService::new(http_client.clone());
 
         let listener_db = Arc::new(MusicDb::open(&cfg.downloads_dir, "listener")?);
+        let catalog = CatalogService::with_db(http_client.clone(), Some(listener_db.clone()));
         listener_db.music_prefs(&mut loaded_prefs,None)?;
         let legacy_listener_jobs = listener_db.linked_job_ids();
 

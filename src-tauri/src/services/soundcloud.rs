@@ -342,6 +342,154 @@ where
     Ok(Some(resolved))
 }
 
+pub fn is_item_playable(item: &Value) -> bool {
+    if !item.get("streamable").and_then(|v| v.as_bool()).unwrap_or(false) {
+        return false;
+    }
+    let policy = item.get("policy").and_then(|v| v.as_str()).unwrap_or("");
+    if policy == "BLOCK" || policy == "SNIP" {
+        return false;
+    }
+    pick_transcoding(item).is_some()
+}
+
+pub fn upgrade_artwork_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    trimmed
+        .replace("-large.", "-t500x500.")
+        .replace("-t200x200.", "-t500x500.")
+        .replace("-t300x300.", "-t500x500.")
+}
+
+pub async fn search_tracks_catalog(
+    client: &Client,
+    query: &str,
+    limit: usize,
+    offset: usize,
+) -> Result<Value> {
+    let q: String = query.trim().chars().take(200).collect();
+    if q.is_empty() {
+        return Ok(serde_json::json!({ "collection": [] }));
+    }
+    let lim = limit.clamp(1, 30).to_string();
+    let off = offset.to_string();
+    fetch_sc_api(
+        client,
+        "/search/tracks",
+        &[("q", q), ("limit", lim), ("offset", off)],
+        false,
+    )
+    .await
+}
+
+pub async fn search_users_catalog(client: &Client, query: &str, limit: usize) -> Result<Value> {
+    let q: String = query.trim().chars().take(200).collect();
+    if q.is_empty() {
+        return Ok(serde_json::json!({ "collection": [] }));
+    }
+    fetch_sc_api(
+        client,
+        "/search/users",
+        &[("q", q), ("limit", limit.clamp(1, 15).to_string())],
+        false,
+    )
+    .await
+}
+
+pub async fn fetch_user(client: &Client, user_id: i64) -> Result<Value> {
+    fetch_sc_api(client, &format!("/users/{user_id}"), &[], false).await
+}
+
+pub async fn fetch_user_tracks(client: &Client, user_id: i64, limit: usize) -> Result<Value> {
+    fetch_sc_api(
+        client,
+        &format!("/users/{user_id}/tracks"),
+        &[("limit", limit.clamp(1, 50).to_string())],
+        false,
+    )
+    .await
+}
+
+pub async fn fetch_user_web_profiles(client: &Client, user_id: i64) -> Vec<String> {
+    let mut urls = Vec::new();
+    let res = fetch_sc_api(
+        client,
+        &format!("/users/soundcloud:users:{user_id}/web-profiles"),
+        &[],
+        false,
+    )
+    .await
+    .or(fetch_sc_api(client, &format!("/users/{user_id}/web-profiles"), &[], false).await);
+    if let Ok(Value::Array(arr)) = res {
+        for item in arr {
+            if let Some(u) = item.get("url").and_then(|v| v.as_str()) {
+                let trimmed = u.trim();
+                if !trimmed.is_empty() {
+                    urls.push(trimmed.to_string());
+                }
+            }
+        }
+    }
+    urls
+}
+
+pub async fn fetch_track_by_id(client: &Client, track_id: i64) -> Result<Value> {
+    fetch_sc_api(client, &format!("/tracks/{track_id}"), &[], false).await
+}
+
+pub async fn fetch_tracks_by_ids(client: &Client, ids: &[i64]) -> Result<Vec<Value>> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    let joined = ids
+        .iter()
+        .take(50)
+        .map(|n| n.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let val = fetch_sc_api(client, "/tracks", &[("ids", joined)], false).await?;
+    Ok(val.as_array().cloned().unwrap_or_default())
+}
+
+pub async fn resolve_public_url(client: &Client, page_url: &str) -> Result<Value> {
+    fetch_sc_api(
+        client,
+        "/resolve",
+        &[("url", page_url.trim().to_string())],
+        false,
+    )
+    .await
+}
+
+pub async fn search_candidates_for_resolver(
+    client: &Client,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<ScCandidate>> {
+    let data = search_tracks_catalog(client, query, limit, 0).await?;
+    Ok(data
+        .get("collection")
+        .and_then(|c| c.as_array())
+        .map(|arr| arr.iter().filter_map(normalize_sc_item).collect())
+        .unwrap_or_default())
+}
+
+pub async fn resolve_track_id(
+    client: &Client,
+    sc_track_id: i64,
+    track_id: &str,
+    score: i64,
+    pinned: bool,
+) -> Result<SourceMapping> {
+    let item = fetch_track_by_id(client, sc_track_id).await?;
+    let normalized =
+        normalize_sc_item(&item).ok_or_else(|| anyhow!("SoundCloud track is not streamable"))?;
+    resolve_transcoding(client, &normalized, track_id, score, pinned).await
+}
+
 pub async fn resolve_page_url(
     client: &Client,
     page_url: &str,

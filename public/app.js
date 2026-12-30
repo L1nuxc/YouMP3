@@ -636,6 +636,14 @@ musicPlatform = createMusicPlatformController({
   },
   onShowPage: (name) => page(name),
   onNavigateBack: () => navigateHistory(-1),
+  onOpenOriginal: async (track) => {
+    if (!track?.source_url) return;
+    try {
+      await openOriginal({ url: track.source_url });
+    } catch (e) {
+      toast(e?.message || 'Не удалось открыть ссылку');
+    }
+  },
 });
 
 ymPlayerUI = createYaMusicPlayerUI({
@@ -663,7 +671,7 @@ ymPlayerUI = createYaMusicPlayerUI({
         void musicPlatform.openAlbum(track.album_id);
         return;
       }
-      if (track?.id && /^(?:dz|ym|it):\d+$/.test(track.id)) {
+      if (track?.id && /^(?:dz|ym|it|yt|sc):[A-Za-z0-9_-]+$/.test(track.id)) {
         try {
           const full = await api('/api/catalog/track/' + encodeURIComponent(track.id));
           if (full?.album_id > 0) {
@@ -863,6 +871,62 @@ $('#open-taste-artists-btn')?.addEventListener('click', () => {
 $('#settings-import-external')?.addEventListener('click', () => {
   musicPlatform.openExternalImport();
 });
+
+const ALL_CATALOG_SOURCES = ['yandex', 'ytmusic', 'itunes', 'soundcloud'];
+function loadCatalogSourcesState() {
+  const raw = (localStorage.getItem('catalog-sources') || '').trim();
+  const state = { yandex: true, ytmusic: true, itunes: true, soundcloud: true };
+  if (!raw) return state;
+  try {
+    if (raw.startsWith('{')) {
+      const parsed = JSON.parse(raw);
+      for (const k of ALL_CATALOG_SOURCES) {
+        if (typeof parsed[k] === 'boolean') state[k] = parsed[k];
+      }
+    } else {
+      const enabled = new Set(
+        raw
+          .split(',')
+          .map((s) => s.trim().toLowerCase())
+          .filter(Boolean),
+      );
+      if (enabled.size) {
+        for (const k of ALL_CATALOG_SOURCES) state[k] = enabled.has(k);
+      }
+    }
+  } catch {}
+  if (!ALL_CATALOG_SOURCES.some((k) => state[k])) {
+    state.yandex = true;
+  }
+  return state;
+}
+const catalogSourcesState = loadCatalogSourcesState();
+const updateCatalogSourcesBadge = () => {
+  const badge = $('#catalog-sources-count');
+  const count = ALL_CATALOG_SOURCES.filter((k) => catalogSourcesState[k]).length;
+  if (badge) badge.textContent = `${count} из ${ALL_CATALOG_SOURCES.length}`;
+};
+updateCatalogSourcesBadge();
+for (const input of document.querySelectorAll('input[data-catalog-source]')) {
+  const src = input.dataset.catalogSource;
+  input.checked = Boolean(catalogSourcesState[src]);
+  input.addEventListener('change', async () => {
+    const enabledCount = ALL_CATALOG_SOURCES.filter((k) =>
+      k === src ? input.checked : catalogSourcesState[k],
+    ).length;
+    if (enabledCount < 1) {
+      input.checked = true;
+      toast('Оставьте включённым хотя бы один источник поиска');
+      return;
+    }
+    catalogSourcesState[src] = input.checked;
+    updateCatalogSourcesBadge();
+    localStorage.setItem('catalog-sources', JSON.stringify(catalogSourcesState));
+    try {
+      await window.yoump3FlushPreferences?.();
+    } catch {}
+  });
+}
 
 const ALL_WAVE_SOURCES = ['yandex', 'ytmusic'];
 function loadWaveSourcesSet() {
