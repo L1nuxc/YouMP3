@@ -2,15 +2,15 @@ use crate::AppState;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::Json;
+use axum::{Extension, Json};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-pub async fn get_auth_state(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+pub async fn get_auth_state(Extension(state): Extension<Arc<AppState>>) -> impl IntoResponse {
     Json(state.firebase_sync.get_state())
 }
 
-pub async fn get_web_config(State(state): State<Arc<AppState>>) -> Response {
+pub async fn get_web_config(Extension(state): Extension<Arc<AppState>>) -> Response {
     match state.firebase_sync.get_web_config() {
         Some(cfg) => (StatusCode::OK, Json(json!(cfg))).into_response(),
         None => (
@@ -22,7 +22,8 @@ pub async fn get_web_config(State(state): State<Arc<AppState>>) -> Response {
 }
 
 pub async fn post_auth_config(
-    State(state): State<Arc<AppState>>,
+    State(root): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     body: axum::body::Bytes,
 ) -> Response {
     let Ok(val) = serde_json::from_slice::<Value>(&body) else {
@@ -39,6 +40,7 @@ pub async fn post_auth_config(
         )
             .into_response();
     }
+    let _guard = root.profile_switch.lock().await;
     let cfg_input = val.get("config").unwrap_or(&val);
     match state.firebase_sync.save_config(cfg_input) {
         Ok(st) => (StatusCode::OK, Json(json!(st))).into_response(),
@@ -50,7 +52,7 @@ pub async fn post_auth_config(
     }
 }
 
-pub async fn post_google_start(State(state): State<Arc<AppState>>) -> Response {
+pub async fn post_google_start(Extension(state): Extension<Arc<AppState>>) -> Response {
     if !state.firebase_sync.get_state().configured {
         return (
             StatusCode::BAD_REQUEST,
@@ -68,7 +70,8 @@ pub async fn post_google_start(State(state): State<Arc<AppState>>) -> Response {
 }
 
 pub async fn post_google_callback(
-    State(state): State<Arc<AppState>>,
+    State(root): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     body: axum::body::Bytes,
 ) -> Response {
     let Ok(val) = serde_json::from_slice::<Value>(&body) else {
@@ -78,8 +81,9 @@ pub async fn post_google_callback(
         )
             .into_response();
     };
-    match state.firebase_sync.complete_google_login(&val).await {
-        Ok(st) => (StatusCode::OK, Json(json!(st))).into_response(),
+    let _guard = root.profile_switch.lock().await;
+    match state.firebase_sync.verify_google_login(&val).await {
+        Ok(session) => switch(&root, &state, Some(session)).await,
         Err((code, msg)) => (
             StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST),
             Json(json!({ "error": msg })),
@@ -88,10 +92,21 @@ pub async fn post_google_callback(
     }
 }
 
-pub async fn post_sync(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+pub async fn post_sync(Extension(state): Extension<Arc<AppState>>) -> impl IntoResponse {
     Json(state.firebase_sync.sync_now().await)
 }
 
-pub async fn post_logout(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    Json(state.firebase_sync.logout())
+pub async fn post_logout(State(root): State<Arc<AppState>>, Extension(state): Extension<Arc<AppState>>) -> Response {
+    let _guard = root.profile_switch.lock().await;
+    switch(&root, &state, None).await
+}
+
+async fn switch(root: &Arc<AppState>, previous: &Arc<AppState>,
+    session: Option<crate::services::firebase_sync::FirebaseSession>) -> Response {
+    match root.switch_profile(previous, session).await {
+        Ok(next) => Json(next.firebase_sync.get_state()).into_response(),
+        Err(_) => (StatusCode::CONFLICT, Json(json!({
+            "error": "Не удалось открыть библиотеку. Проверьте доступ к папке профиля и повторите вход."
+        }))).into_response(),
+    }
 }

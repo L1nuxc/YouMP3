@@ -274,9 +274,10 @@ async fn resolve_deck_source(
     state: &DesktopState,
     req: &NativePlayRequest,
 ) -> Result<Option<DeckSource>, String> {
+    let active = state.app_state.active();
     // 1) Local downloaded/imported studio job file -> instant 0ms local file open
     if let Some(ref jid) = req.job_id {
-        if let Ok(path) = state.app_state.file_for(jid) {
+        if let Ok(path) = active.file_for(jid) {
             let ext = path
                 .extension()
                 .and_then(|s| s.to_str())
@@ -290,7 +291,7 @@ async fn resolve_deck_source(
     }
 
     // 2) Disk-cached catalog track -> instant 0ms local file open
-    let profile = &state.app_state.listener;
+    let profile = &active.listener;
     if let Some(cached_path) = profile.resolver.cached_file_path(&req.track_id) {
         let ext = cached_path
             .extension()
@@ -315,7 +316,7 @@ async fn resolve_deck_source(
     // header wait separately from the transfer of a long track.
     let client = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
         .read_timeout(Duration::from_secs(60)).build().map_err(|e| e.to_string())?;
-    let resp = tokio::time::timeout(Duration::from_secs(20), client.get(local_url).send())
+    let resp = tokio::time::timeout(Duration::from_secs(20), client.get(local_url).header("x-yoump3-profile", &active.profile_epoch).send())
         .await.map_err(|_| "Audio stream timeout".to_string())?.map_err(|e| e.to_string())?;
     if !resp.status().is_success() {
         return Err(format!("Audio stream HTTP {}", resp.status().as_u16()));
@@ -345,6 +346,7 @@ async fn resolve_deck_source(
             shared.attach_range_fetcher(tx);
             let range_shared = shared.clone();
             let range_client = client.clone();
+            let range_epoch = active.profile_epoch.clone();
             let range_url = format!("{}{}", state.origin, req.stream_url);
             tokio::spawn(async move {
                 const PRIORITY_CHUNK: u64 = 512 * 1024;
@@ -362,6 +364,7 @@ async fn resolve_deck_source(
                         Duration::from_secs(8),
                         range_client
                             .get(&range_url)
+                            .header("x-yoump3-profile", &range_epoch)
                             .header("Range", header_val)
                             .send(),
                     )
@@ -646,7 +649,7 @@ pub async fn updates_install(
     state.closing.store(true, Ordering::SeqCst);
     let result = state
         .updater
-        .install(&app, state.app_state.is_busy())
+        .install(&app, state.app_state.active().is_busy())
         .await;
     if result.get("error").is_some() {
         state.closing.store(false, Ordering::SeqCst);
@@ -661,12 +664,13 @@ pub async fn choose_folder(
     state: State<'_, Arc<DesktopState>>,
 ) -> Result<crate::models::Settings, String> {
     verify_trusted(&window, &state.origin)?;
+    let active = state.app_state.active();
     let default_dir = {
-        let s = state.app_state.settings.read();
+        let s = active.settings.read();
         if !s.folder.is_empty() {
             PathBuf::from(&s.folder)
         } else {
-            dirs::download_dir().unwrap_or_else(|| state.app_state.downloads_dir.clone())
+            dirs::download_dir().unwrap_or_else(|| active.downloads_dir.clone())
         }
     };
 
@@ -682,14 +686,14 @@ pub async fn choose_folder(
     if let Some(fp) = picked {
         if let Ok(path) = fp.into_path() {
             let folder_str = path.to_string_lossy().to_string();
-            return state
-                .app_state
+            return active
                 .set_folder(folder_str)
                 .await
                 .map_err(|e| e.to_string());
         }
     }
-    Ok(state.app_state.settings.read().clone())
+    let settings = active.settings.read().clone();
+    Ok(settings)
 }
 
 #[tauri::command]
@@ -722,7 +726,7 @@ pub async fn show_file(
     id: String,
 ) -> Result<(), String> {
     verify_trusted(&window, &state.origin)?;
-    let file_path = state.app_state.file_for(&id).map_err(|e| e.to_string())?;
+    let file_path = state.app_state.active().file_for(&id).map_err(|e| e.to_string())?;
     app.opener()
         .reveal_item_in_dir(file_path)
         .map_err(|e| e.to_string())
@@ -736,6 +740,7 @@ pub async fn export_tracks(
     ids: Vec<String>,
 ) -> Result<serde_json::Value, String> {
     verify_trusted(&window, &state.origin)?;
+    let active = state.app_state.active();
     if ids.len() > 1000 {
         return Err("Выберите до 1000 треков.".into());
     }
@@ -752,8 +757,7 @@ pub async fn export_tracks(
         return Ok(serde_json::Value::Null);
     };
     let folder = fp.into_path().map_err(|e| e.to_string())?;
-    let count = state
-        .app_state
+    let count = active
         .export_to(&ids, &folder)
         .await
         .map_err(|e| e.to_string())?;
@@ -767,6 +771,7 @@ pub async fn backup_create(
     state: State<'_, Arc<DesktopState>>,
 ) -> Result<serde_json::Value, String> {
     verify_trusted(&window, &state.origin)?;
+    let active = state.app_state.active();
     let picked = tokio::task::spawn_blocking(move || {
         app.dialog()
             .file()
@@ -780,8 +785,7 @@ pub async fn backup_create(
         return Ok(serde_json::Value::Null);
     };
     let folder = fp.into_path().map_err(|e| e.to_string())?;
-    let created = state
-        .app_state
+    let created = active
         .backup_to(&folder)
         .await
         .map_err(|e| e.to_string())?;
@@ -795,6 +799,7 @@ pub async fn backup_restore(
     state: State<'_, Arc<DesktopState>>,
 ) -> Result<serde_json::Value, String> {
     verify_trusted(&window, &state.origin)?;
+    let active = state.app_state.active();
     let picked = tokio::task::spawn_blocking(move || {
         app.dialog()
             .file()
@@ -808,8 +813,7 @@ pub async fn backup_restore(
         return Ok(serde_json::Value::Null);
     };
     let folder = fp.into_path().map_err(|e| e.to_string())?;
-    let res = state
-        .app_state
+    let res = active
         .restore_from(&folder)
         .await
         .map_err(|e| e.to_string())?;
@@ -1240,7 +1244,7 @@ pub async fn fetch_genius_page(
 }
 
 pub async fn flush_before_exit(window: &WebviewWindow, state: &DesktopState) {
-    state.app_state.wait_for_maintenance().await;
+    state.app_state.active().wait_for_maintenance().await;
     if state.webview_unloaded.load(Ordering::SeqCst) {
         return;
     }
@@ -1422,10 +1426,21 @@ pub fn spawn_audio_telemetry(app: AppHandle, state: Arc<DesktopState>) {
         let mut last_playing = false;
         let mut last_ended = false;
         let mut smtc_tick: u32 = 0;
+        let mut epoch = state.app_state.active().profile_epoch.clone();
 
         loop {
             if state.closing.load(Ordering::Relaxed) {
                 break;
+            }
+            let active = state.app_state.active();
+            if epoch != active.profile_epoch {
+                epoch = active.profile_epoch.clone();
+                state.requests.lock().reset();
+                state.audio.stop();
+                state.smtc.stop();
+                if let Some(main) = app.get_webview_window("main") {
+                    let _ = main.eval("window.yoump3ProfileChanged?.()");
+                }
             }
             let minimized = app
                 .get_webview_window("main")
@@ -1570,7 +1585,7 @@ pub fn create_main_window(
 ) -> tauri::Result<WebviewWindow> {
     let url = Url::parse(&desktop_state.origin).expect("valid local origin");
     let origin_guard = desktop_state.origin.clone();
-    let saved_bounds = load_saved_window_bounds(&desktop_state.app_state.downloads_dir);
+    let saved_bounds = load_saved_window_bounds(&desktop_state.app_state.active().downloads_dir);
     let (init_w, init_h, init_pos, init_max) =
         compute_initial_window_geometry(app, saved_bounds.as_ref());
     if let Some(b) = saved_bounds {
@@ -1659,7 +1674,7 @@ pub fn create_main_window(
         WindowEvent::CloseRequested { api, .. } => {
             capture_bounds(&win_clone, &state_clone);
             if let Some(ref b) = *state_clone.window_bounds.lock() {
-                save_window_bounds_sync(&state_clone.app_state.downloads_dir, b);
+                save_window_bounds_sync(&state_clone.app_state.active().downloads_dir, b);
             }
             if state_clone.closing.load(Ordering::SeqCst) {
                 return;

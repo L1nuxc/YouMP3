@@ -7,7 +7,8 @@ use crate::services::wave::{self, WaveParams};
 use crate::utils::now_ms;
 use crate::{AppState, ProfileState};
 use axum::body::Body;
-use axum::extract::{Path as AxumPath, Query, State};
+use axum::extract::{Path as AxumPath, Query};
+use axum::Extension;
 use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -463,7 +464,7 @@ fn is_allowed_cover_url(raw: &str) -> bool {
 // --- Catalog endpoints ---
 
 pub async fn catalog_search(
-    State(state): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
@@ -490,7 +491,7 @@ pub async fn catalog_search(
 }
 
 pub async fn catalog_charts(
-    State(state): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
@@ -503,7 +504,7 @@ pub async fn catalog_charts(
 }
 
 pub async fn catalog_home(
-    State(state): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
@@ -534,7 +535,7 @@ pub async fn catalog_home(
 }
 
 pub async fn catalog_mix(
-    State(state): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
     let ids: Vec<String> = params
@@ -553,7 +554,7 @@ pub async fn catalog_mix(
 }
 
 pub async fn catalog_wave(
-    State(state): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
@@ -572,7 +573,7 @@ pub async fn catalog_wave(
 }
 
 pub async fn catalog_artist_suggestions(
-    State(state): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
@@ -589,7 +590,7 @@ pub async fn catalog_artist_suggestions(
 }
 
 pub async fn catalog_artist_related(
-    State(state): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
     match state.catalog.get_related_artists_list(&id).await {
@@ -599,7 +600,7 @@ pub async fn catalog_artist_related(
 }
 
 pub async fn music_taste_artists_get(
-    State(state): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
@@ -609,7 +610,7 @@ pub async fn music_taste_artists_get(
 }
 
 pub async fn music_taste_artists_put(
-    State(state): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
     body: axum::body::Bytes,
@@ -687,7 +688,7 @@ pub async fn music_taste_artists_put(
 }
 
 pub async fn catalog_playlist(
-    State(state): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
     AxumPath(id): AxumPath<String>,
@@ -701,7 +702,7 @@ pub async fn catalog_playlist(
 }
 
 pub async fn catalog_artist(
-    State(state): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
     match state.catalog.get_artist(&id).await {
@@ -731,7 +732,7 @@ pub async fn catalog_artist(
 }
 
 pub async fn catalog_album(
-    State(state): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
     AxumPath(id): AxumPath<String>,
@@ -753,7 +754,7 @@ pub async fn catalog_album(
 }
 
 pub async fn catalog_track(
-    State(state): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
     match state.catalog.get_track(&id).await {
@@ -770,7 +771,7 @@ pub async fn catalog_track(
 // --- Music endpoints ---
 
 pub async fn music_prepare(
-    State(state): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
     body: axum::body::Bytes,
@@ -793,7 +794,7 @@ pub async fn music_prepare(
 }
 
 pub async fn music_stream(
-    State(state): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     method: Method,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
@@ -815,7 +816,7 @@ pub async fn music_stream(
 }
 
 pub async fn music_sources_get(
-    State(state): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
     AxumPath(id): AxumPath<String>,
@@ -831,7 +832,7 @@ pub async fn music_sources_get(
 }
 
 pub async fn music_sources_post(
-    State(state): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
     AxumPath(id): AxumPath<String>,
@@ -854,7 +855,7 @@ pub async fn music_sources_post(
 }
 
 pub async fn music_download(
-    State(state): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
     AxumPath(id): AxumPath<String>,
@@ -942,7 +943,7 @@ pub async fn music_download(
 }
 
 pub async fn music_lyrics_get(
-    State(state): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
     AxumPath(id): AxumPath<String>,
@@ -959,7 +960,7 @@ pub async fn music_lyrics_get(
 }
 
 pub async fn music_genius_get(
-    State(state): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
     AxumPath(id): AxumPath<String>,
@@ -1002,7 +1003,7 @@ pub async fn music_genius_get(
 }
 
 pub async fn music_genius_post(
-    State(state): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
     AxumPath(id): AxumPath<String>,
@@ -1018,7 +1019,7 @@ pub async fn music_genius_post(
 }
 
 pub async fn music_lyrics_patch(
-    State(state): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
     AxumPath(id): AxumPath<String>,
@@ -1044,7 +1045,7 @@ pub async fn music_lyrics_patch(
 }
 
 pub async fn music_library(
-    State(state): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
@@ -1073,7 +1074,7 @@ pub async fn music_library(
 }
 
 pub async fn music_saved_post(
-    State(state): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
     AxumPath(id): AxumPath<String>,
@@ -1097,7 +1098,7 @@ pub async fn music_saved_post(
 }
 
 pub async fn music_saved_delete(
-    State(state): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
     AxumPath(id): AxumPath<String>,
@@ -1115,7 +1116,7 @@ pub async fn music_saved_delete(
 }
 
 pub async fn music_favorites_post(
-    State(state): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
     AxumPath(id): AxumPath<String>,
@@ -1138,7 +1139,7 @@ pub async fn music_favorites_post(
 }
 
 pub async fn music_favorites_delete(
-    State(state): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
     AxumPath(id): AxumPath<String>,
@@ -1154,7 +1155,7 @@ pub async fn music_favorites_delete(
 }
 
 pub async fn music_playlists_get(
-    State(state): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
@@ -1163,7 +1164,7 @@ pub async fn music_playlists_get(
 }
 
 pub async fn music_playlists_post(
-    State(state): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
     body: axum::body::Bytes,
@@ -1210,7 +1211,7 @@ pub async fn music_playlists_post(
 }
 
 pub async fn music_playlist_patch(
-    State(state): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
     AxumPath(id): AxumPath<String>,
@@ -1238,7 +1239,7 @@ pub async fn music_playlist_patch(
 }
 
 pub async fn music_playlist_delete(
-    State(state): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
     AxumPath(id): AxumPath<String>,
@@ -1253,7 +1254,7 @@ pub async fn music_playlist_delete(
 }
 
 pub async fn music_playlist_cover_get(
-    State(state): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     method: Method,
     headers: HeaderMap,
     AxumPath(name): AxumPath<String>,
@@ -1309,7 +1310,7 @@ pub async fn music_playlist_cover_get(
 }
 
 pub async fn music_playlist_order_put(
-    State(state): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
     AxumPath(id): AxumPath<String>,
@@ -1338,7 +1339,7 @@ pub async fn music_playlist_order_put(
 }
 
 pub async fn music_playlist_duplicate(
-    State(state): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
     AxumPath(id): AxumPath<String>,
@@ -1356,7 +1357,7 @@ pub async fn music_playlist_duplicate(
 }
 
 pub async fn music_playlist_cover_post(
-    State(state): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
     AxumPath(id): AxumPath<String>,
@@ -1417,7 +1418,7 @@ pub async fn music_playlist_cover_post(
 }
 
 pub async fn music_playlist_cover_delete(
-    State(state): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
     AxumPath(id): AxumPath<String>,
@@ -1441,7 +1442,7 @@ pub async fn music_playlist_cover_delete(
 }
 
 pub async fn music_playlist_tracks_post(
-    State(state): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
     AxumPath(id): AxumPath<String>,
@@ -1472,7 +1473,7 @@ pub async fn music_playlist_tracks_post(
 }
 
 pub async fn music_playlist_tracks_patch(
-    State(state): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
     AxumPath(id): AxumPath<String>,
@@ -1506,7 +1507,7 @@ pub async fn music_playlist_tracks_patch(
 }
 
 pub async fn music_playlist_track_delete(
-    State(state): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
     AxumPath((playlist_id, track_id)): AxumPath<(String, String)>,
@@ -1523,7 +1524,7 @@ pub async fn music_playlist_track_delete(
 }
 
 pub async fn music_album_post(
-    State(state): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
     AxumPath(id_str): AxumPath<String>,
@@ -1610,7 +1611,7 @@ pub async fn music_album_post(
 }
 
 pub async fn music_album_delete(
-    State(state): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
     AxumPath(id_str): AxumPath<String>,
@@ -1629,7 +1630,7 @@ pub async fn music_album_delete(
 }
 
 pub async fn music_artist_post(
-    State(state): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
     AxumPath(id_str): AxumPath<String>,
@@ -1677,7 +1678,7 @@ pub async fn music_artist_post(
 }
 
 pub async fn music_artist_delete(
-    State(state): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
     AxumPath(id_str): AxumPath<String>,
@@ -1696,7 +1697,7 @@ pub async fn music_artist_delete(
 }
 
 pub async fn music_history_post(
-    State(state): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
     body: axum::body::Bytes,
@@ -1757,7 +1758,7 @@ pub async fn music_history_post(
 }
 
 pub async fn music_history_delete(
-    State(state): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
@@ -1767,7 +1768,7 @@ pub async fn music_history_delete(
 }
 
 pub async fn music_dislikes_get(
-    State(state): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
@@ -1776,7 +1777,7 @@ pub async fn music_dislikes_get(
 }
 
 pub async fn music_dislikes_post(
-    State(state): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
     body: axum::body::Bytes,
@@ -1831,7 +1832,7 @@ pub async fn music_dislikes_post(
 }
 
 pub async fn music_dislikes_delete(
-    State(state): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
     AxumPath(item_key): AxumPath<String>,
@@ -1844,7 +1845,7 @@ pub async fn music_dislikes_delete(
 }
 
 pub async fn music_search_history_delete(
-    State(state): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
@@ -1858,7 +1859,7 @@ pub async fn music_search_history_delete(
 }
 
 pub async fn music_cache_get(
-    State(state): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
@@ -1867,7 +1868,7 @@ pub async fn music_cache_get(
 }
 
 pub async fn music_cache_clear(
-    State(state): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
@@ -1909,7 +1910,7 @@ fn cover_response(
 }
 
 pub async fn music_cover_proxy(
-    State(state): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     method: Method,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
@@ -2034,7 +2035,7 @@ pub async fn music_cover_proxy(
 }
 
 pub async fn music_import_external_parse(
-    State(state): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     body: axum::body::Bytes,
 ) -> Response {
     let val = match parse_json_body(&body, false) {

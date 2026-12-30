@@ -278,10 +278,10 @@ pub fn is_acceptable_candidate(
     }
     let track_lower = format!("{} {}", track.title, track.artist).to_lowercase();
     let cand_lower = format!("{cand_title} {cand_artist}").to_lowercase();
-    let has_unwanted = UNWANTED_KEYWORDS
-        .iter()
-        .any(|kw| has_keyword(&cand_lower, kw) && !has_keyword(&track_lower, kw));
-    if has_unwanted && computed < 70 {
+    // A strong artist match cannot turn a cover or a live take into the original.
+    if UNWANTED_KEYWORDS.iter().any(|kw| {
+        has_keyword(&cand_lower, kw) != has_keyword(&track_lower, kw)
+    }) {
         return false;
     }
     true
@@ -988,8 +988,8 @@ impl AudioResolver {
                     "client": {
                         "clientName": "WEB_REMIX",
                         "clientVersion": "1.20250101.01.00",
-                        "hl": "en",
-                        "gl": "US"
+                        "hl": "ru",
+                        "gl": "RU"
                     }
                 },
                 "query": q,

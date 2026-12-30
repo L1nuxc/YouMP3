@@ -11,7 +11,8 @@ use crate::db::backup::{export_collections, import_collections};
 use crate::db::MusicDb;
 use crate::models::{CatalogMeta, Job, Preferences, Settings};
 use crate::services::catalog::CatalogService;
-use crate::services::firebase_sync::FirebaseSync;
+use crate::services::firebase_sync::{FirebaseConfig, FirebaseSession, FirebaseSync};
+use sha2::{Digest, Sha256};
 use crate::services::jobs::{pump_jobs, terminate_pid};
 use crate::services::resolver::AudioResolver;
 use crate::services::{
@@ -55,6 +56,12 @@ pub struct AppConfig {
 }
 
 pub struct AppState {
+    // Only the server root selects the active instance. In-flight requests keep
+    // their original Arc, so writes can never migrate to a new account.
+    active_profile: RwLock<Option<Arc<Self>>>,
+    pub profile_switch: tokio::sync::Mutex<()>,
+    auth_root: PathBuf,
+    pub profile_epoch: String,
     pub root_dir: PathBuf,
     pub downloads_dir: PathBuf,
     pub ytdlp: PathBuf,
@@ -82,7 +89,48 @@ pub struct AppState {
 }
 
 impl AppState {
+    pub fn active(self: &Arc<Self>) -> Arc<Self> {
+        self.active_profile.read().clone().unwrap_or_else(|| self.clone())
+    }
+
     pub async fn init(cfg: AppConfig) -> Result<Arc<Self>> {
+        let auth_root = cfg.downloads_dir.clone();
+        let (config, session) = FirebaseSync::credentials(&auth_root);
+        let state = Self::open_profile(cfg, auth_root, config, session).await?;
+        state.firebase_sync.activate(false);
+        Ok(state)
+    }
+
+    pub async fn switch_profile(self: &Arc<Self>, previous: &Arc<Self>, session: Option<FirebaseSession>) -> Result<Arc<Self>> {
+        if !Arc::ptr_eq(previous, &self.active()) {
+            return Err(anyhow!("Аккаунт уже изменился"));
+        }
+        let config = previous.firebase_sync.get_web_config()
+            .ok_or_else(|| anyhow!("Не настроен Firebase"))?;
+        if session.as_ref().is_some_and(|s| s.project_id != config.project_id || s.uid.is_empty()) {
+            return Err(anyhow!("Неверный профиль Firebase"));
+        }
+        let cfg = AppConfig {
+            root_dir: self.root_dir.clone(),
+            downloads_dir: self.auth_root.clone(),
+            exports_dir: dirs::download_dir().unwrap_or_default().to_string_lossy().to_string(),
+            ytdlp: self.ytdlp.clone(), ffmpeg: self.ffmpeg.clone(),
+            search_plugins_dir: self.search_plugins_dir.clone(),
+        };
+        let next = Self::open_profile(cfg, self.auth_root.clone(), config, session.clone()).await?;
+        next.port.store(self.port.load(Ordering::SeqCst), Ordering::SeqCst);
+        previous.firebase_sync.retire(session.as_ref())?;
+        *self.active_profile.write() = Some(next.clone());
+        previous.listener.resolver.close();
+        next.firebase_sync.activate(true);
+        pump_jobs(next.clone());
+        Ok(next)
+    }
+
+    async fn open_profile(mut cfg: AppConfig, auth_root: PathBuf, config: FirebaseConfig,
+        session: Option<FirebaseSession>) -> Result<Arc<Self>> {
+        cfg.downloads_dir = profile_directory(&auth_root, &config.project_id,
+            session.as_ref().map(|s| s.uid.as_str()))?;
         fs::create_dir_all(&cfg.downloads_dir).await?;
         let warnings = Mutex::new(Vec::new());
 
@@ -219,9 +267,13 @@ impl AppState {
         listener_resolver.spawn_startup_warmup();
 
         let firebase_sync =
-            FirebaseSync::new(&cfg.downloads_dir, listener_db.clone(), http_client.clone());
+            FirebaseSync::new(&auth_root, listener_db.clone(), http_client.clone(), config, session);
 
         Ok(Arc::new(Self {
+            active_profile: RwLock::new(None),
+            profile_switch: tokio::sync::Mutex::new(()),
+            auth_root,
+            profile_epoch: Uuid::new_v4().to_string(),
             root_dir: cfg.root_dir,
             downloads_dir: cfg.downloads_dir,
             ytdlp: cfg.ytdlp,
@@ -577,6 +629,9 @@ impl AppState {
     }
 
     pub fn shutdown(&self) {
+        if let Some(active) = self.active_profile.read().as_ref() {
+            active.shutdown();
+        }
         self.firebase_sync.stop_timers();
         self.listener.resolver.close();
         for pid in self.active_pids.iter() {
@@ -584,6 +639,29 @@ impl AppState {
         }
         self.active_pids.clear();
     }
+}
+
+// Assign the pre-1.1.3 library once, without moving or copying audio files.
+// The key comes from verified credentials, never from a client-supplied path.
+fn profile_directory(root: &Path, project: &str, uid: Option<&str>) -> Result<PathBuf> {
+    let key = match uid {
+        Some(uid) => hex::encode(Sha256::digest(serde_json::to_vec(&(project, uid))?)),
+        None => "guest".into(),
+    };
+    std::fs::create_dir_all(root)?;
+    let marker = root.join("library-owner.json");
+    let owner = match std::fs::read(&marker) {
+        Ok(bytes) => serde_json::from_slice::<String>(&bytes)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new().create_new(true).write(true).open(marker)?;
+            file.write_all(&serde_json::to_vec(&key)?)?;
+            file.sync_all()?;
+            key.clone()
+        }
+        Err(e) => return Err(e.into()),
+    };
+    Ok(if key == owner { root.to_owned() } else { root.join("profiles").join(key) })
 }
 
 pub fn resolve_default_config(resource_dir: Option<PathBuf>) -> AppConfig {

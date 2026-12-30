@@ -26,7 +26,7 @@ const CSP_AUTH: &str = "default-src 'self'; script-src 'self' 'unsafe-inline' ht
 
 async fn security_middleware(
     State(state): State<Arc<AppState>>,
-    req: Request,
+    mut req: Request,
     next: Next,
 ) -> Response {
     let host = req
@@ -53,7 +53,14 @@ async fn security_middleware(
 
     let path = req.uri().path().to_string();
     let method = req.method().clone();
-    if state.in_maintenance.load(Ordering::SeqCst)
+    let active = state.active();
+    if req.headers().get("x-yoump3-profile").is_some_and(|epoch|
+        epoch.as_bytes() != active.profile_epoch.as_bytes()) {
+        return (StatusCode::CONFLICT, [("x-yoump3-profile-changed", "1")],
+            Json(json!({"error":"Аккаунт изменился"}))).into_response();
+    }
+    req.extensions_mut().insert(active.clone());
+    if active.in_maintenance.load(Ordering::SeqCst)
         && method == Method::POST
         && !path.starts_with("/api/auth/")
         && !path.starts_with("/api/desktop/")
@@ -67,6 +74,10 @@ async fn security_middleware(
 
     let mut resp = next.run(req).await;
     let headers = resp.headers_mut();
+    if path.starts_with("/api/") {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+        headers.insert("x-yoump3-profile", HeaderValue::from_str(&active.profile_epoch).unwrap());
+    }
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),

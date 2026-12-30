@@ -720,17 +720,16 @@ fn deduplicate_tracks_smart(tracks: Vec<Track>) -> Vec<Track> {
                 continue;
             }
         }
-        let sig = format!("{}|{}", artist_key(&t.artist), norm_text(&t.title));
-        if sig.len() > 2 && seen_sig.contains(&sig) {
+        let sig = format!("{}|{}|{}|{}|{}", t.artist_id, artist_key(&t.artist),
+            norm_text(&t.title), t.duration_sec.round(), t.isrc);
+        if t.artist_id != 0 && t.duration_sec > 0.0 && seen_sig.contains(&sig) {
             continue;
         }
         seen_id.insert(t.id.clone());
         if let Some(k) = isrc_key {
             seen_id.insert(k);
         }
-        if sig.len() > 2 {
-            seen_sig.insert(sig);
-        }
+        seen_sig.insert(sig);
         out.push(t);
     }
     out

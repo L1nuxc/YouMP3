@@ -548,10 +548,15 @@ impl MusicDb {
     }
 
     pub fn set_favorite(&self, track_id: &str, fav: bool) -> Option<Track> {
+        self.set_favorite_at(track_id, fav, now_ms())
+    }
+
+    pub fn set_favorite_at(&self, track_id: &str, fav: bool, at: i64) -> Option<Track> {
         let conn = self.conn.lock();
         let _ = conn.execute(
-            "UPDATE tracks SET is_favorite = ?1 WHERE id = ?2",
-            params![i64::from(fav), track_id],
+            "UPDATE tracks SET added_at=CASE WHEN ?1=1 AND is_favorite=0 THEN ?3 ELSE added_at END,
+                is_favorite = ?1 WHERE id = ?2",
+            params![i64::from(fav), track_id, at],
         );
         let key = format!("favorites:{track_id}");
         if fav {
@@ -562,7 +567,7 @@ impl MusicDb {
         } else {
             let _ = conn.execute(
                 "INSERT INTO sync_tombstones (entity_key, collection, doc_id, deleted_at) VALUES (?1, 'favorites', ?2, ?3) ON CONFLICT(entity_key) DO UPDATE SET deleted_at = excluded.deleted_at",
-                params![key, track_id, now_ms()],
+                params![key, track_id, at],
             );
         }
         Self::get_track_conn(&conn, track_id)
@@ -798,6 +803,34 @@ impl MusicDb {
         }
         tx.commit()?;
         Self::get_playlist_conn(&conn, &id).ok_or_else(|| anyhow!("Failed to load created playlist"))
+    }
+
+    /// An authoritative cloud snapshot replaces membership, including an empty
+    /// list. Local edits made during the pull win over an older remote snapshot.
+    pub fn apply_synced_playlist(&self, p: &Playlist) -> Result<()> {
+        if !PLAYLIST_ID_RE.is_match(&p.id) || p.title.trim().is_empty() {
+            return Err(anyhow!("Некорректный плейлист в облаке"));
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        if tx.query_row("SELECT EXISTS(SELECT 1 FROM playlists WHERE id=?1 AND updated_at>=?2
+            UNION ALL SELECT 1 FROM sync_tombstones WHERE entity_key='playlists:' || ?1 AND deleted_at>=?2)",
+            params![p.id, p.updated_at], |r| r.get::<_, bool>(0))? { return Ok(()); }
+        tx.execute("INSERT INTO playlists(id,title,description,cover_url,created_at,updated_at)
+            VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(id) DO UPDATE SET title=excluded.title,
+            description=excluded.description, cover_url=excluded.cover_url, updated_at=excluded.updated_at",
+            params![p.id,p.title,p.description,p.cover_url,p.created_at,p.updated_at])?;
+        tx.execute("DELETE FROM playlist_tracks WHERE playlist_id=?1", params![p.id])?;
+        let mut ids = HashSet::new();
+        for track in &p.tracks {
+            let id = upsert_track_conn(&tx, track)?;
+            if !ids.insert(id.clone()) { continue; }
+            tx.execute("INSERT INTO playlist_tracks(playlist_id,track_id,position,added_at)
+                VALUES (?1,?2,?3,?4)", params![p.id, id, (ids.len()-1) as i64, p.updated_at])?;
+        }
+        tx.execute("DELETE FROM sync_tombstones WHERE entity_key='playlists:' || ?1", params![p.id])?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn update_playlist(

@@ -52,6 +52,8 @@ impl Default for FirebaseConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FirebaseSession {
+    #[serde(default)]
+    pub project_id: String,
     pub uid: String,
     #[serde(default)]
     pub email: String,
@@ -274,6 +276,14 @@ fn sync_safe_url(url: &str) -> String {
     }
 }
 
+// Older Firestore rules only allow four source names. Restore catalog
+// provenance from the provider-qualified ID when reading these documents.
+fn cloud_source(id: &str, doc: &Map<String, Value>) -> String {
+    if id.starts_with("ym:") { return "yandex".into(); }
+    if id.starts_with("it:") { return "itunes".into(); }
+    doc.get("source").and_then(Value::as_str).unwrap_or("deezer").into()
+}
+
 fn compact_track(t: &Track) -> Value {
     let src = match t.source.as_str() {
         "deezer" | "youtube" | "soundcloud" | "local" => t.source.as_str(),
@@ -325,10 +335,11 @@ pub struct FirebaseSync {
     client: Client,
     inner: Mutex<SyncInner>,
     sync_lock: tokio::sync::Mutex<()>,
+    cancelled: tokio::sync::watch::Sender<bool>,
 }
 
 impl FirebaseSync {
-    pub fn new(downloads_dir: &Path, db: Arc<MusicDb>, client: Client) -> Arc<Self> {
+    pub fn credentials(downloads_dir: &Path) -> (FirebaseConfig, Option<FirebaseSession>) {
         let config_path = downloads_dir.join("firebase-config.json");
         let session_path = downloads_dir.join("firebase-session.json");
         let config = std::env::var("YOUMP3_FIREBASE_CONFIG")
@@ -336,7 +347,17 @@ impl FirebaseSync {
             .and_then(|raw| parse_firebase_config(&Value::String(raw)).ok())
             .or_else(|| read_json_safe::<FirebaseConfig>(&config_path))
             .unwrap_or_default();
-        let session = read_json_safe::<FirebaseSession>(&session_path);
+        let session = read_json_safe::<FirebaseSession>(&session_path).filter(|s| {
+            !s.uid.is_empty() && !s.refresh_token.is_empty()
+                && (s.project_id.is_empty() || s.project_id == config.project_id)
+        });
+        (config, session)
+    }
+
+    pub fn new(downloads_dir: &Path, db: Arc<MusicDb>, client: Client,
+        config: FirebaseConfig, session: Option<FirebaseSession>) -> Arc<Self> {
+        let config_path = downloads_dir.join("firebase-config.json");
+        let session_path = downloads_dir.join("firebase-session.json");
         let last_synced_at = db
             .get_sync_meta("lastSyncedAt")
             .and_then(|s| s.parse::<i64>().ok())
@@ -358,16 +379,19 @@ impl FirebaseSync {
                 stopped: false,
             }),
             sync_lock: tokio::sync::Mutex::new(()),
+            cancelled: tokio::sync::watch::channel(false).0,
         });
 
-        let should_pull = {
-            let g = arc.inner.lock();
-            !g.config.project_id.is_empty() && g.session.is_some()
-        };
-        if should_pull {
-            arc.start_periodic_pull();
-        }
         arc
+    }
+
+    pub fn activate(self: &Arc<Self>, immediate: bool) {
+        if !self.get_state().signed_in { return; }
+        self.start_periodic_pull();
+        if immediate {
+            let me = self.clone();
+            tokio::spawn(async move { me.sync_now().await; });
+        }
     }
 
     pub fn get_state(&self) -> AuthPublicState {
@@ -405,6 +429,10 @@ impl FirebaseSync {
         let parsed = parse_firebase_config(input)?;
         {
             let mut g = self.inner.lock();
+            if g.stopped || g.session.is_some() {
+                return Err(anyhow!("Сначала выйдите из аккаунта"));
+            }
+            g.pending_states.clear();
             g.config = parsed.clone();
             g.last_error.clear();
         }
@@ -431,7 +459,7 @@ impl FirebaseSync {
             .unwrap_or(false)
     }
 
-    pub async fn complete_google_login(self: &Arc<Self>, payload: &Value) -> Result<AuthPublicState, (u16, String)> {
+    pub async fn verify_google_login(&self, payload: &Value) -> Result<FirebaseSession, (u16, String)> {
         let state = payload.get("state").and_then(|v| v.as_str()).unwrap_or("");
         if !self.consume_auth_state(state) {
             return Err((403, "Недействительный или истёкший токен входа".into()));
@@ -445,12 +473,26 @@ impl FirebaseSync {
         if uid.is_empty() || id_token.is_empty() || refresh_token.is_empty() {
             return Err((400, "Неполные данные авторизации Google".into()));
         }
+        let config = self.inner.lock().config.clone();
+        let url = format!("https://identitytoolkit.googleapis.com/v1/accounts:lookup?key={}",
+            urlencoding::encode(&config.api_key));
+        let response = self.client.post(url).json(&json!({"idToken": id_token}))
+            .timeout(Duration::from_secs(12)).send().await
+            .map_err(|_| (503, "Не удалось проверить вход в Google".into()))?;
+        if !response.status().is_success() {
+            return Err((403, "Firebase не подтвердил вход".into()));
+        }
+        let account: Value = response.json().await.map_err(|_| (502, "Некорректный ответ Firebase".into()))?;
+        if account.pointer("/users/0/localId").and_then(Value::as_str) != Some(uid) {
+            return Err((403, "Аккаунт не совпадает с сессией Google".into()));
+        }
         let expires_in = payload
             .get("expiresIn")
             .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
             .unwrap_or(3600)
             .max(60);
         let sess = FirebaseSession {
+            project_id: config.project_id,
             uid: uid.to_string(),
             email: payload
                 .get("email")
@@ -471,31 +513,30 @@ impl FirebaseSync {
             refresh_token: refresh_token.to_string(),
             expires_at: now_ms() + expires_in * 1000,
         };
-        {
-            let mut g = self.inner.lock();
-            g.session = Some(sess.clone());
-            g.last_error.clear();
-            g.stopped = false;
-        }
-        write_json_safe(&self.session_path, &sess);
-        self.start_periodic_pull();
-        let _ = self.sync_now().await;
-        Ok(self.get_state())
+        Ok(sess)
     }
 
-    pub fn logout(&self) -> AuthPublicState {
-        {
-            let mut g = self.inner.lock();
-            g.session = None;
-            g.status = "idle".to_string();
-            g.last_error.clear();
-            g.push_generation += 1;
+    // The old instance never acquires the incoming user's credentials. Token
+    // refresh and session replacement share this lock, including the disk write.
+    pub fn retire(&self, next: Option<&FirebaseSession>) -> Result<()> {
+        let mut g = self.inner.lock();
+        if let Some(session) = next {
+            let tmp = self.session_path.with_extension("json.tmp");
+            std::fs::write(&tmp, serde_json::to_vec(session)?)?;
+            std::fs::rename(tmp, &self.session_path)?;
+        } else if let Err(e) = std::fs::remove_file(&self.session_path) {
+            if e.kind() != std::io::ErrorKind::NotFound { return Err(e.into()); }
         }
-        let _ = std::fs::remove_file(&self.session_path);
-        self.get_state()
+        self.cancelled.send_replace(true);
+        g.stopped = true;
+        g.pending_states.clear();
+        g.session = None;
+        g.push_generation += 1;
+        Ok(())
     }
 
     pub fn stop_timers(&self) {
+        self.cancelled.send_replace(true);
         self.inner.lock().stopped = true;
     }
 
@@ -584,17 +625,20 @@ impl FirebaseSync {
             .get("expires_in")
             .and_then(|v| v.as_str().and_then(|s| s.parse::<i64>().ok()).or_else(|| v.as_i64()))
             .unwrap_or(3600);
-        let updated = {
+        if new_id.is_empty() || data.get("user_id").and_then(Value::as_str) != Some(sess.uid.as_str()) {
+            return Err(anyhow!("Не удалось подтвердить владельца сессии"));
+        }
+        {
             let mut g = self.inner.lock();
+            if g.stopped { return Err(anyhow!("Сессия закрыта")); }
             if let Some(s) = g.session.as_mut() {
                 s.id_token = new_id.clone();
                 s.refresh_token = new_refresh;
                 s.expires_at = now_ms() + exp_sec * 1000;
             }
-            g.session.clone()
-        };
-        if let Some(s) = updated {
-            write_json_safe(&self.session_path, &s);
+            if let Some(s) = g.session.as_ref() {
+                write_json_safe(&self.session_path, s);
+            }
         }
         Ok(new_id)
     }
@@ -708,18 +752,25 @@ impl FirebaseSync {
     pub async fn sync_now(&self) -> AuthPublicState {
         let can_sync = {
             let g = self.inner.lock();
-            !g.config.project_id.is_empty() && g.session.is_some()
+            !g.stopped && !g.config.project_id.is_empty() && g.session.is_some()
         };
         if !can_sync {
             return self.get_state();
         }
         let _guard = self.sync_lock.lock().await;
+        let mut cancelled = self.cancelled.subscribe();
+        if *cancelled.borrow() { return self.get_state(); }
         {
             let mut g = self.inner.lock();
             g.status = "syncing".to_string();
             g.last_error.clear();
         }
-        match self.run_sync_inner().await {
+        let result = tokio::select! {
+            biased;
+            _ = cancelled.changed() => return self.get_state(),
+            result = self.run_sync_inner() => result,
+        };
+        match result {
             Ok(now) => {
                 self.db.set_sync_meta("lastSyncedAt", &now.to_string());
                 let mut g = self.inner.lock();
@@ -816,7 +867,7 @@ impl FirebaseSync {
                 if del_at >= local_favs.get(tid).map(|t| t.added_at).unwrap_or(0)
                     && local_favs.contains_key(tid)
                 {
-                    self.db.set_favorite(tid, false);
+                    self.db.set_favorite_at(tid, false, del_at);
                 }
             } else if r.get("isFavorite").and_then(|v| v.as_bool()).unwrap_or(false)
                 && ts > local_del
@@ -824,11 +875,7 @@ impl FirebaseSync {
             {
                 let _ = self.db.upsert_track(&Track {
                     id: tid.clone(),
-                    source: r
-                        .get("source")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("deezer")
-                        .to_string(),
+                    source: cloud_source(tid, r),
                     title: r.get("title").and_then(|v| v.as_str()).unwrap_or("").into(),
                     artist: r.get("artist").and_then(|v| v.as_str()).unwrap_or("").into(),
                     artist_id: r.get("artistId").and_then(|v| v.as_i64()).unwrap_or(0),
@@ -840,7 +887,7 @@ impl FirebaseSync {
                     added_at: r.get("addedAt").and_then(|v| v.as_i64()).unwrap_or(now),
                     ..Default::default()
                 });
-                self.db.set_favorite(tid, true);
+                self.db.set_favorite_at(tid, true, ts);
                 self.db.clear_tombstone("favorites", tid);
             }
         }
@@ -857,7 +904,7 @@ impl FirebaseSync {
             };
             if should_push {
                 let c = compact_track(t);
-                let _ = self
+                self
                     .put_doc(
                         "favorites",
                         &safe_doc_id(tid),
@@ -878,7 +925,7 @@ impl FirebaseSync {
                             "deletedAt": null,
                         }),
                     )
-                    .await;
+                    .await?;
             }
         }
         for tb in self.db.get_tombstones() {
@@ -892,16 +939,16 @@ impl FirebaseSync {
                         patched.insert("isFavorite".into(), Value::Bool(false));
                         patched.insert("updatedAt".into(), json!(tb.deleted_at));
                         patched.insert("deletedAt".into(), json!(tb.deleted_at));
-                        let _ = self
+                        self
                             .put_doc("favorites", &safe_doc_id(&tb.doc_id), Value::Object(patched))
-                            .await;
+                            .await?;
                     }
                 }
             }
         }
 
         // --- Merge Playlists ---
-        let mut local_pls: HashMap<String, crate::models::Playlist> = self
+        let local_pls: HashMap<String, crate::models::Playlist> = self
             .db
             .get_playlists()
             .into_iter()
@@ -946,7 +993,7 @@ impl FirebaseSync {
                                     return None;
                                 }
                                 Some(Track {
-                                    id,
+                                    id: id.clone(),
                                     title: t.get("title").and_then(|v| v.as_str()).unwrap_or("").into(),
                                     artist: t.get("artist").and_then(|v| v.as_str()).unwrap_or("").into(),
                                     artist_id: t.get("artistId").and_then(|v| v.as_i64()).unwrap_or(0),
@@ -954,11 +1001,7 @@ impl FirebaseSync {
                                     album_id: t.get("albumId").and_then(|v| v.as_i64()).unwrap_or(0),
                                     duration_sec: t.get("durationSec").and_then(|v| v.as_f64()).unwrap_or(0.0),
                                     cover_url: t.get("coverUrl").and_then(|v| v.as_str()).unwrap_or("").into(),
-                                    source: t
-                                        .get("source")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("deezer")
-                                        .into(),
+                                    source: cloud_source(&id, t.as_object()?),
                                     source_url: t.get("sourceUrl").and_then(|v| v.as_str()).unwrap_or("").into(),
                                     ..Default::default()
                                 })
@@ -966,31 +1009,27 @@ impl FirebaseSync {
                             .collect()
                     })
                     .unwrap_or_default();
-                if let Some(l) = local {
-                    self.db.update_playlist(
-                        pid,
-                        r.get("title").and_then(|v| v.as_str()).or(Some(&l.title)),
-                        r.get("description").and_then(|v| v.as_str()),
-                        r.get("coverUrl").and_then(|v| v.as_str()),
-                    );
-                    if !tracks.is_empty() {
-                        let _ = self.db.upsert_tracks(&tracks);
-                        let ids: Vec<String> = tracks.iter().map(|t| t.id.clone()).collect();
-                        self.db.reorder_playlist_tracks(pid, &ids);
-                    }
-                } else {
-                    let _ = self.db.upsert_tracks(&tracks);
-                    if let Ok(created) = self.db.create_playlist(
-                        Some(pid),
-                        r.get("title").and_then(|v| v.as_str()).unwrap_or("Плейлист"),
-                        r.get("description").and_then(|v| v.as_str()).unwrap_or(""),
-                        r.get("coverUrl").and_then(|v| v.as_str()).unwrap_or(""),
-                        &tracks,
-                        &[],
-                    ) {
-                        local_pls.insert(created.id.clone(), created);
-                    }
+                let mut tracks = tracks;
+                // Older clients may only send IDs. Do not erase a local list
+                // when the metadata required to reconstruct it is missing.
+                if let Some(ids) = r.get("trackIds").and_then(Value::as_array) {
+                    let mut by_id: HashMap<_,_> = tracks.into_iter().map(|t| (t.id.clone(), t)).collect();
+                    tracks = ids.iter().map(|id| {
+                        let id = id.as_str().ok_or_else(|| anyhow!("Некорректный ID трека"))?;
+                        by_id.remove(id).or_else(|| self.db.get_track(id))
+                            .ok_or_else(|| anyhow!("Не хватает данных трека в облачном плейлисте"))
+                    }).collect::<Result<Vec<_>>>()?;
+                } else if r.get("tracks").and_then(Value::as_array).is_none_or(|a| a.len() != tracks.len()) {
+                    continue;
                 }
+                self.db.apply_synced_playlist(&crate::models::Playlist {
+                    id: pid.clone(),
+                    title: r.get("title").and_then(Value::as_str).unwrap_or("Плейлист").into(),
+                    description: r.get("description").and_then(Value::as_str).unwrap_or("").into(),
+                    cover_url: r.get("coverUrl").and_then(Value::as_str).unwrap_or("").into(),
+                    created_at: r.get("createdAt").and_then(Value::as_i64).unwrap_or(r_updated),
+                    updated_at: r_updated, tracks,
+                })?;
             }
         }
         for (pid, p) in &local_pls {
@@ -1002,7 +1041,7 @@ impl FirebaseSync {
             if !remote_pl_map.contains_key(pid) || p.updated_at > r_updated {
                 let compact_tracks: Vec<Value> = p.tracks.iter().map(compact_track).collect();
                 let track_ids: Vec<String> = p.tracks.iter().map(|t| t.id.clone()).collect();
-                let _ = self
+                self
                     .put_doc(
                         "playlists",
                         &safe_doc_id(pid),
@@ -1018,7 +1057,7 @@ impl FirebaseSync {
                             "deletedAt": null,
                         }),
                     )
-                    .await;
+                    .await?;
             }
         }
         for tb in self.db.get_tombstones() {
@@ -1027,7 +1066,7 @@ impl FirebaseSync {
                     if r.get("deletedAt").and_then(|v| v.as_i64()).is_none()
                         && tb.deleted_at > r.get("updatedAt").and_then(|v| v.as_i64()).unwrap_or(0)
                     {
-                        let _ = self
+                        self
                             .put_doc(
                                 "playlists",
                                 &safe_doc_id(&tb.doc_id),
@@ -1043,7 +1082,7 @@ impl FirebaseSync {
                                     "deletedAt": tb.deleted_at,
                                 }),
                             )
-                            .await;
+                            .await?;
                     }
                 }
             }

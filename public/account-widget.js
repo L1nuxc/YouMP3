@@ -37,6 +37,7 @@ export function mountAccountWidget({ slot, api, onToast, onSynced }) {
     error: '',
   };
   let editingConfig = false;
+  let initialized = false;
   let pollTimer = null;
   const settings = document.querySelector('#account-settings-slot');
   let successTimer;
@@ -82,7 +83,7 @@ export function mountAccountWidget({ slot, api, onToast, onSynced }) {
       if (authState.signedIn) settings.innerHTML = signedContent(false);
       else
         settings.innerHTML =
-          '<div class="pref-row"><div>Синхронизация библиотеки<p>Любимое, плейлисты и альбомы на ваших устройствах</p></div><button type="button" data-aw-connect>Войти</button></div>';
+          '<div class="pref-row"><div>Гостевая библиотека<p>Войдите, чтобы открыть свои лайки и плейлисты. Гостевые треки останутся на этом устройстве.</p></div><button type="button" data-aw-connect>Войти</button></div>';
     }
     if (editingConfig || !authState.configured) {
       popover.innerHTML = `
@@ -101,7 +102,7 @@ export function mountAccountWidget({ slot, api, onToast, onSynced }) {
         <header class="aw-header">
           <strong>Синхронизация YouMP3</strong>
         </header>
-        <p class="aw-hint">Вход только через Google. Лайки, плейлисты и альбомы синхронизируются между ПК и Android.</p>
+        <p class="aw-hint">У каждого аккаунта своя библиотека. Гостевые лайки и плейлисты останутся на этом устройстве.</p>
         <button type="button" class="aw-google-btn" data-aw-login>
           ${GOOGLE_G_SVG}<span>Войти через Google</span>
         </button>
@@ -138,7 +139,9 @@ export function mountAccountWidget({ slot, api, onToast, onSynced }) {
           <div role="status" class="aw-sync-line${authState.status === 'error' ? ' is-error' : ''}">${esc(statusText)}</div></div>
           <button type="button" aria-label="Синхронизировать" class="music-btn-secondary" data-aw-sync${authState.status === 'syncing' ? ' disabled' : ''}><span>Синхронизировать</span></button>
         </div>
-        <div class="aw-links">${inMenu ? '<button type="button" class="aw-link" data-aw-settings>Настройки аккаунта</button>' : ''}
+        ${inMenu ? '<button type="button" class="aw-link" data-aw-settings>Настройки аккаунта</button>' : ''}
+        <div class="aw-links">
+        <button type="button" class="aw-link" data-aw-login>Сменить аккаунт</button>
         <button type="button" class="aw-link" data-aw-logout ${syncing ? 'disabled' : ''}>Выйти</button></div>`;
   }
 
@@ -153,14 +156,16 @@ export function mountAccountWidget({ slot, api, onToast, onSynced }) {
   async function refreshState() {
     try {
       const next = await api('/api/auth/state');
-      const wasSignedIn = authState.signedIn;
+      if (initialized && next.user?.uid !== authState.user?.uid) {
+        window.yoump3ProfileChanged();
+        return;
+      }
+      const synced = next.lastSyncedAt && next.lastSyncedAt !== authState.lastSyncedAt;
+      initialized = true;
       authState = next;
       renderPill();
       if (!editingConfig) renderPopover();
-      if (!wasSignedIn && next.signedIn) {
-        if (pollTimer) onToast?.('Вход выполнен');
-        onSynced?.();
-      }
+      if (synced) onSynced?.();
     } catch {
       /* ignore transient */
     }
@@ -172,7 +177,7 @@ export function mountAccountWidget({ slot, api, onToast, onSynced }) {
     pollTimer = setInterval(async () => {
       attempts++;
       await refreshState();
-      if (authState.signedIn || attempts > 60) {
+      if (attempts > 60) {
         clearInterval(pollTimer);
         pollTimer = null;
       }
@@ -233,6 +238,7 @@ export function mountAccountWidget({ slot, api, onToast, onSynced }) {
     }
     if (event.target.closest('[data-aw-login]')) {
       try {
+        await window.yoump3FlushPreferences?.();
         const res = await api('/api/auth/google/start', { method: 'POST' });
         if (window.desktop?.openAuthUrl) {
           await window.desktop.openAuthUrl(res.authUrl);
@@ -269,10 +275,9 @@ export function mountAccountWidget({ slot, api, onToast, onSynced }) {
     }
     if (event.target.closest('[data-aw-logout]')) {
       try {
-        authState = await api('/api/auth/logout', { method: 'POST' });
-        renderPill();
-        renderPopover();
-        onToast?.('Вы вышли из аккаунта Google');
+        await window.yoump3FlushPreferences?.();
+        await api('/api/auth/logout', { method: 'POST' });
+        window.yoump3ProfileChanged();
       } catch (err) {
         onToast?.(err?.message || 'Не удалось выйти');
       }
@@ -299,10 +304,20 @@ export function mountAccountWidget({ slot, api, onToast, onSynced }) {
             : formatSyncTime(authState.lastSyncedAt);
     }
   }
+  let ticks = 0;
   setInterval(() => {
-    if (authState.signedIn && !syncing && authState.status !== 'syncing' && !document.hidden)
-      showSyncState();
-  }, 60000);
+    if (
+      authState.signedIn &&
+      !syncing &&
+      !pollTimer &&
+      !document.hidden &&
+      (authState.status === 'syncing' || ++ticks % 15 === 0)
+    )
+      void refreshState();
+  }, 2000);
+  window.addEventListener('focus', () => {
+    if (!syncing && !editingConfig) void refreshState();
+  });
   renderPill();
   void refreshState();
 

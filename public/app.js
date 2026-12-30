@@ -218,6 +218,12 @@ const musicEngine = new MusicPlayer({
 let awaitingSession = true;
 let saveTimer;
 let lastSave = 0;
+window.addEventListener('yoump3-profile-changing', () => {
+  awaitingSession = false;
+  musicEngine.reset();
+  clearTimeout(saveTimer);
+  if (navigator.mediaSession) navigator.mediaSession.metadata = null;
+});
 
 function savePlayback() {
   clearTimeout(saveTimer);

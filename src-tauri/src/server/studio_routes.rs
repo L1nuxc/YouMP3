@@ -7,7 +7,8 @@ use crate::utils::media::range_header;
 use crate::utils::now_ms;
 use crate::AppState;
 use axum::body::Body;
-use axum::extract::{Path as AxumPath, Query, State};
+use axum::extract::{Path as AxumPath, Query};
+use axum::Extension;
 use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -45,17 +46,17 @@ fn parse_obj(bytes: &[u8]) -> Result<Value, Response> {
     Ok(v)
 }
 
-pub async fn get_health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+pub async fn get_health(Extension(state): Extension<Arc<AppState>>) -> impl IntoResponse {
     Json(state.get_health().await)
 }
 
-pub async fn get_preferences(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+pub async fn get_preferences(Extension(state): Extension<Arc<AppState>>) -> impl IntoResponse {
     let prefs = state.preferences.read().clone();
     Json(prefs)
 }
 
 pub async fn post_preferences(
-    State(state): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     body: axum::body::Bytes,
 ) -> Response {
     if body.len() > 2 * 1024 * 1024 {
@@ -72,12 +73,12 @@ pub async fn post_preferences(
     Json(json!({ "ok": true })).into_response()
 }
 
-pub async fn get_settings(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+pub async fn get_settings(Extension(state): Extension<Arc<AppState>>) -> impl IntoResponse {
     Json(state.settings.read().clone())
 }
 
 pub async fn post_settings(
-    State(state): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     body: axum::body::Bytes,
 ) -> Response {
     let val = match parse_obj(&body) {
@@ -111,7 +112,7 @@ pub async fn post_settings(
 }
 
 pub async fn get_storage(
-    State(state): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
@@ -145,7 +146,7 @@ pub async fn get_storage(
 }
 
 pub async fn post_storage_clean(
-    State(state): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
     body: axum::body::Bytes,
@@ -200,7 +201,7 @@ pub async fn post_storage_clean(
 }
 
 pub async fn post_library_action(
-    State(state): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     AxumPath((action, id)): AxumPath<(String, String)>,
 ) -> Response {
     if !matches!(action.as_str(), "trash" | "restore" | "retry") {
@@ -243,7 +244,7 @@ pub async fn post_library_action(
 }
 
 pub async fn post_job_action(
-    State(state): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     AxumPath((action, id)): AxumPath<(String, String)>,
     body: axum::body::Bytes,
 ) -> Response {
@@ -306,7 +307,7 @@ pub async fn post_job_action(
 }
 
 pub async fn post_import(
-    State(state): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
     body: Body,
@@ -430,7 +431,7 @@ pub async fn post_import(
 }
 
 pub async fn get_jobs(
-    State(state): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
@@ -498,7 +499,7 @@ pub async fn get_jobs(
 }
 
 pub async fn get_media(
-    State(state): State<Arc<AppState>>,
+    Extension(state): Extension<Arc<AppState>>,
     method: Method,
     headers: HeaderMap,
     AxumPath((kind, id)): AxumPath<(String, String)>,

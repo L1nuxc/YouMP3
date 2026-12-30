@@ -580,32 +580,6 @@ fn has_cyrillic(s: &str) -> bool {
         .any(|c| matches!(c, '\u{0410}'..='\u{044F}' | '\u{0401}' | '\u{0451}'))
 }
 
-fn detect_exotic_scripts(s: &str, out: &mut HashSet<&'static str>) {
-    for c in s.chars() {
-        let script = match c {
-            '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}' => Some("cjk"),
-            '\u{AC00}'..='\u{D7AF}' | '\u{1100}'..='\u{11FF}' => Some("korean"),
-            '\u{3040}'..='\u{30FF}' => Some("japanese"),
-            '\u{0600}'..='\u{06FF}' | '\u{0750}'..='\u{077F}' => Some("arabic"),
-            '\u{0900}'..='\u{097F}' => Some("devanagari"),
-            '\u{0E00}'..='\u{0E7F}' => Some("thai"),
-            '\u{0590}'..='\u{05FF}' => Some("hebrew"),
-            '\u{0370}'..='\u{03FF}' => Some("greek"),
-            _ => None,
-        };
-        if let Some(tag) = script {
-            out.insert(tag);
-        }
-    }
-}
-
-fn has_disallowed_exotic_script(track: &Track, allowed: &HashSet<&'static str>) -> bool {
-    let mut found = HashSet::new();
-    detect_exotic_scripts(&track.title, &mut found);
-    detect_exotic_scripts(&track.artist, &mut found);
-    found.iter().any(|s| !allowed.contains(s))
-}
-
 fn is_noise_track(title: &str, allow_instrumental_version: bool) -> bool {
     let lower = title.to_lowercase();
     if !allow_instrumental_version && lower.contains("instrumental version") {
@@ -1255,7 +1229,7 @@ async fn resolve_artist_on_deezer(
     matches.into_iter().next().map(|(_, a)| a)
 }
 
-/// Resolve an artist name preferring Yandex Music, falling back to Deezer (popularity-gated).
+/// Resolve an artist name by exact normalized title and artist or contributor (popularity-gated).
 async fn resolve_artist_any(
     catalog: &CatalogService,
     name: &str,
@@ -1309,13 +1283,9 @@ async fn resolve_track_any(
                 let got_title = norm_title(&t.title);
                 let got_artist = artist_key(&t.artist);
                 let title_ok = !want_title.is_empty()
-                    && (got_title == want_title
-                        || got_title.contains(&want_title)
-                        || want_title.contains(&got_title));
+                    && got_title == want_title;
                 let artist_ok = !want_artist.is_empty()
                     && (got_artist == want_artist
-                        || got_artist.contains(&want_artist)
-                        || want_artist.contains(&got_artist)
                         || t.contributors
                             .iter()
                             .any(|c| artist_key(&c.name) == want_artist));
@@ -1326,33 +1296,6 @@ async fn resolve_track_any(
         }
     }
 
-    let res = catalog
-        .fetch_deezer(format!("/search/track?q={}&limit=5", urlencoding::encode(&q)))
-        .await
-        .ok()?;
-    let arr = res.get("data")?.as_array()?;
-    for raw in arr {
-        let t = catalog.normalize_deezer_track(raw);
-        if t.id.is_empty() || is_noise_track(&t.title, allow_instrumental) {
-            continue;
-        }
-        let got_title = norm_title(&t.title);
-        let got_artist = artist_key(&t.artist);
-        let title_ok = !want_title.is_empty()
-            && (got_title == want_title
-                || got_title.contains(&want_title)
-                || want_title.contains(&got_title));
-        let artist_ok = !want_artist.is_empty()
-            && (got_artist == want_artist
-                || got_artist.contains(&want_artist)
-                || want_artist.contains(&got_artist)
-                || t.contributors
-                    .iter()
-                    .any(|c| artist_key(&c.name) == want_artist));
-        if title_ok && artist_ok {
-            return Some(t);
-        }
-    }
     None
 }
 
@@ -2242,16 +2185,6 @@ pub async fn generate_personal_wave(
     let liked_set: HashSet<&str> = profile.liked_track_ids.iter().map(|s| s.as_str()).collect();
     let heard_set: HashSet<&str> = profile.all_heard_track_ids.iter().map(|s| s.as_str()).collect();
 
-    // Compute exotic scripts that the user actually listens to (e.g. allow Korean only if user has K-pop seeds)
-    let mut allowed_exotic_scripts: HashSet<&'static str> = HashSet::new();
-    for s in &profile.seed_artists {
-        detect_exotic_scripts(&s.name, &mut allowed_exotic_scripts);
-    }
-    for t in &profile.forgotten_favorites {
-        detect_exotic_scripts(&t.title, &mut allowed_exotic_scripts);
-        detect_exotic_scripts(&t.artist, &mut allowed_exotic_scripts);
-    }
-
     // Collect user genre profile for coherence when mood == "any"
     let mut user_genres: HashSet<String> = HashSet::new();
     for s in &profile.seed_artists {
@@ -2492,9 +2425,6 @@ pub async fn generate_personal_wave(
         if is_noise_track(&track.title, allow_instrumental)
             || is_seo_farm_artist(&track.artist)
         {
-            return;
-        }
-        if has_disallowed_exotic_script(&track, &allowed_exotic_scripts) {
             return;
         }
         if hard_exclude.contains(&track.id)
@@ -3603,23 +3533,6 @@ mod tests {
             .filter(|(t, _)| (1..=10).any(|n| t.id == format!("ym:fam{n}")))
             .count();
         assert_eq!(heard_in_disc, 0, "Discovery mode must include 0 heard tracks");
-    }
-
-    #[test]
-    fn test_exotic_script_guardrail() {
-        let mut allowed = HashSet::new();
-        let ar = mk_track("ym:1", 1, "عربي", "أغنية");
-        let zh = mk_track("ym:2", 2, "歌手", "中文歌");
-        let ko = mk_track("ym:3", 3, "BTS", "봄날");
-        let ru = mk_track("ym:4", 4, "Кино", "Группа крови");
-        assert!(has_disallowed_exotic_script(&ar, &allowed));
-        assert!(has_disallowed_exotic_script(&zh, &allowed));
-        assert!(has_disallowed_exotic_script(&ko, &allowed));
-        assert!(!has_disallowed_exotic_script(&ru, &allowed));
-
-        allowed.insert("korean");
-        assert!(!has_disallowed_exotic_script(&ko, &allowed));
-        assert!(has_disallowed_exotic_script(&ar, &allowed));
     }
 
     #[test]

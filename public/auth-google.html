@@ -102,13 +102,15 @@
           const { initializeApp } = await import(
             'https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js'
           );
-          const { getAuth, GoogleAuthProvider, signInWithPopup } = await import(
+          const { getAuth, GoogleAuthProvider, signInWithPopup, setPersistence, inMemoryPersistence } = await import(
             'https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js'
           );
 
           const app = initializeApp(firebaseConfig);
           const auth = getAuth(app);
+          await setPersistence(auth, inMemoryPersistence);
           const provider = new GoogleAuthProvider();
+          provider.setCustomParameters({ prompt: 'select_account' });
           const result = await signInWithPopup(auth, provider);
           const user = result.user;
           const idToken = await user.getIdToken();
