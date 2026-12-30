@@ -92,6 +92,18 @@ pub async fn post_google_callback(
     }
 }
 
+pub async fn queue(Extension(state): Extension<Arc<AppState>>,body:axum::body::Bytes)->Response{
+    if !state.firebase_sync.get_state().signed_in{return StatusCode::UNAUTHORIZED.into_response()}
+    let data=if body.is_empty(){None}else{
+        let Ok(value)=serde_json::from_slice::<Value>(&body) else{return StatusCode::BAD_REQUEST.into_response()};
+        Some(value)
+    };
+    match state.listener.db.resume_queue(data.as_ref()){
+        Ok(value)=>{if data.is_some(){state.firebase_sync.schedule_push();}Json(value).into_response()},
+        Err(_)=>(StatusCode::BAD_REQUEST,Json(json!({"error":"Для переноса выберите очередь без локальных файлов."}))).into_response()
+    }
+}
+
 pub async fn post_sync(Extension(state): Extension<Arc<AppState>>) -> impl IntoResponse {
     Json(state.firebase_sync.sync_now().await)
 }

@@ -258,6 +258,29 @@ function restorePlayback() {
   if (saved) musicEngine.restoreSession(saved);
 }
 
+$('#queue-send').onclick = async () => {
+  const body = serializePlayback(musicEngine);
+  if (!body) return toast('Выберите трек из обычной очереди');
+  try {
+    await api('/api/auth/queue', { method: 'POST', body });
+    const result = await api('/api/auth/sync', { method: 'POST' });
+    toast(result.status === 'synced' && !result.pending ? 'Очередь сохранена в облаке' : 'Очередь ждёт отправки');
+  } catch (e) { report(e); }
+};
+$('#queue-open').onclick = async () => {
+  if (musicEngine.current && !musicEngine.isRestoredSession) return toast('Сначала завершите текущую очередь');
+  try {
+    await api('/api/auth/sync', { method: 'POST' });
+    const data = await api('/api/auth/queue', { method: 'POST' });
+    const saved = parsePlayback(JSON.stringify(data), jobs, jobToMusicTrack);
+    if (!saved) return toast('Нет сохранённой очереди');
+    if (musicEngine.playing || (musicEngine.current && !musicEngine.isRestoredSession)) return;
+    if (musicEngine.current && !confirm('Открыть сохранённую очередь вместо предыдущей?')) return;
+    musicEngine.restoreSession(saved);
+    toast('Очередь открыта на паузе');
+  } catch (e) { report(e); }
+};
+
 let previousState;
 musicEngine.addEventListener('change', (ev) => {
   if (ev?.detail?.reason === 'volume') return;
@@ -795,7 +818,11 @@ mountAccountWidget({
   slot: $('#account-widget-slot'),
   api,
   onToast: toast,
-  onSynced: () => void musicPlatform.refreshMusicLibrary(),
+  onSynced: async () => {
+    await window.refreshMusicPreferences?.().catch(() => {});
+    await musicPlatform.refreshMusicLibrary();
+    renderTasteArtistsSettings();
+  },
 });
 
 // --- Settings: Favorite Artists, Wave Sources, Genius Token, Hotkeys, Crossfade, Cache ---
@@ -881,6 +908,26 @@ for (const input of document.querySelectorAll('input[data-wave-source]')) {
   });
 }
 
+window.addEventListener('cloud-tuning', () => {
+  activeWaveSources.clear();
+  for (const src of loadWaveSourcesSet()) activeWaveSources.add(src);
+  for (const el of document.querySelectorAll('input[data-wave-source]'))
+    el.checked = activeWaveSources.has(el.dataset.waveSource);
+  updateWaveSourcesBadge();
+});
+if (window.desktop?.windowControl) {
+  window.desktop.windowControl('closeBehavior').then((mode) => {
+    const select = $('#close-behavior');
+    select.value = mode.available && mode.tray ? 'tray' : 'exit';
+    select.disabled = !mode.available;
+    select.dispatchEvent(new Event('sync-select'));
+    $('#close-settings').hidden = false;
+    select.onchange = async () => {
+      try { await window.desktop.setMinimizeToTray(select.value === 'tray'); }
+      catch { select.value = select.value === 'tray' ? 'exit' : 'tray'; select.dispatchEvent(new Event('sync-select')); toast('Не удалось сохранить выбор'); }
+    };
+  }).catch(() => {});
+}
 const geniusTokenInput = $('#genius-api-token-input');
 const geniusTokenSave = $('#genius-api-token-save');
 const updateGeniusBadge = () => {

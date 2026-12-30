@@ -164,18 +164,35 @@
           <div class="page-heading">
             <h1>Настройки</h1>
             <span id="settings-message" role="status"></span>
-            <span class="version-badge">v1.1.4</span>
+            <span class="version-badge">v1.1.5</span>
           </div>
           <div class="settings-card">
             <section id="account-settings">
               <h2>Аккаунт</h2>
               <div id="account-settings-slot"></div>
+              <div id="cloud-queue" hidden>
+                <p class="hint">Перенос очереди между компьютерами без автозапуска</p>
+                <div class="pref-row">
+                  <button type="button" id="queue-send">Сохранить очередь</button>
+                  <button type="button" id="queue-open">Открыть с другого ПК</button>
+                </div>
+              </div>
             </section>
             <section id="updates-settings">
               <h2>Обновления</h2>
               <div class="pref-row">
                 <p id="update-status" role="status"></p>
                 <button id="update-action">Проверить обновления</button>
+              </div>
+            </section>
+            <section id="close-settings" hidden>
+              <h2>Поведение приложения</h2>
+              <div class="pref-row">
+                <label for="close-behavior">При закрытии окна</label>
+                <select id="close-behavior">
+                  <option value="tray">Свернуть в трей</option>
+                  <option value="exit">Полностью выйти</option>
+                </select>
               </div>
             </section>
             <section id="recommendations-settings">

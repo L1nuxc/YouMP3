@@ -74,6 +74,20 @@ async function remotePreferences() {
     throw Error('Invalid preferences');
   return value;
 }
+window.refreshMusicPreferences = async () => {
+  const keys = ['wave-settings', 'wave-sources', 'history-paused-listener'];
+  const before = { ...snapshot };
+  const remote = await remotePreferences();
+  if (switching || restoring) return;
+  let changed = false;
+  for (const key of keys) {
+    if (typeof remote[key] !== 'string' || snapshot[key] !== before[key] || snapshot[key] === remote[key]) continue;
+    snapshot[key] = remote[key];
+    original.call(localStorage, key, remote[key]);
+    changed = true;
+  }
+  if (changed) window.dispatchEvent(new Event('cloud-tuning'));
+};
 function mirror(values) {
   for (const [key, value] of Object.entries(values))
     if (keys.has(key) && typeof value === 'string') original.call(localStorage, key, value);

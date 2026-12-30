@@ -862,3 +862,18 @@ body.music-platform #toast:popover-open {
   margin-top: 8px;
   color: #f6b26b;
 }
+
+#close-behavior {
+  color-scheme: dark;
+  color: inherit;
+  font: inherit;
+  background: #232329;
+  border: 1px solid #ffffff24;
+  border-radius: 9px;
+  padding: 8px 10px;
+  max-width: 100%;
+}
+#cloud-queue { margin-top: 16px; }
+#cloud-queue .pref-row, #close-settings .pref-row { flex-wrap: wrap; gap: 10px; }
+#cloud-queue .pref-row { justify-content: flex-start; }
+#cloud-queue[hidden], #close-settings[hidden] { display: none; }

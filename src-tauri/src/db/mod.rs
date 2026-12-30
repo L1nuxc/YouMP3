@@ -180,6 +180,7 @@ pub struct PlayMeta {
     pub session_id: Option<String>,
 }
 
+pub mod journal;
 pub struct MusicDb {
     pub db_path: PathBuf,
     conn: Mutex<Connection>,
@@ -193,7 +194,12 @@ impl MusicDb {
         } else {
             "music.db"
         });
+        let existing=db_path.exists();
         let conn = Connection::open(&db_path)?;
+        if existing && !conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='cloud_state')",[],|row|row.get::<_,bool>(0))? {
+            let backup=db_path.with_extension("before-1.1.5.db");
+            if !backup.exists(){conn.execute("VACUUM INTO ?1",[backup.to_string_lossy().as_ref()])?;}
+        }
         conn.execute_batch(
             r#"
             PRAGMA journal_mode = WAL;
@@ -458,7 +464,7 @@ impl MusicDb {
             )?;
         }
 
-        // Leave legacy rows unkeyed. A run belongs to one profile database.
+        // journal::install assigns stable IDs to unkeyed legacy plays.
         for (table, column) in [("play_history", "run_id"), ("play_history", "session_id"),
             ("wave_history", "run_id")] {
             let present: bool = conn.query_row(
@@ -473,6 +479,7 @@ impl MusicDb {
             CREATE UNIQUE INDEX IF NOT EXISTS idx_wave_run ON wave_history(run_id) WHERE run_id <> '';
         ")?;
 
+        journal::install(&conn)?;
         Ok(Self {
             db_path,
             conn: Mutex::new(conn),
@@ -581,7 +588,7 @@ impl MusicDb {
             FROM tracks t
             LEFT JOIN audio_cache ac ON ac.track_id = t.id
             WHERE t.is_favorite = 1
-            ORDER BY t.added_at DESC
+            ORDER BY t.added_at DESC, t.id
             "#,
         ) {
             Ok(s) => s,
@@ -667,7 +674,7 @@ impl MusicDb {
                 JOIN tracks t ON t.id = pt.track_id
                 LEFT JOIN audio_cache ac ON ac.track_id = t.id
                 WHERE pt.playlist_id = ?1
-                ORDER BY pt.position ASC
+                ORDER BY pt.position ASC, pt.track_id ASC
                 "#,
             )
             .ok()?;
@@ -722,7 +729,7 @@ impl MusicDb {
             FROM playlist_tracks pt
             JOIN tracks t ON t.id = pt.track_id
             LEFT JOIN audio_cache ac ON ac.track_id = t.id
-            ORDER BY pt.playlist_id ASC, pt.position ASC
+            ORDER BY pt.playlist_id ASC, pt.position ASC, pt.track_id ASC
             "#,
         ) {
             if let Ok(mapped) = stmt.query_map([], |r| {
@@ -937,7 +944,7 @@ impl MusicDb {
         Self::get_playlist_conn(&conn, playlist_id)?;
         let mut ids: Vec<String> = {
             let mut stmt = conn
-                .prepare("SELECT track_id FROM playlist_tracks WHERE playlist_id=?1 ORDER BY position")
+                .prepare("SELECT track_id FROM playlist_tracks WHERE playlist_id=?1 ORDER BY position,track_id")
                 .ok()?;
             let res = stmt
                 .query_map(params![playlist_id], |r| r.get(0))
@@ -976,7 +983,7 @@ impl MusicDb {
         Self::get_playlist_conn(&conn, playlist_id)?;
         let current_ids: Vec<String> = {
             let mut stmt = conn
-                .prepare("SELECT track_id FROM playlist_tracks WHERE playlist_id=?1 ORDER BY position")
+                .prepare("SELECT track_id FROM playlist_tracks WHERE playlist_id=?1 ORDER BY position,track_id")
                 .ok()?;
             let res = stmt
                 .query_map(params![playlist_id], |r| r.get(0))
@@ -1442,7 +1449,7 @@ impl MusicDb {
             FROM play_history ph
             JOIN tracks t ON t.id = ph.track_id
             LEFT JOIN audio_cache ac ON ac.track_id = t.id
-            ORDER BY ph.played_at DESC, ph.id DESC
+            ORDER BY ph.played_at DESC, ph.run_id DESC
             LIMIT ?1
             "#,
         ) else {
@@ -1474,7 +1481,7 @@ impl MusicDb {
     pub fn clear_history(&self) {
         let mut conn = self.conn.lock();
         if let Ok(tx) = conn.transaction() {
-            let _ = tx.execute("DELETE FROM play_history", []);
+            if journal::clear(&tx).is_err() { return; }
             let _ = tx.execute(
                 "UPDATE tracks SET last_played_at=NULL, play_count=0 WHERE last_played_at IS NOT NULL OR play_count<>0",
                 [],
@@ -2174,7 +2181,7 @@ impl MusicDb {
     pub fn get_taste_artists(&self) -> Vec<TasteArtist> {
         let conn = self.conn.lock();
         let Ok(mut stmt) = conn.prepare(
-            "SELECT artist_id, name, picture_url, position FROM taste_artists ORDER BY position ASC, added_at DESC",
+            "SELECT artist_id, name, picture_url, position FROM taste_artists ORDER BY position ASC, added_at DESC, artist_id",
         ) else {
             return vec![];
         };

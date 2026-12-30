@@ -51,7 +51,8 @@ pub async fn get_health(Extension(state): Extension<Arc<AppState>>) -> impl Into
 }
 
 pub async fn get_preferences(Extension(state): Extension<Arc<AppState>>) -> impl IntoResponse {
-    let prefs = state.preferences.read().clone();
+    let mut prefs = state.preferences.read().clone();
+    let _ = state.listener.db.music_prefs(&mut prefs,None);
     Json(prefs)
 }
 
@@ -62,11 +63,16 @@ pub async fn post_preferences(
     if body.len() > 2 * 1024 * 1024 {
         return json_err(StatusCode::PAYLOAD_TOO_LARGE, "Слишком большой запрос");
     }
-    let Ok(prefs) = serde_json::from_slice::<Preferences>(&body) else {
+    let Ok(mut prefs) = serde_json::from_slice::<Preferences>(&body) else {
         return json_err(StatusCode::BAD_REQUEST, "Некорректные настройки интерфейса");
     };
     if !valid_preferences(&prefs) {
         return json_err(StatusCode::BAD_REQUEST, "Некорректные настройки интерфейса");
+    }
+    match state.listener.db.music_prefs(&mut prefs,Some(&state.preferences.read())) {
+        Ok(true) => state.firebase_sync.schedule_push(),
+        Ok(false) => (),
+        Err(_) => return json_err(StatusCode::INTERNAL_SERVER_ERROR,"Не удалось сохранить настройки"),
     }
     *state.preferences.write() = prefs.clone();
     let _ = atomic_json(&state.downloads_dir.join("preferences.json"), &prefs).await;

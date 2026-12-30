@@ -452,6 +452,20 @@ service cloud.firestore {
 
     match /users/{uid} {
 
+      // Immutable pages and a compare-and-swap head. Only the account owner
+      // can fetch an exact page. No listing, replacing pages or deleting.
+      match /syncV2/{page} {
+        allow get: if isOwner(uid);
+        allow create: if isOwner(uid) && (
+          (page == 'head' && hasOnlyAllowedFields(['rev']) &&
+           request.resource.data.rev == 1) ||
+          (page.matches('^[1-9][0-9]{0,17}$') && hasOnlyAllowedFields(['data']) &&
+           isValidString(request.resource.data.data, 1, 400000)));
+        allow update: if isOwner(uid) && page == 'head' &&
+          hasOnlyAllowedFields(['rev']) && request.resource.data.rev is int &&
+          request.resource.data.rev == resource.data.rev + 1;
+      }
+
       // Profile metadata (contains PII: email) — strictly owner-only
       match /profile/meta {
         allow read: if isOwner(uid);

@@ -136,7 +136,7 @@ export function mountAccountWidget({ slot, api, onToast, onSynced }) {
         </div>
         <div class="aw-actions pref-row">
           <div><strong>Синхронизация</strong>
-          <div role="status" class="aw-sync-line${authState.status === 'error' ? ' is-error' : ''}">${esc(statusText)}</div></div>
+          <div role="status" class="aw-sync-line${authState.status === 'error' ? ' is-error' : ''}">${esc(statusText + pendingText())}</div></div>
           <button type="button" aria-label="Синхронизировать" class="music-btn-secondary" data-aw-sync${authState.status === 'syncing' ? ' disabled' : ''}><span>Синхронизировать</span></button>
         </div>
         ${inMenu ? '<button type="button" class="aw-link" data-aw-settings>Настройки аккаунта</button>' : ''}
@@ -153,6 +153,11 @@ export function mountAccountWidget({ slot, api, onToast, onSynced }) {
       Math.max(10, Math.min(r.bottom + 8, window.innerHeight - popover.offsetHeight - 10)) + 'px';
   }
 
+  function pendingText() {
+    const retry = authState.retryAt > Date.now() ? ' · Повтор ' + new Date(authState.retryAt).toLocaleString('ru-RU') : '';
+    const last = authState.error && authState.lastSyncedAt ? ' · ' + formatSyncTime(authState.lastSyncedAt) : '';
+    return last + ' · Ожидают отправки ' + (authState.pending || 0) + retry;
+  }
   async function refreshState() {
     try {
       const next = await api('/api/auth/state');
@@ -163,6 +168,8 @@ export function mountAccountWidget({ slot, api, onToast, onSynced }) {
       const synced = next.lastSyncedAt && next.lastSyncedAt !== authState.lastSyncedAt;
       initialized = true;
       authState = next;
+      const queue = document.getElementById('cloud-queue');
+      if (queue) queue.hidden = !next.signedIn;
       renderPill();
       if (!editingConfig) renderPopover();
       if (synced) onSynced?.();
@@ -276,6 +283,8 @@ export function mountAccountWidget({ slot, api, onToast, onSynced }) {
     if (event.target.closest('[data-aw-logout]')) {
       try {
         await window.yoump3FlushPreferences?.();
+        const latest = await api('/api/auth/state');
+        if (latest.pending && !confirm('Изменения на этом ПК дождутся следующего входа в этот аккаунт. Выйти?')) return;
         await api('/api/auth/logout', { method: 'POST' });
         window.yoump3ProfileChanged();
       } catch (err) {
@@ -302,6 +311,7 @@ export function mountAccountWidget({ slot, api, onToast, onSynced }) {
           : authState.status === 'offline'
             ? 'Нет подключения'
             : formatSyncTime(authState.lastSyncedAt);
+      line.textContent += pendingText();
     }
   }
   let ticks = 0;
@@ -315,7 +325,15 @@ export function mountAccountWidget({ slot, api, onToast, onSynced }) {
     )
       void refreshState();
   }, 2000);
+  let lastCheck = Date.now();
+  function resume() {
+    if (!authState.signedIn || syncing || Date.now() - lastCheck < 60000) return;
+    lastCheck = Date.now();
+    void api('/api/auth/sync', { method: 'POST' }).then(refreshState).catch(() => {});
+  }
+  window.addEventListener('online', resume);
   window.addEventListener('focus', () => {
+    resume();
     if (!syncing && !editingConfig) void refreshState();
   });
   renderPill();

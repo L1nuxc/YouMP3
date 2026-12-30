@@ -55,6 +55,9 @@ fn main() {
             let resource_dir = app.path().resource_dir().ok();
             let cfg = resolve_default_config(resource_dir);
 
+            let tray_path = cfg.downloads_dir.join("close-behavior");
+            let tray = std::fs::read_to_string(&tray_path).map(|v|v=="tray")
+                .unwrap_or_else(|_|!cfg.downloads_dir.join("library-owner.json").exists() && !cfg.downloads_dir.join("music.db").exists());
             let bridge = desktop::bridge::Bridge::new();
             let routes = bridge.routes(handle.clone());
             let (app_state, port) = tauri::async_runtime::block_on(async move {
@@ -82,7 +85,9 @@ fn main() {
                 close_requested: AtomicBool::new(false),
                 in_tray: AtomicBool::new(false),
                 webview_unloaded: AtomicBool::new(false),
-                minimize_to_tray: AtomicBool::new(false),
+                minimize_to_tray: AtomicBool::new(tray),
+                tray_ready: AtomicBool::new(false),
+                tray_path,
                 flush_notify: Arc::new(Notify::new()),
                 genius_lock: Arc::new(tokio::sync::Mutex::new(())),
                 window_bounds: parking_lot::Mutex::new(None),

@@ -141,15 +141,29 @@ await open('Alice', async ({ page, base, call, seed, verify }) => {
   await page.waitForFunction(() =>
     document.querySelector('#ym-player-bar')?.textContent.includes('Private queue'),
   );
+  const prefs = await call('preferences');
+  await call('preferences', { ...prefs, 'history-paused-listener': 'true' });
+  await call('music/history', {track:{id:'ym:777',title:'Hidden',source:'yandex'},runId:'paused',context:'wave'});
+  assert.equal((await call('music/library')).history.length, 0);
+  await call('preferences', { ...prefs, 'history-paused-listener': 'false' });
+  const shared = await call('auth/queue', {
+    version: 1, index: 0, position: 15,
+    tracks: [{ id: 'ym:101', title: 'Private queue', job_id: 'device-only', source_url: 'file:///local' }],
+  });
+  assert.equal(shared.tracks[0].job_id, undefined);
+  assert.equal(shared.tracks[0].source_url, undefined);
   await seed('101');
   await verify(['101']);
   await page.locator('.account-widget-pill').click();
   await page.locator('.account-widget-popover [data-aw-login]').waitFor();
+  assert.ok((await call('auth/state')).pending > 0);
+  page.once('dialog', (dialog) => void dialog.accept());
   await page.locator('.account-widget-popover [data-aw-logout]').click();
   await page.waitForFunction(() =>
     document.querySelector('.account-widget-pill')?.textContent.includes('Войти'),
   );
   assert.equal((await call('auth/state')).signedIn, false);
+  assert.equal((await call('auth/state')).pending, 0);
   await verify([]);
   assert.equal(await page.evaluate(() => localStorage.getItem('playback-listener')), null);
   assert.equal(await page.locator('#ym-player-bar').getByText('Private queue').count(), 0);
@@ -164,8 +178,9 @@ await open('Alice', async ({ page, base, call, seed, verify }) => {
   await verify(['202']);
   console.log('Alice → guest: isolated likes, playlists, preferences and delayed writes');
 });
-await open('Bob', async ({ seed, verify }) => {
+await open('Bob', async ({ seed, verify, call }) => {
   await verify([]);
+  assert.equal((await call('auth/state')).pending, 0);
   await seed('303');
   await verify(['303']);
   console.log('Bob: separate library');

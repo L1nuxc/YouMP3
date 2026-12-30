@@ -97,7 +97,7 @@ impl AppState {
         let auth_root = cfg.downloads_dir.clone();
         let (config, session) = FirebaseSync::credentials(&auth_root);
         let state = Self::open_profile(cfg, auth_root, config, session).await?;
-        state.firebase_sync.activate(false);
+        state.firebase_sync.activate(true);
         Ok(state)
     }
 
@@ -151,7 +151,7 @@ impl AppState {
             &warnings,
         )
         .await;
-        let loaded_prefs: Preferences = read_json(
+        let mut loaded_prefs: Preferences = read_json(
             &prefs_path,
             HashMap::new(),
             valid_preferences,
@@ -250,6 +250,7 @@ impl AppState {
         let catalog = CatalogService::new(http_client.clone());
 
         let listener_db = Arc::new(MusicDb::open(&cfg.downloads_dir, "listener")?);
+        listener_db.music_prefs(&mut loaded_prefs,None)?;
         let legacy_listener_jobs = listener_db.linked_job_ids();
 
         let listener_resolver = AudioResolver::new(

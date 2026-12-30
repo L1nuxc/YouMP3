@@ -149,7 +149,13 @@ export function createMusicPlatformController({
   let homeMixRequest = 0;
   let waveVisualizer = null;
 
-  // Restore saved Wave tuning settings
+  window.addEventListener('cloud-tuning', () => {
+    restoreTuning();
+    syncWaveHeroUI();
+    if (engine.context === 'wave' && engine.current && !state.offlineMode) changeWaveFilters();
+  });
+  restoreTuning();
+  function restoreTuning() {
   try {
     const savedWave = JSON.parse(localStorage.getItem('wave-settings') || 'null');
     if (savedWave && typeof savedWave === 'object') {
@@ -165,6 +171,7 @@ export function createMusicPlatformController({
     }
   } catch {}
 
+  }
   function saveWaveSettings() {
     try {
       localStorage.setItem(
@@ -986,6 +993,7 @@ export function createMusicPlatformController({
     registerTracks([track]);
     const liked = isTrackLiked(track);
     const storageState = getTrackStorageState(track);
+    const missingFile = track.source === 'local' && storageState === 'library';
     const playing = engine.current?.id === track.id;
     const cover = track.cover_url
       ? `<img src="${esc(artworkSize(track.cover_url, 56))}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" />`
@@ -1009,17 +1017,17 @@ export function createMusicPlatformController({
 
     return `<div class="music-track-row${compact ? ' compact' : ''}${playing ? ' is-playing' : ''}" data-track-id="${esc(track.id)}" draggable="true">
       ${compact ? '' : `<span class="music-track-num">${index + 1}</span>`}
-      <button type="button" class="music-track-cover" data-play-track="${esc(track.id)}" aria-label="Слушать ${esc(track.title)}">
+      <button type="button" class="music-track-cover" data-play-track="${esc(track.id)}" ${missingFile ? 'disabled title="Файл недоступен на этом устройстве"' : ''} aria-label="Слушать ${esc(track.title)}">
         ${cover}
         <span class="cover-overlay">${iconMarkup('play')}</span>
       </button>
       <div class="music-track-main">
         <div class="music-track-title">
-          <button type="button" data-play-track="${esc(track.id)}">${esc(track.title)}</button>
+          <button type="button" data-play-track="${esc(track.id)}" ${missingFile ? 'disabled title="Файл недоступен на этом устройстве"' : ''}>${esc(track.title)}</button>
           ${track.is_explicit ? '<span class="explicit-tag" title="Explicit">E</span>' : ''}
           ${storageDot}
         </div>
-        <div class="music-track-sub">${artistHtml}</div>
+        <div class="music-track-sub">${missingFile ? 'Нет файла на этом ПК · ' : ''}${artistHtml}</div>
       </div>
       ${
         compact

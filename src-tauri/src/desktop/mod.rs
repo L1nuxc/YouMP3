@@ -86,6 +86,8 @@ pub struct DesktopState {
     pub in_tray: AtomicBool,
     pub webview_unloaded: AtomicBool,
     pub minimize_to_tray: AtomicBool,
+    pub tray_ready: AtomicBool,
+    pub tray_path: std::path::PathBuf,
     pub flush_notify: Arc<Notify>,
     pub genius_lock: Arc<tokio::sync::Mutex<()>>,
     pub window_bounds: parking_lot::Mutex<Option<WindowBounds>>,
@@ -130,6 +132,8 @@ pub fn reveal_main_inner(app: &AppHandle, state: &DesktopState) {
 }
 
 pub fn hide_main_to_tray(app: &AppHandle, state: &DesktopState, unload_webview: bool) {
+    if !state.tray_ready.load(Ordering::SeqCst) { return; }
+    state.app_state.active().firebase_sync.set_hidden(true);
     state.in_tray.store(true, Ordering::SeqCst);
     if let Some(main) = app.get_webview_window("main") {
         let _ = main.hide();
@@ -142,6 +146,7 @@ pub fn hide_main_to_tray(app: &AppHandle, state: &DesktopState, unload_webview: 
 }
 
 pub fn show_main_from_tray(app: &AppHandle, state: &DesktopState) {
+    state.app_state.active().firebase_sync.set_hidden(false);
     state.in_tray.store(false, Ordering::SeqCst);
     if let Some(main) = app.get_webview_window("main") {
         if state.webview_unloaded.swap(false, Ordering::SeqCst) {
@@ -174,6 +179,8 @@ pub async fn window_set_minimize_to_tray(
     enabled: bool,
 ) -> Result<(), String> {
     verify_trusted(&window, &state.origin)?;
+    if enabled && !state.tray_ready.load(Ordering::SeqCst) {return Err("Трей недоступен".into())}
+    std::fs::write(&state.tray_path,if enabled{"tray"}else{"exit"}).map_err(|e|e.to_string())?;
     state.minimize_to_tray.store(enabled, Ordering::SeqCst);
     Ok(())
 }
@@ -229,6 +236,7 @@ pub async fn window_control(
             window.close().map_err(|e| e.to_string())?;
             Ok(serde_json::Value::Null)
         }
+        "closeBehavior" => Ok(serde_json::json!({"available":state.tray_ready.load(Ordering::SeqCst),"tray":state.minimize_to_tray.load(Ordering::SeqCst)})),
         "state" => {
             let max = window.is_maximized().unwrap_or(false);
             Ok(serde_json::Value::Bool(max))
@@ -1616,7 +1624,11 @@ pub fn create_main_window(
     }
 
     setup_smtc(&win, app, &desktop_state);
-    let _ = setup_tray(app, desktop_state.clone());
+    let ready = setup_tray(app, desktop_state.clone()).is_ok();
+    desktop_state.tray_ready.store(ready,Ordering::SeqCst);
+    if !desktop_state.tray_path.exists(){
+        let _=std::fs::write(&desktop_state.tray_path,if desktop_state.minimize_to_tray.load(Ordering::SeqCst){"tray"}else{"exit"});
+    }
     spawn_audio_telemetry(app.clone(), desktop_state.clone());
 
     let win_clone = win.clone();
@@ -1680,7 +1692,7 @@ pub fn create_main_window(
                 return;
             }
             api.prevent_close();
-            if state_clone.minimize_to_tray.load(Ordering::SeqCst) {
+            if state_clone.tray_ready.load(Ordering::SeqCst) && state_clone.minimize_to_tray.load(Ordering::SeqCst) {
                 hide_main_to_tray(&app_close, &state_clone, false);
                 return;
             }

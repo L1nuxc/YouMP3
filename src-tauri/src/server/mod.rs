@@ -247,6 +247,7 @@ fn router_with_routes(state: Arc<AppState>, routes: Router<Arc<AppState>>) -> Ro
             "/api/auth/google/callback",
             post(auth_routes::post_google_callback),
         )
+        .route("/api/auth/queue", post(auth_routes::queue))
         .route("/api/auth/sync", post(auth_routes::post_sync))
         .route("/api/auth/logout", post(auth_routes::post_logout))
         // Catalog routes

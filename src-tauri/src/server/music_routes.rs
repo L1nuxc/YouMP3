@@ -560,11 +560,9 @@ pub async fn catalog_wave(
 ) -> Response {
     let profile = get_profile(&state, pick_mode(&headers, &params));
     let up = build_user_profile(&profile.db);
-    let saved_sources = state
-        .preferences
-        .read()
-        .get("wave-sources")
-        .cloned();
+    let mut prefs=state.preferences.read().clone();
+    let _=profile.db.music_prefs(&mut prefs,None);
+    let saved_sources=prefs.get("wave-sources").cloned();
     let wave_params = WaveParams::from_query(&params, saved_sources.as_deref());
     match wave::generate_personal_wave(&state.catalog, &profile.db, &up, &wave_params).await {
         Ok(v) => Json(v).into_response(),
@@ -1712,6 +1710,10 @@ pub async fn music_history_post(
     if track_obj.is_none() && track_id.is_none() {
         return json_err(StatusCode::BAD_REQUEST, "Укажите трек");
     }
+    let mut prefs=state.preferences.read().clone();
+    if profile.db.music_prefs(&mut prefs,None).is_err() || prefs.get("history-paused-listener").is_some_and(|x|x=="true"){
+        return Json(Value::Null).into_response()
+    }
     let meta = PlayMeta {
         run_id: val.get("runId").and_then(Value::as_str).map(str::to_owned),
         duration_played_sec: val
@@ -1752,7 +1754,7 @@ pub async fn music_history_post(
         profile.db.record_play(track_obj.as_ref(), track_id, &meta)
     };
     match res {
-        Ok(recorded) => Json(recorded).into_response(),
+        Ok(recorded) => {state.firebase_sync.schedule_push();Json(recorded).into_response()},
         Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
@@ -1764,6 +1766,7 @@ pub async fn music_history_delete(
 ) -> Response {
     let profile = get_profile(&state, pick_mode(&headers, &params));
     profile.db.clear_history();
+    state.firebase_sync.schedule_push();
     Json(json!({ "ok": true })).into_response()
 }
 
