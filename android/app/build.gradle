@@ -1,0 +1,68 @@
+plugins {
+    id 'com.android.application'
+    id 'org.jetbrains.kotlin.android'
+}
+
+android {
+    namespace 'io.github.l1nuxc.yoump3'
+    compileSdk 35
+    buildToolsVersion '35.0.0'
+
+    defaultConfig {
+        applicationId 'io.github.l1nuxc.yoump3'
+        minSdk 29
+        targetSdk 35
+        versionCode providers.gradleProperty('androidVersionCode').getOrElse('1').toInteger()
+        versionName "0.1.${versionCode}"
+        testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
+    }
+
+    if (System.getenv('ANDROID_KEYSTORE')) {
+        signingConfigs {
+            owner {
+                storeFile file(System.getenv('ANDROID_KEYSTORE'))
+                storePassword System.getenv('ANDROID_STORE_PASSWORD')
+                keyAlias System.getenv('ANDROID_KEY_ALIAS')
+                keyPassword System.getenv('ANDROID_KEY_PASSWORD')
+            }
+        }
+        buildTypes.release.signingConfig signingConfigs.owner
+    }
+    testOptions.unitTests.includeAndroidResources = true
+    buildFeatures { buildConfig true }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    kotlinOptions { jvmTarget = '17' }
+}
+
+dependencies {
+    implementation 'androidx.activity:activity-ktx:1.9.3'
+    implementation 'androidx.media3:media3-exoplayer:1.5.1'
+    implementation 'androidx.media3:media3-session:1.5.1'
+    implementation 'androidx.work:work-runtime-ktx:2.10.0'
+    implementation 'com.squareup.okhttp3:okhttp:4.12.0'
+    implementation 'com.android.tools.build:apksig:8.7.3'
+    testImplementation 'org.robolectric:robolectric:4.14.1'
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.json:json:20240303'
+    androidTestImplementation 'androidx.test:runner:1.6.2'
+    androidTestImplementation 'androidx.test.ext:junit:1.2.1'
+}
+
+// Both optional integration tests run only when the corresponding inputs are provided.
+tasks.withType(Test).configureEach {
+    maxHeapSize = '1400m'
+    if (System.getenv('ROBOLECTRIC_JARS')) {
+        systemProperty 'robolectric.dependency.dir', System.getenv('ROBOLECTRIC_JARS')
+    }
+    inputs.property('online', System.getenv('ONLINE_TEST') ?: '')
+    inputs.property('pair', System.getenv('APK_PAIR') ?: '')
+    if (System.getenv('APK_PAIR')) inputs.dir(System.getenv('APK_PAIR'))
+    if (System.getenv('ONLINE_TEST') || System.getProperty('https.proxyHost')) {
+        ['https.proxyHost','https.proxyPort','javax.net.ssl.trustStore'].each { key ->
+            if (System.getProperty(key)) systemProperty key, System.getProperty(key)
+        }
+    }
+}
