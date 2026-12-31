@@ -16,5 +16,5 @@ run_test() {
     grep -Fq 'OK (1 test)' "$RUNNER_TEMP/$1.log"
 }
 run_test beforeUpdate
-adb install -r -t "$pair/2.apk"
+python3 check_installer.py
 run_test afterUpdate
