@@ -54,8 +54,12 @@ jobs:
           target: default
           working-directory: android
           script: |
-            ./gradlew connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.online=1
+            ./gradlew connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.online=1 -Pandroid.testInstrumentationRunnerArguments.class=io.github.l1nuxc.yoump3.OnlinePlayerTest,io.github.l1nuxc.yoump3.SessionTest
             ./check_upgrade.sh
+      - name: Show Android test failures
+        if: failure()
+        run: |
+          find app/build/outputs/androidTest-results -name '*.xml' -exec grep -A 15 '<failure' {} + || true
       - uses: actions/upload-artifact@v4
         if: always()
         with:

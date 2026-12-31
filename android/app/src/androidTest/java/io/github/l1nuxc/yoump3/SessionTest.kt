@@ -1,6 +1,7 @@
 package io.github.l1nuxc.yoump3
 
 import android.content.ComponentName
+import android.os.Looper
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
@@ -17,7 +18,8 @@ class SessionTest {
         val ctx = instrumentation.targetContext
         val scenario = ActivityScenario.launch(MainActivity::class.java)
         val future = MediaController.Builder(ctx,
-            SessionToken(ctx, ComponentName(ctx, PlaybackService::class.java))).buildAsync()
+            SessionToken(ctx, ComponentName(ctx, PlaybackService::class.java)))
+            .setApplicationLooper(Looper.getMainLooper()).buildAsync()
         try {
             val controller = future.get(30, TimeUnit.SECONDS)
             val item = Track("audius:92VY6yO","tv-white-noise-152056","Noise",15,"")
@@ -43,7 +45,7 @@ class SessionTest {
                 installed.signingInfo!!.apkContentsSigners.single().toByteArray(), 35))
             assertFalse(Updates.verified(ctx, java.io.File(ctx.applicationInfo.sourceDir), BuildConfig.VERSION_CODE))
         } finally {
-            MediaController.releaseFuture(future)
+            instrumentation.runOnMainSync { MediaController.releaseFuture(future) }
             scenario.close()
         }
     }

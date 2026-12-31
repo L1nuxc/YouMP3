@@ -1,6 +1,7 @@
 package io.github.l1nuxc.yoump3
 
 import android.content.ComponentName
+import android.os.Looper
 import android.os.SystemClock
 import androidx.lifecycle.Lifecycle
 import androidx.media3.common.util.UnstableApi
@@ -42,7 +43,8 @@ class OnlinePlayerTest {
         val ctx = instrumentation.targetContext
         val scenario = ActivityScenario.launch(MainActivity::class.java)
         val token = SessionToken(ctx, ComponentName(ctx, PlaybackService::class.java))
-        val future = MediaController.Builder(ctx, token).buildAsync()
+        val future = MediaController.Builder(ctx, token)
+            .setApplicationLooper(Looper.getMainLooper()).buildAsync()
         try {
             val controller = future.get(30, TimeUnit.SECONDS)
             val phone = PhonePlayback(controller)
@@ -68,7 +70,7 @@ class OnlinePlayerTest {
                 val controller = runCatching { future.get() }.getOrNull()
                 instrumentation.runOnMainSync { controller?.pause() }
             }
-            MediaController.releaseFuture(future)
+            instrumentation.runOnMainSync { MediaController.releaseFuture(future) }
             scenario.close()
         }
     }
